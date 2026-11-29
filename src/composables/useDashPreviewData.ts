@@ -206,7 +206,7 @@ const snippetList = computed(() => store.state.snippets.slice(0, 12))
 export interface PreviewTodoGroup {
   label: string
   /** 渲染用条目（软上限，防超大列表拖垮编辑器 DOM） */
-  items: { id: number; title: string; priority: number; pinned: boolean; badge: DueBadge | null; due_at: number | null }[]
+  items: { id: number; title: string; quadrant: number; pinned: boolean; badge: DueBadge | null; due_at: number | null }[]
   /** 该组真实条数：计数徽标必须显全量，否则预览数字与真卡不符 */
   total: number
 }
@@ -223,7 +223,7 @@ const todoGroups = computed<PreviewTodoGroup[]>(() => {
       items: all.slice(0, 8).map((t) => ({
         id: t.id,
         title: t.title,
-        priority: t.priority,
+        quadrant: t.quadrant,
         pinned: t.pinned,
         badge: dueBadge(t, today),
         due_at: t.due_at,

@@ -1,4 +1,5 @@
-import type { RepeatRuleInput, Todo } from '../api/tauri'
+import type { RepeatRuleInput, Todo, TodoAttachment, TodoAttachmentInput } from '../api/tauri'
+import { tauriApi } from '../api/tauri'
 import { useStore } from '../stores/workbench'
 
 type Store = ReturnType<typeof useStore>
@@ -14,6 +15,10 @@ type Store = ReturnType<typeof useStore>
  *
  * 无法回填的字段：`repeat_done_count` / `repeat_last_done_at`（累计完成次数与上次完成时刻，
  * 没有对外写入命令）——恢复后从 0 重新累计，与 ADR 0009「不逐次留历史」的口径一致。
+ *
+ * 附件（Q18 定案）：图片文件删除时被移入 `.trash/<旧待办id>`，恢复时按「重建出的新 id」
+ * 移回桶目录并重建附件行（restore_todo_attachments 一条命令做完）；引用型文件本来就不
+ * 复制，只重建行。快照必须在**删前**抓（`todoAttachmentSnapshot`），删除后查不回来。
  */
 export function useTodoRestore() {
   const store = useStore()
@@ -21,11 +26,36 @@ export function useTodoRestore() {
     parent: Todo,
     kids: readonly Todo[],
     parentTagIds: readonly number[],
+    attachments: Record<number, TodoAttachmentInput[]> = {},
   ): Promise<void> {
-    await restoreOne(store, parent, null, parentTagIds)
+    await restoreOne(store, parent, null, parentTagIds, attachments)
     for (const k of kids) {
-      await restoreOne(store, k, parent.id, [])
+      await restoreOne(store, k, parent.id, [], attachments)
     }
+  }
+}
+
+/** 删除前抓附件快照（id/exists 不进快照——恢复时由重建行赋予新值） */
+export function todoAttachmentSnapshot(
+  store: Store,
+  ids: readonly number[],
+): Record<number, TodoAttachmentInput[]> {
+  const out: Record<number, TodoAttachmentInput[]> = {}
+  for (const id of ids) {
+    const list = store.state.todoAttachments[id]
+    if (list?.length) out[id] = list.map(toAttachmentInput)
+  }
+  return out
+}
+
+function toAttachmentInput(a: TodoAttachment): TodoAttachmentInput {
+  return {
+    kind: a.kind,
+    stored_name: a.stored_name,
+    src_path: a.src_path,
+    file_name: a.file_name,
+    mime: a.mime,
+    size: a.size,
   }
 }
 
@@ -35,9 +65,11 @@ async function restoreOne(
   src: Todo,
   parentId: number | null,
   tagIds: readonly number[],
+  attachments: Record<number, TodoAttachmentInput[]>,
 ): Promise<void> {
   const t = await store.createTodo(src.title, parentId, src.created_at)
-  if (src.priority !== 0) await store.updateTodo(t.id, src.title, src.priority)
+  // priority 已退役：恢复象限归置（默认 4 不用写）
+  if (src.quadrant !== 4) await store.setTodoQuadrant(t.id, src.quadrant)
   if (src.due_at != null || src.remind_at != null) {
     await store.scheduleTodo(t.id, src.due_at, src.remind_at)
   }
@@ -45,6 +77,12 @@ async function restoreOne(
   if (src.description) await store.setTodoDescription(t.id, src.description)
   if (src.pinned) await store.setTodoPinned(t.id, true)
   if (tagIds.length) await store.setTodoTags(t.id, [...tagIds])
+  const snap = attachments[src.id]
+  if (snap?.length) {
+    // 重建附件行 + 把 .trash/<旧id> 目录移回新待办桶，然后本地映射刷新
+    await tauriApi.restoreTodoAttachments(t.id, src.id, snap)
+    await store.refreshTodoAttachments()
+  }
   // 周期待办永远不置 done（勾选 = 完成本轮），只有一次性待办需要还原完成态
   if (src.done && src.repeat_mode === 'once') await store.toggleTodo(t.id)
 }

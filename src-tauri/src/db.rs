@@ -41,6 +41,21 @@ fn table_exists(conn: &Connection, name: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// 存量待办的四象限一次性回填启发式（设计访谈 Q9-A 定案）：
+/// 重要 = priority ∈ {1(重要), 2(紧急)}；紧急 = 有截止且 ≤3 天或已逾期。
+/// 组合落位：重要×紧急 → 1 / 重要×不紧急 → 2 / 不重要×紧急 → 3 / 不重要×不紧急 → 4。
+/// 只在补列那一刻回填一次，之后永不自动重算，归置只随用户拖拽/圆点点击改写。
+fn backfill_quadrant(priority: i64, due_at: Option<i64>, now_ms: i64) -> i64 {
+    let important = (1..=2).contains(&priority);
+    let urgent = matches!(due_at, Some(d) if d <= now_ms + 3 * 24 * 60 * 60 * 1000);
+    match (important, urgent) {
+        (true, true) => 1,
+        (true, false) => 2,
+        (false, true) => 3,
+        (false, false) => 4,
+    }
+}
+
 fn migrate(conn: &Connection) -> Result<()> {
     // 全新安装：直接建合一的 resources 表（kind 含 app/web/file，不再有分组）
     conn.execute_batch(
@@ -88,6 +103,9 @@ fn migrate(conn: &Connection) -> Result<()> {
           title TEXT NOT NULL,
           done INTEGER NOT NULL DEFAULT 0,
           priority INTEGER NOT NULL DEFAULT 0,
+          -- 四象限归置（1=重要紧急 / 2=重要不紧急 / 3=不重要紧急 / 4=不重要不紧急）。
+          -- v0.9.14 起 priority 退役：UI 只读写 quadrant，priority 列仅为兼容保留
+          quadrant INTEGER NOT NULL DEFAULT 4,
           -- 截止 / 提醒时刻（毫秒时间戳，均可空）；remind_fired 防重复提醒
           due_at INTEGER,
           remind_at INTEGER,
@@ -140,6 +158,26 @@ fn migrate(conn: &Connection) -> Result<()> {
           tag_id INTEGER NOT NULL REFERENCES todo_tags(id) ON DELETE CASCADE,
           PRIMARY KEY (todo_id, tag_id)
         );
+
+        -- 待办附件：image = 已收编复制的图片（stored_name = 桶内内容哈希文件名）；
+        -- file = 原始路径引用（src_path = 原文件绝对路径，不复制副本，失效只标记不删除）。
+        -- 图片文件按待办分桶存 <数据根>/todos/attachments/<todoId>/，删除待办时整目录
+        -- 移入 .trash（撤销可恢复），应用启动时清空 .trash（见 todo_attachments.rs）。
+        -- 一期不参与云同步（文件体走不了 DB 通道）。
+        CREATE TABLE IF NOT EXISTS todo_attachments (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          todo_id INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK (kind IN ('image', 'file')),
+          -- image：桶内文件名（<16位hex哈希>.<ext>）；file 为空串
+          stored_name TEXT NOT NULL DEFAULT '',
+          -- file：原始文件绝对路径；image 为空串
+          src_path TEXT NOT NULL DEFAULT '',
+          file_name TEXT NOT NULL,
+          mime TEXT NOT NULL DEFAULT '',
+          size INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_todo_attachments_todo ON todo_attachments(todo_id);
 
         CREATE TABLE IF NOT EXISTS stickies (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -604,6 +642,29 @@ fn migrate(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    // 四象限归置列（v0.9.14，priority 退役）：补列 + 存量一次性回填。
+    // 回填启发式（设计访谈 Q9-A 定案）：重要 = priority ∈ {1,2}；紧急 = 有截止且 ≤3 天或已逾期。
+    // 只在补列这一次回填，之后永不自动重算，归置只随用户拖拽/圆点点击改写。
+    if !todo_cols.iter().any(|c| c == "quadrant") {
+        conn.execute(
+            "ALTER TABLE todos ADD COLUMN quadrant INTEGER NOT NULL DEFAULT 4",
+            [],
+        )?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let rows: Vec<(i64, i64, Option<i64>)> = conn
+            .prepare("SELECT id, priority, due_at FROM todos")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, priority, due_at) in rows {
+            conn.execute(
+                "UPDATE todos SET quadrant = ?1 WHERE id = ?2",
+                rusqlite::params![backfill_quadrant(priority, due_at, now_ms), id],
+            )?;
+        }
+    }
     // 便签/浮窗便签表补乐观锁版本号
     let sticky_cols: Vec<String> = conn
         .prepare("PRAGMA table_info(stickies)")?
@@ -942,6 +1003,35 @@ pub fn format_local_ts_ms(ms: i64) -> String {
 mod tests {
     use super::*;
     use rusqlite::params;
+
+    // ---- 四象限迁移回填启发式（Q9-A 定案口径）----
+
+    #[test]
+    fn backfill_quadrant_maps_priority_and_due() {
+        let now: i64 = 1_800_000_000_000;
+        let day: i64 = 24 * 60 * 60 * 1000;
+        // priority 语义：普通→不重要的灰档；有近期截止才升「不重要紧急」
+        assert_eq!(backfill_quadrant(0, None, now), 4);
+        assert_eq!(backfill_quadrant(0, Some(now + 10 * day), now), 4, "截止还有 10 天不算紧急");
+        assert_eq!(backfill_quadrant(0, Some(now + 3 * day), now), 3, "恰好 3 天算紧急");
+        assert_eq!(backfill_quadrant(0, Some(now - day), now), 3, "已逾期算紧急");
+        // 重要/紧急档都是「重要」侧；紧急且有近期截止 → 重要紧急
+        assert_eq!(backfill_quadrant(1, None, now), 2);
+        assert_eq!(backfill_quadrant(2, Some(now + day), now), 1);
+        assert_eq!(backfill_quadrant(1, Some(now + day), now), 1);
+        // 越界 priority 按「不重要」处理，与 priority_to_quadrant 的兜底口径一致
+        assert_eq!(backfill_quadrant(9, None, now), 4);
+    }
+
+    #[test]
+    fn todos_fresh_schema_has_quadrant_default_4() {
+        let conn = init_in_memory().unwrap();
+        conn.execute("INSERT INTO todos (title) VALUES ('默认象限')", []).unwrap();
+        let q: i64 = conn
+            .query_row("SELECT quadrant FROM todos WHERE title = '默认象限'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(q, 4);
+    }
 
     // ---- 云同步触发器（docs/sync-protocol.md §8.2）----
 

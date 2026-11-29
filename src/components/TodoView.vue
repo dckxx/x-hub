@@ -5,7 +5,7 @@ import { isTauri, tauriApi } from '../api/tauri'
 import { useStore } from '../stores/workbench'
 import type { Todo, TodoOccurrence, TodoTag } from '../api/tauri'
 import { useTodoDrag } from '../composables/useTodoDrag'
-import { useTodoRestore } from '../composables/useTodoRestore'
+import { useTodoRestore, todoAttachmentSnapshot } from '../composables/useTodoRestore'
 import { sanitizeExportFilename } from '../utils/noteExport'
 import { buildTodosMarkdown, type TodoExportItem } from '../utils/todoExport'
 import { calendarCellLabel, calendarDayLabel, festivalOf } from '../utils/lunar'
@@ -50,7 +50,8 @@ const showToast = inject<(msg: string, action?: { label: string; onClick: () => 
 const WIDE_MIN = 720
 
 const horizon = ref<Horizon>('week')
-const mode = ref<'list' | 'calendar'>('list')
+/** 展示形态：list = 列表（现状）/ quadrant = 四象限（左槽，Q7-E 定案）/ calendar = 日历（仅窄窗单栏）。宽窗右栏日历恒定 */
+const mode = ref<'list' | 'calendar' | 'quadrant'>('list')
 const tagFilter = ref<number[]>([])
 const editing = ref<Todo | null>(null)
 const editingOpen = ref(false)
@@ -162,12 +163,107 @@ const kidsOf = computed(() => {
   return map
 })
 
+// ---- 四象限（Q7-E 定案：象限居左，与列表共用左栏槽位）----
+// 行是紧凑复刻（勾选 / 圆点循环 / 双击开编辑弹层 / 指针拖拽跨象限），不用 TodoRow：
+// TodoRow 的指针逻辑被行内拖拽占用，叠层监听会打架；紧凑行也没有行内编辑的位置。
+const QUADRANT_META = [
+  { q: 1, name: '重要 · 紧急', cap: '立刻做' },
+  { q: 2, name: '重要 · 不紧急', cap: '排期做' },
+  { q: 3, name: '不重要 · 紧急', cap: '快速处理 / 委托' },
+  { q: 4, name: '不重要 · 不紧急', cap: '酌情安排' },
+] as const
+const QUAD_BG = ['var(--c-red)', 'var(--c-blue)', 'var(--c-orange)', 'var(--c-gray)'] // 与 TodoRow.QUADRANT_BG 同源（vivid 色，壁纸透底下仍可辨）
+function quadBg(q: number): string {
+  return QUAD_BG[q - 1] ?? QUAD_BG[3]
+}
+function quadName(q: number): string {
+  return QUADRANT_META[q - 1]?.name ?? ''
+}
+const quadrantGroups = computed(() =>
+  QUADRANT_META.map((m) => ({
+    ...m,
+    // 与列表同一筛选口径（visible = 未完成 + 范围 + 标签），仅按象限换桶；组内同 compareByOrder
+    items: visible.value.filter((t) => t.quadrant === m.q).sort(compareByOrder),
+  })),
+)
+function kidsDoneCount(id: number): string {
+  const kids = kidsOf.value.get(id) ?? []
+  if (!kids.length) return ''
+  return `${kids.filter((k) => k.done).length}/${kids.length}`
+}
+
+/** 象限内指针拖拽：按下行空白区起拖（>5px 激活），移动命中象限格高亮，松手改归置。
+ *  勾选/圆点/子行内的交互元素不作为拖拽起点；未激活（原地点击）不拦截任何默认行为 */
+const quadDragId = ref<number | null>(null)
+const quadHover = ref<number | null>(null)
+const quadBoardRef = ref<HTMLElement | null>(null)
+let quadDragActive = false
+let quadStartX = 0
+let quadStartY = 0
+
+function onQuadRowPointerdown(t: Todo, e: PointerEvent) {
+  if (e.button !== 0) return
+  const el = e.target as HTMLElement
+  if (el.closest('button, input, textarea, a')) return
+  quadDragId.value = t.id
+  quadDragActive = false
+  quadStartX = e.clientX
+  quadStartY = e.clientY
+  window.addEventListener('pointermove', onQuadPointermove)
+  window.addEventListener('pointerup', onQuadPointerup, { once: true })
+}
+
+function onQuadPointermove(e: PointerEvent) {
+  if (quadDragId.value == null) return
+  if (!quadDragActive) {
+    if (Math.hypot(e.clientX - quadStartX, e.clientY - quadStartY) < 5) return
+    quadDragActive = true
+  }
+  const board = quadBoardRef.value
+  if (!board) return
+  let hit: number | null = null
+  for (const c of board.querySelectorAll<HTMLElement>('[data-quad]')) {
+    const r = c.getBoundingClientRect()
+    if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
+      hit = Number(c.dataset.quad)
+      break
+    }
+  }
+  quadHover.value = hit
+}
+
+async function onQuadPointerup() {
+  window.removeEventListener('pointermove', onQuadPointermove)
+  const id = quadDragId.value
+  const target = quadHover.value
+  quadDragId.value = null
+  quadHover.value = null
+  if (!quadDragActive || id == null || target == null) return
+  const t = store.state.todos.find((x) => x.id === id)
+  if (!t || t.quadrant === target) return
+  try {
+    await store.setTodoQuadrant(id, target)
+  } catch {
+    showToast('象限没能保存，请重试')
+  }
+}
+
+/** 紧凑行勾选：与列表行同一套语义（周期滚动/连带子项），复用 applyToggleTodo */
+function toggleQuadTodo(t: Todo) {
+  void applyToggleTodo(t).catch(() => showToast('没能保存，请重试'))
+}
+/** 圆点点击循环 1→2→3→4→1（与 TodoRow 圆点同一写入口） */
+function cycleQuadQuadrant(t: Todo) {
+  void store.setTodoQuadrant(t.id, (t.quadrant % 4) + 1).catch(() => showToast('象限没能保存，请重试'))
+}
+
 /** 日历：真实条目按 due_at 落格；**已完成也显示**——有截止落原日期，没截止落在完成当天
  *  （completed_at，UTC 字符串补 Z 解析），用删除线淡显。虚拟实例按命令返回时刻落格（虚线）。
- *  同格内未完成排在已完成前面。 */
+ *  同格内未完成排在已完成前面。**含子待办**（Q12/Q13 定案）：设了截止的子待办与顶层同格
+ *  同口径（点击开编辑、拖到别的日期改期都直接生效），无日期子待办维持不显示。 */
 const realByDay = computed(() => {
   const map = new Map<string, Todo[]>()
-  for (const t of topTodos.value) {
+  for (const t of store.state.todos) {
     // 与左侧列表同一标签过滤口径：筛选激活时日历也只显示命中条目
     if (!hasTag(t)) continue
     const at = t.due_at ?? (t.done ? parseServerDate(t.completed_at)?.getTime() ?? null : null)
@@ -426,8 +522,10 @@ async function removeTodo(t: Todo) {
   if (removingIds.has(t.id) || !store.state.todos.some((x) => x.id === t.id)) return
   removingIds.add(t.id)
   const kids = store.state.todos.filter((x) => x.parent_id === t.id)
-  // 标签关联是 ON DELETE CASCADE，删除后查不回来 → 删前先抓快照
+  // 标签关联是 ON DELETE CASCADE，删除后查不回来 → 删前先抓快照；
+  // 附件目录同样会随删除移入 .trash，快照一并删前抓（与 TodoCard 同口径）
   const tagIds = store.todoTagIds(t.id)
+  const attachmentSnap = todoAttachmentSnapshot(store, [t.id, ...kids.map((k) => k.id)])
   try {
     await store.deleteTodo(t.id)
   } catch {
@@ -440,7 +538,7 @@ async function removeTodo(t: Todo) {
     kids.length ? `已删除「${t.title}」及 ${kids.length} 条子待办` : `已删除「${t.title}」`,
     {
       label: '撤销',
-      onClick: () => void restoreTodo(t, kids, tagIds).catch(() => showToast('恢复失败，请重试')),
+      onClick: () => void restoreTodo(t, kids, tagIds, attachmentSnap).catch(() => showToast('恢复失败，请重试')),
     },
   )
 }
@@ -512,10 +610,10 @@ function confirmRemoveTag() {
   if (tag) void removeTag(tag.id)
 }
 
-// ---- 一键完成逾期：未完成且截止日已过的顶级待办，逐条走行勾选的同一套语义 ----
+// ---- 一键完成逾期：未完成且截止日已过的待办（含子待办，Q13 定案），逐条走行勾选的同一套语义 ----
 // 口径与列表「逾期」分组一致（dueBadge kind='over'，按天判定：截止日早于今天才算逾期）
 const overdueTodos = computed(() =>
-  topTodos.value.filter((t) => !t.done && dueBadge(t, today.value)?.kind === 'over'),
+  store.state.todos.filter((t) => !t.done && dueBadge(t, today.value)?.kind === 'over'),
 )
 
 const overdueConfirm = ref(false)
@@ -565,10 +663,13 @@ async function completeOverdue() {
   completingOverdue = true
   let ok = 0
   try {
-    // 单条失败不中断整批，结尾统一汇报成功数
+    // 单条失败不中断整批，结尾统一汇报成功数。子待办只翻转（不进周期滚动）；
+    // 父条目完成会连带勾掉未完成子项，循环里对已完成的条目直接跳过，防止 toggle 翻回去
     for (const t of list) {
       try {
-        await applyToggleTodo(t, true)
+        if (store.state.todos.find((x) => x.id === t.id)?.done) continue
+        if (t.parent_id != null) await store.toggleTodo(t.id)
+        else await applyToggleTodo(t, true)
         ok++
       } catch {
         // 继续处理下一条
@@ -594,8 +695,9 @@ function toExportItem(t: Todo): TodoExportItem {
   } else if (t.due_at != null) {
     badges.push(`截止 ${fmtDueFull(t.due_at)}`)
   }
-  if (t.priority === 1) badges.push('重要')
-  else if (t.priority === 2) badges.push('紧急')
+  if (t.quadrant === 1) badges.push('重要紧急')
+  else if (t.quadrant === 2) badges.push('重要不紧急')
+  else if (t.quadrant === 3) badges.push('不重要紧急')
   if (t.repeat_mode !== 'once') {
     const rl = repeatLabel(t)
     const end = repeatEndLabel(t)
@@ -851,8 +953,9 @@ function onVirtualDown(e: PointerEvent) {
 <template>
   <section ref="rootRef" class="todo-view">
     <div class="tv-body" :class="{ narrow }">
-      <!-- 列表卡：视图头 + 双维工具栏 + 列表（与速记视图一致，内容全部落在卡片里） -->
-      <section v-show="!narrow || mode === 'list'" class="card tv-list">
+      <!-- 列表卡：视图头 + 双维工具栏 + 列表（与速记视图一致，内容全部落在卡片里）；
+           左栏槽位：列表 / 四象限 共用（Q7-E 定案），宽窗的「日历」形态即现状双栏（右卡恒显） -->
+      <section v-show="mode === 'list' || (!narrow && mode === 'calendar')" class="card tv-list">
         <header class="tv-head">
           <div class="tv-title">
             <ListTodo :size="16" :stroke-width="2" />
@@ -900,9 +1003,12 @@ function onVirtualDown(e: PointerEvent) {
           <button type="button" class="tv-ghost" :class="{ on: showDone }" @click="showDone = !showDone">
             {{ showDone ? '看未完成' : '看已完成' }}
           </button>
-          <div v-if="narrow" class="tv-seg">
+          <!-- 左槽形态段选（宽窄窗都显示）：宽窗 = 列表/四象限二选一（右栏日历恒定）；
+              窄窗单栏 = 列表/日历/四象限三选一 -->
+          <div class="tv-seg">
             <button type="button" :class="{ on: mode === 'list' }" @click="mode = 'list'">列表</button>
-            <button type="button" :class="{ on: mode === 'calendar' }" @click="mode = 'calendar'">日历</button>
+            <button v-if="narrow" type="button" :class="{ on: mode === 'calendar' }" @click="mode = 'calendar'">日历</button>
+            <button type="button" :class="{ on: mode === 'quadrant' }" @click="mode = 'quadrant'">四象限</button>
           </div>
         </div>
 
@@ -954,6 +1060,187 @@ function onVirtualDown(e: PointerEvent) {
           </div>
           <!-- 组内拖拽的插入指示线（由 useTodoDrag 定位） -->
           <div v-if="dragLineTop != null" class="tv-drag-line" :style="{ top: dragLineTop + 'px' }" />
+        </div>
+      </section>
+
+      <!-- 四象限（左槽紧凑矩阵）：勾选走 applyToggleTodo 同语义、圆点点击循环、双击开编辑弹层、
+           指针拖拽跨象限改归置；子待办以缩进行随父参与（可单独拖拽/勾选） -->
+      <section v-show="mode === 'quadrant'" class="card tv-quad">
+        <!-- 视图头/工具栏/标签行与列表卡同构：读写同一份状态（horizon/showDone/tagFilter/...），
+             仅模板重复——用户要求四象限上方保留这一块（2026-11-29）。「看已完成」在象限里
+             同样生效（quadrantGroups 取自 visible，同一筛选口径） -->
+        <header class="tv-head">
+          <div class="tv-title">
+            <ListTodo :size="16" :stroke-width="2" />
+            <h2>待办</h2>
+          </div>
+          <span class="tv-spacer"></span>
+          <button
+            type="button"
+            class="tv-ghost"
+            :disabled="!visible.length || exporting"
+            title="导出当前范围与标签筛选下的待办（Markdown）"
+            @click="exportTodos"
+          >
+            <Download :size="13" :stroke-width="2" />导出
+          </button>
+          <button
+            type="button"
+            class="tv-ghost tv-overdue"
+            :disabled="!overdueTodos.length"
+            title="把所有已过截止的未完成待办标记为完成"
+            @click="askCompleteOverdue"
+          >
+            <CheckCheck :size="13" :stroke-width="2" />一键完成逾期
+            <span v-if="overdueTodos.length" class="cnt">{{ overdueTodos.length }}</span>
+          </button>
+          <button type="button" class="tv-primary" @click="openNew()">
+            <Plus :size="14" :stroke-width="2.2" />新建待办
+          </button>
+        </header>
+
+        <!-- 双维工具栏：范围（筛选）× 展示形态（列表/日历） -->
+        <div class="tv-toolbar">
+          <div class="tv-seg">
+            <button
+              v-for="h in HORIZONS"
+              :key="h.key"
+              type="button"
+              :class="{ on: horizon === h.key }"
+              @click="horizon = h.key"
+            >
+              {{ h.label }} <span class="cnt">{{ horizonCounts.get(h.key) ?? 0 }}</span>
+            </button>
+          </div>
+          <span class="tv-spacer"></span>
+          <button type="button" class="tv-ghost" :class="{ on: showDone }" @click="showDone = !showDone">
+            {{ showDone ? '看未完成' : '看已完成' }}
+          </button>
+          <!-- 左槽形态段选（宽窄窗都显示）：宽窗 = 列表/四象限二选一（右栏日历恒定）；
+              窄窗单栏 = 列表/日历/四象限三选一 -->
+          <div class="tv-seg">
+            <button type="button" :class="{ on: mode === 'list' }" @click="mode = 'list'">列表</button>
+            <button v-if="narrow" type="button" :class="{ on: mode === 'calendar' }" @click="mode = 'calendar'">日历</button>
+            <button type="button" :class="{ on: mode === 'quadrant' }" @click="mode = 'quadrant'">四象限</button>
+          </div>
+        </div>
+
+        <!-- 标签筛选行：紧贴时间范围下面（2026-10-15 反馈「挪到时间下面」）。标签是
+             第二个筛选维度，跟范围切换放同一列才像个过滤器；行尾的「清除」只在
+             筛选激活时出现 -->
+        <div v-if="allTags.length" class="tv-tagbar">
+          <button
+            v-for="tag in allTags"
+            :key="tag.id"
+            type="button"
+            class="tv-tagchip"
+            :class="{ on: tagFilter.includes(tag.id) }"
+            :title="`点击按「${tag.name}」筛选待办（再点取消）`"
+            @click="toggleTagFilter(tag.id)"
+          >
+            <i class="dot" :style="{ background: tag.color || 'var(--brand-500)' }"></i>{{ tag.name }}
+            <span class="cnt">{{ tagCounts.get(tag.id) ?? 0 }}</span>
+            <span class="x" title="删除该标签" @click.stop="removingTag = tag"><X :size="10" :stroke-width="2.5" /></span>
+          </button>
+          <button
+            v-if="tagFilter.length"
+            type="button"
+            class="tv-tagclear"
+            title="清除标签筛选"
+            @click="tagFilter = []"
+          >
+            清除
+          </button>
+        </div>
+
+        <div ref="quadBoardRef" class="tq-grid">
+          <div
+            v-for="g in quadrantGroups"
+            :key="g.q"
+            class="tq-cell"
+            :class="{ 'drag-over': quadHover === g.q }"
+            :data-quad="g.q"
+          >
+            <div class="tq-h">
+              <i class="tq-dot" :style="{ background: quadBg(g.q) }"></i>
+              <span class="tq-name" :title="g.cap">{{ g.name }}</span>
+              <span class="tq-cnt">{{ g.items.length }}</span>
+              <span class="tq-line"></span>
+            </div>
+            <div class="tq-rows">
+              <div v-if="!g.items.length" class="tq-empty">
+                {{ tagFilter.length ? '没有符合筛选的待办' : '这一格空着——把别的待办拖进来，或点圆点循环到这' }}
+              </div>
+              <template v-for="t in g.items" :key="t.id">
+                <div
+                  class="tq-row"
+                  :class="{ dragging: quadDragId === t.id }"
+                  @pointerdown="onQuadRowPointerdown(t, $event)"
+                >
+                  <button
+                    class="tq-check"
+                    type="button"
+                    title="标记完成"
+                    aria-label="标记完成"
+                    @click.stop="toggleQuadTodo(t)"
+                  >
+                    <Check :size="10" :stroke-width="2.6" />
+                  </button>
+                  <button
+                    class="tq-pri"
+                    type="button"
+                    :style="{ background: quadBg(t.quadrant) }"
+                    :title="`象限：${quadName(t.quadrant)}，点击切换`"
+                    @click.stop="cycleQuadQuadrant(t)"
+                  ></button>
+                  <span class="tq-label" :title="t.description.trim() || t.title" @dblclick="openEdit(t)">{{ t.title }}</span>
+                  <span v-if="dueBadge(t, today)" class="tq-badge" :class="dueBadge(t, today)!.kind">
+                    {{ dueBadge(t, today)!.text }}
+                  </span>
+                  <span v-if="kidsDoneCount(t.id)" class="tq-subcnt" title="子待办完成进度">
+                    {{ kidsDoneCount(t.id) }}
+                  </span>
+                  <!-- 子待办缩进行：随父参与象限（可单独勾选/拖拽），有日期的显示日期徽标 -->
+                  <div v-if="kidsOf.get(t.id)?.length" class="tq-subs">
+                    <div
+                      v-for="k in kidsOf.get(t.id)"
+                      :key="k.id"
+                      class="tq-row sub"
+                      :class="{ dragging: quadDragId === k.id, done: k.done }"
+                      @pointerdown="onQuadRowPointerdown(k, $event)"
+                    >
+                      <button
+                        class="tq-check sub"
+                        type="button"
+                        :title="k.done ? '取消完成' : '标记完成'"
+                        @click.stop="toggleQuadTodo(k)"
+                      >
+                        <Check v-if="k.done" :size="8" :stroke-width="3" />
+                      </button>
+                      <button
+                        class="tq-pri"
+                        type="button"
+                        :style="{ background: quadBg(k.quadrant) }"
+                        :title="`象限：${quadName(k.quadrant)}，点击切换`"
+                        @click.stop="cycleQuadQuadrant(k)"
+                      ></button>
+                      <span class="tq-label" @dblclick="openEdit(k)">{{ k.title }}</span>
+                      <span v-if="!k.done && dueBadge(k, today)" class="tq-badge" :class="dueBadge(k, today)!.kind">
+                        {{ dueBadge(k, today)!.text }}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </template>
+            </div>
+            <div v-if="quadHover === g.q" class="tq-drop-hint">松手归入本象限</div>
+          </div>
+        </div>
+        <div class="tq-legend">
+          <span v-for="m in QUADRANT_META" :key="m.q" class="tq-lg">
+            <i :style="{ background: quadBg(m.q) }"></i>{{ m.name.replace(' · ', '') }}
+          </span>
+          <span class="tq-tip">圆点点击循环 · 拖拽跨象限 · 双击编辑</span>
         </div>
       </section>
 
@@ -1362,6 +1649,19 @@ function onVirtualDown(e: PointerEvent) {
   border-radius: var(--radius-md);
   cursor: pointer;
 }
+/* 头部动作排三键同高（2026-11-29 反馈「新建待办比左边两个高」）：ghost = 4px 垂直内边距
+   + 1px 边框自然高 ~24px，primary 原 6px 垂直内边距无框撑到 ~26px。固定 24px、垂直内边距
+   归零靠 inline-flex 居中；宽度略收（13→11px），仍是主操作稍宽于 ghost */
+.tv-head .tv-ghost,
+.tv-head .tv-primary {
+  height: 24px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+.tv-head .tv-primary {
+  padding-left: 11px;
+  padding-right: 11px;
+}
 .tv-toolbar {
   display: flex;
   align-items: center;
@@ -1466,6 +1766,9 @@ function onVirtualDown(e: PointerEvent) {
   overflow: hidden;
 }
 .tv-body:not(.narrow) .tv-list {
+  flex: 0 0 40%;
+}
+.tv-body:not(.narrow) .tv-quad {
   flex: 0 0 40%;
 }
 /* 列表内容区：头部与工具栏固定，只有分组列表滚动 */
@@ -2004,4 +2307,248 @@ function onVirtualDown(e: PointerEvent) {
   color: var(--text-3);
   margin-bottom: 4px;
 }
+
+/* ---- 四象限（左槽紧凑矩阵，Q7-E 定案）：格=软面版，行=紧凑复刻，拖拽高亮格 ----
+   宽窗双栏主轴是横向 → 固定 40% 槽位；窄窗单栏主轴是纵向 → 占满剩余高度 */
+.tv-quad {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+.tq-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 10px;
+}
+.tq-cell {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-card-soft);
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  padding: 4px 6px;
+  overflow: hidden;
+  position: relative;
+}
+.tq-cell.drag-over {
+  border-color: color-mix(in srgb, var(--brand-500) 55%, transparent);
+  box-shadow: var(--shadow-focus);
+}
+.tq-h {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 2px 5px;
+  flex-shrink: 0;
+}
+.tq-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 12%);
+}
+.tq-name {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-1);
+  white-space: nowrap;
+}
+.tq-cnt {
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-card-solid);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-3);
+  line-height: 15px;
+}
+.tq-line {
+  flex: 1;
+  height: 1px;
+  background: var(--border-strong);
+  opacity: 0.35;
+}
+.tq-rows {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+}
+.tq-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 4px 2px;
+  border-radius: var(--radius-sm);
+  flex-wrap: wrap;
+  cursor: default;
+  user-select: none;
+}
+.tq-row:hover {
+  background: var(--bg-card-soft);
+}
+.tq-row.dragging {
+  opacity: 0.35;
+}
+.tq-check {
+  flex-shrink: 0;
+  width: 15px;
+  height: 15px;
+  margin-top: 1px;
+  border: 1.2px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: transparent;
+  padding: 0;
+  cursor: pointer;
+  transition: background 0.18s, border-color 0.18s;
+}
+.tq-check:hover {
+  border-color: var(--brand-500);
+  background: var(--brand-50);
+}
+.tq-check.sub {
+  width: 13px;
+  height: 13px;
+}
+.tq-pri {
+  flex-shrink: 0;
+  width: 9px;
+  height: 9px;
+  margin-top: 4px;
+  border: none;
+  border-radius: 50%;
+  padding: 0;
+  cursor: pointer;
+  transition: transform 0.18s;
+  /* 细暗环：vivid 色在亮玻璃/壁纸上仍收住边缘 */
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 12%);
+}
+.tq-pri:hover {
+  transform: scale(1.35);
+}
+/* 紧凑行标题单行省略（2026-11-29 反馈「文本太长整段换行」）：截断即信号，
+   全文看 tooltip（悬停）/ 双击进编辑弹层，不在矩阵里撑多行 */
+.tq-label {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: text;
+}
+.tq-row.sub {
+  padding-left: 0;
+  margin-left: 20px;
+}
+.tq-row.sub .tq-label {
+  font-size: 11px;
+  color: var(--text-2);
+}
+.tq-row.sub.done .tq-label {
+  text-decoration: line-through;
+  opacity: 0.55;
+  color: var(--text-3);
+}
+.tq-badge {
+  flex-shrink: 0;
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-pill);
+  padding: 0 7px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 14px;
+}
+.tq-badge.over {
+  background: var(--c-red-soft);
+  color: var(--c-red-ink);
+}
+.tq-badge.today {
+  background: var(--c-orange-soft);
+  color: var(--c-orange-ink);
+}
+.tq-badge.tmr {
+  background: var(--brand-50);
+  color: var(--brand-500);
+}
+.tq-badge.date {
+  background: var(--bg-card-soft);
+  color: var(--text-3);
+}
+.tq-subcnt {
+  flex-shrink: 0;
+  align-self: center;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--text-3);
+}
+.tq-subs {
+  flex-basis: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 1px;
+}
+.tq-empty {
+  padding: 8px 4px;
+  font-size: 11px;
+  color: var(--text-3);
+  text-align: center;
+}
+.tq-drop-hint {
+  position: absolute;
+  inset: auto 6px 6px;
+  border: 1.5px dashed color-mix(in srgb, var(--brand-500) 50%, transparent);
+  border-radius: 8px;
+  background: var(--brand-50);
+  padding: 5px;
+  text-align: center;
+  font-size: 10.5px;
+  color: var(--text-3);
+  pointer-events: none;
+}
+.tq-legend {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 2px 2px 0;
+  font-size: 10.5px;
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+.tq-lg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.tq-lg i {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 12%);
+}
+.tq-tip {
+  margin-left: auto;
+}
+
 </style>

@@ -1344,8 +1344,10 @@ fn data_todos_update(
     }
     // 乐观锁：期望版本（局域网同步冲突检测）；缺省不校验
     let expected = expect_opt_i64(&args, "expectedVersion")?;
+    // priority 已退役（v0.9.14）：桥参数保持旧语义，写库映射为四象限（与迁移回填同一映射）
+    let quadrant = repo::todo::priority_to_quadrant(priority);
     data_write(app, state, Some("todos-changed"), |conn| {
-        let todo = repo::todo::update_with_version(conn, id, &title, priority, expected)?;
+        let todo = repo::todo::update_with_version(conn, id, &title, quadrant, expected)?;
         serde_json::to_value(todo).map_err(|e| e.to_string())
     })
 }

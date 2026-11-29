@@ -673,8 +673,10 @@ impl AgentTool for CreateTodo {
             }
         }
         if let Some(p) = arg_i64(args, "priority").filter(|p| (0..=2).contains(p)) {
-            if p != t.priority {
-                t = match repo::todo::update_with_version(ctx.conn, t.id, title, p, None) { Ok(t) => t, Err(e) => return ToolOutcome::err(e, String::new()) };
+            // priority 已退役（v0.9.14）：映射为四象限写库（与迁移回填同一映射）
+            let q = repo::todo::priority_to_quadrant(p);
+            if q != t.quadrant {
+                t = match repo::todo::update_with_version(ctx.conn, t.id, title, q, None) { Ok(t) => t, Err(e) => return ToolOutcome::err(e, String::new()) };
             }
         }
         if let Some(rep) = args.get("repeat").filter(|v| !v.is_null()) {
@@ -768,12 +770,17 @@ impl AgentTool for UpdateTodo {
         let mut t = t0;
         let mut changes: Vec<&str> = Vec::new();
         if let Some(title) = arg_str(args, "title") {
-            let p = arg_i64(args, "priority").unwrap_or(t.priority).clamp(0, 2);
-            t = match repo::todo::update_with_version(ctx.conn, id, title, p, None) { Ok(t) => t, Err(e) => return ToolOutcome::err(e, String::new()) };
+            // priority 已退役（v0.9.14）：显式给了 priority 才映射改象限，只改名时保持原象限
+            let q = match arg_i64(args, "priority") {
+                Some(p) if (0..=2).contains(&p) => repo::todo::priority_to_quadrant(p),
+                _ => t.quadrant,
+            };
+            t = match repo::todo::update_with_version(ctx.conn, id, title, q, None) { Ok(t) => t, Err(e) => return ToolOutcome::err(e, String::new()) };
             changes.push("标题");
         } else if let Some(p) = arg_i64(args, "priority").filter(|p| (0..=2).contains(p)) {
-            t = match repo::todo::update_with_version(ctx.conn, id, &t.title, p, None) { Ok(t) => t, Err(e) => return ToolOutcome::err(e, String::new()) };
-            changes.push("优先级");
+            let q = repo::todo::priority_to_quadrant(p);
+            t = match repo::todo::update_with_version(ctx.conn, id, &t.title, q, None) { Ok(t) => t, Err(e) => return ToolOutcome::err(e, String::new()) };
+            changes.push("象限");
         }
         let due = match arg_time_opt(args, "due_at") { Ok(v) => v, Err(m) => return ToolOutcome::err(m, String::new()) };
         let remind = match arg_time_opt(args, "remind_at") { Ok(v) => v, Err(m) => return ToolOutcome::err(m, String::new()) };
@@ -1636,7 +1643,7 @@ mod tests {
         let t = todos.iter().find(|t| t.title == "写周报").unwrap();
         assert_eq!(t.due_at, Some(due));
         assert_eq!(t.repeat_mode, "daily");
-        assert_eq!(t.priority, 2);
+        assert_eq!(t.quadrant, 1); // priority 已退役：映射为象限 1（重要紧急）
     }
 
     #[test]

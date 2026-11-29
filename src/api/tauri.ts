@@ -116,7 +116,10 @@ export interface Todo {
   id: number
   title: string
   done: boolean
+  /** 旧三态优先级（0 普通 / 1 重要 / 2 紧急）。已退役：UI 只读写 quadrant，字段仅载荷兼容保留 */
   priority: number
+  /** 四象限归置：1=重要紧急 / 2=重要不紧急 / 3=不重要紧急 / 4=不重要不紧急 */
+  quadrant: number
   created_at: string
   updated_at: string
   completed_at: string | null
@@ -195,6 +198,42 @@ export interface TodoTagLink {
 export interface TodoOccurrence {
   todo_id: number
   at_ms: number
+}
+
+/** 待办附件：image = 已收编复制的图片（正文在数据根 todos/attachments/<todoId>/）；
+ *  file = 原始路径引用（不复制副本）。exists 为现查的源文件存在性（false = 失效态） */
+export interface TodoAttachment {
+  id: number
+  todo_id: number
+  kind: 'image' | 'file'
+  stored_name: string
+  src_path: string
+  file_name: string
+  mime: string
+  size: number
+  created_at: string
+  exists: boolean
+  /** 供 convertFileSrc 渲染的绝对路径：image = 桶内文件；file = 原路径 */
+  abs_path: string
+}
+
+/** 新建待办的暂存图片（stage_todo_image 返回）：读入内存但不落盘，保存待办后经 addTodoImageData 收编 */
+export interface TodoImageStaged {
+  data_b64: string
+  /** 归一化小写扩展名（jpg），同时用于 data URL mime 推导 */
+  ext: string
+  file_name: string
+  mime: string
+}
+
+/** 删除撤销恢复用的附件快照输入（不含 id / exists） */
+export interface TodoAttachmentInput {
+  kind: 'image' | 'file'
+  stored_name: string
+  src_path: string
+  file_name: string
+  mime: string
+  size: number
 }
 
 export interface Sticky {
@@ -1548,9 +1587,36 @@ export const tauriApi = {
       createdAt: createdAt ?? null,
     }),
   toggleTodo: (id: number) => invoke<Todo>('toggle_todo', { id }),
-  updateTodo: (id: number, title: string, priority: number) =>
-    invoke<Todo>('update_todo', { id, title, priority }),
+  /** 行内改名（priority 已退役：圆点改象限走 setTodoQuadrant） */
+  updateTodo: (id: number, title: string) => invoke<Todo>('update_todo', { id, title }),
+  /** 四象限归置（圆点点击 / 象限拖拽改写）：1=重要紧急 / 2=重要不紧急 / 3=不重要紧急 / 4=不重要不紧急 */
+  setTodoQuadrant: (id: number, quadrant: number) =>
+    invoke<Todo>('set_todo_quadrant', { id, quadrant }),
   deleteTodo: (id: number) => invoke<void>('delete_todo', { id }),
+  // ---------- 待办附件 ----------
+  /** 全量附件清单（随待办列表一次拉齐建映射；exists 已现查） */
+  listAllTodoAttachments: () => invoke<TodoAttachment[]>('list_all_todo_attachments'),
+  /** 从磁盘选图导入（Rust 读文件收编进桶） */
+  importTodoImageFile: (todoId: number, path: string) =>
+    invoke<TodoAttachment>('import_todo_image_file', { todoId, path }),
+  /** 新建待办暂存图片：读图返回 base64，不落盘不建行 */
+  stageTodoImage: (path: string) => invoke<TodoImageStaged>('stage_todo_image', { path }),
+  /** 粘贴 / 拖入的图片 Blob（base64）导入 */
+  addTodoImageData: (todoId: number, dataB64: string, ext: string) =>
+    invoke<TodoAttachment>('add_todo_image_data', { todoId, dataB64, ext }),
+  /** 文件按原路径引用附加（不复制副本） */
+  attachTodoFile: (todoId: number, path: string) =>
+    invoke<TodoAttachment>('attach_todo_file', { todoId, path }),
+  removeTodoAttachment: (attachmentId: number) =>
+    invoke<void>('remove_todo_attachment', { attachmentId }),
+  /** 系统打开附件（按 id 查库取路径；失效如实报错） */
+  openTodoAttachment: (attachmentId: number) =>
+    invoke<void>('open_todo_attachment', { attachmentId }),
+  revealTodoAttachment: (attachmentId: number) =>
+    invoke<void>('reveal_todo_attachment', { attachmentId }),
+  /** 删除撤销恢复：重建附件行 + 把 .trash 目录移回新待办桶 */
+  restoreTodoAttachments: (newTodoId: number, oldTodoId: number, items: TodoAttachmentInput[]) =>
+    invoke<TodoAttachment[]>('restore_todo_attachments', { newTodoId, oldTodoId, items }),
   scheduleTodo: (id: number, dueAt: number | null, remindAt: number | null) =>
     invoke<Todo>('schedule_todo', { id, dueAt, remindAt }),
   /** 设置提醒通知方式：不动提醒时刻、不重新武装已触发的提醒 */

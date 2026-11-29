@@ -152,6 +152,8 @@ pub fn todo_payload(conn: &Connection, t: &Todo) -> String {
         "title": t.title,
         "done": t.done,
         "priority": t.priority,
+        // 四象限归置（v0.9.14）：随待办同步；老版本客户端按未知字段忽略
+        "quadrant": t.quadrant,
         "created_at": ts_ms(&t.created_at),
         "updated_at": ts_ms(&t.updated_at),
         "completed_at": t.completed_at.as_deref().map(ts_ms).unwrap_or(Value::Null),
@@ -220,16 +222,18 @@ pub fn apply_todo(conn: &Connection, payload: &Value) -> Result<ApplyOutcome, St
 
     if let Some(id) = existing {
         conn.execute(
-            "UPDATE todos SET title=?1, done=?2, priority=?3, created_at=?4, updated_at=?5, completed_at=?6,
-               due_at=?7, remind_at=?8, parent_id=?9, sort_order=?10, description=?11, pinned=?12,
-               repeat_mode=?13, repeat_every=?14, repeat_unit=?15, repeat_weekdays=?16, repeat_month_day=?17,
-               repeat_month_nth=?18, repeat_end_mode=?19, repeat_end_at=?20, repeat_count=?21,
-               repeat_done_count=?22, repeat_last_done_at=?23, sync_updated_at=?24
-             WHERE id=?25",
+            "UPDATE todos SET title=?1, done=?2, priority=?3, quadrant=?4, created_at=?5, updated_at=?6, completed_at=?7,
+               due_at=?8, remind_at=?9, parent_id=?10, sort_order=?11, description=?12, pinned=?13,
+               repeat_mode=?14, repeat_every=?15, repeat_unit=?16, repeat_weekdays=?17, repeat_month_day=?18,
+               repeat_month_nth=?19, repeat_end_mode=?20, repeat_end_at=?21, repeat_count=?22,
+               repeat_done_count=?23, repeat_last_done_at=?24, sync_updated_at=?25
+             WHERE id=?26",
             params![
                 val("title").as_str().unwrap_or(""),
                 val("done").as_bool().unwrap_or(false) as i64,
                 val("priority").as_i64().unwrap_or(0),
+                // 老版本载荷缺 quadrant → 保持默认 4（不覆盖成本地脏值）
+                val("quadrant").as_i64().unwrap_or(4),
                 created_text,
                 updated_text,
                 ts_text(val("completed_at")),
@@ -261,15 +265,16 @@ pub fn apply_todo(conn: &Connection, payload: &Value) -> Result<ApplyOutcome, St
     }
 
     conn.execute(
-        "INSERT INTO todos (title, done, priority, created_at, updated_at, completed_at, due_at, remind_at,
+        "INSERT INTO todos (title, done, priority, quadrant, created_at, updated_at, completed_at, due_at, remind_at,
            parent_id, sort_order, description, pinned, repeat_mode, repeat_every, repeat_unit, repeat_weekdays,
            repeat_month_day, repeat_month_nth, repeat_end_mode, repeat_end_at, repeat_count, repeat_done_count,
            repeat_last_done_at, sync_uid, sync_updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
         params![
             val("title").as_str().unwrap_or(""),
             val("done").as_bool().unwrap_or(false) as i64,
             val("priority").as_i64().unwrap_or(0),
+            val("quadrant").as_i64().unwrap_or(4),
             created_text,
             updated_text,
             ts_text(val("completed_at")),

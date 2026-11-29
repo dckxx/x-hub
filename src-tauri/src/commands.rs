@@ -5,7 +5,7 @@ use crate::models::{
     ChatMessage, ChatModelConfig, ChatSession, ClipboardItem, Countdown, DetachedSticky,
     ImportedNoteSheet, Note, NoteFolder, NoteImageGcReport, NoteLinks, PurgeReport, RepeatRule,
     Resource, ResourceKind, ResourceSubcategory, ResourceZone, SearchResult, Snippet, Sticky, Tag,
-    Todo, TodoOccurrence, TodoTag, TodoTagLink,
+    Todo, TodoAttachment, TodoAttachmentInput, TodoOccurrence, TodoTag, TodoTagLink,
 };
 use crate::process;
 use crate::repo::{
@@ -1070,21 +1070,162 @@ pub fn update_todo(
     state: State<'_, DbState>,
     id: i64,
     title: String,
-    priority: i64,
 ) -> Result<Todo, String> {
-    if !(0..=2).contains(&priority) {
-        return Err("优先级取值 0-2".into());
-    }
     let t = title.trim();
     if t.is_empty() {
         return Err("标题不能为空".into());
     }
     let conn = state.0.lock().map_err(|e| e.to_string())?;
-    let todo = todo::update(&conn, id, t, priority).map_err(err_str)?;
+    // priority 已退役（v0.9.14）：行内编辑只改名；圆点改象限走 set_todo_quadrant
+    let todo = todo::update(&conn, id, t).map_err(err_str)?;
     drop(conn);
     let _ = app.emit("todos-changed", ());
-    log::info!("更新待办: id={} {} (优先级 {})", todo.id, todo.title, todo.priority);
+    log::info!("更新待办: id={} {}", todo.id, todo.title);
     Ok(todo)
+}
+
+#[tauri::command]
+pub fn set_todo_quadrant(
+    app: tauri::AppHandle,
+    state: State<'_, DbState>,
+    id: i64,
+    quadrant: i64,
+) -> Result<Todo, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let todo = todo::set_quadrant(&conn, id, quadrant).map_err(err_str)?;
+    drop(conn);
+    let _ = app.emit("todos-changed", ());
+    log::info!("设置待办象限: id={} quadrant={}", todo.id, todo.quadrant);
+    Ok(todo)
+}
+
+// ---------- 待办附件（图片收编 + 文件引用；见 todo_attachments.rs 存储口径） ----------
+
+/// 全量附件清单（前端随待办列表一次拉齐，建 todoId → attachments 映射；exists 已现查）
+#[tauri::command]
+pub fn list_all_todo_attachments(state: State<'_, DbState>) -> Result<Vec<TodoAttachment>, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    crate::todo_attachments::list_all(&conn).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn import_todo_image_file(
+    app: tauri::AppHandle,
+    state: State<'_, DbState>,
+    todo_id: i64,
+    path: String,
+) -> Result<TodoAttachment, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let att = crate::todo_attachments::import_image_from_path(&conn, todo_id, &path)?;
+    drop(conn);
+    let _ = app.emit("todos-changed", ());
+    Ok(att)
+}
+
+#[tauri::command]
+pub fn add_todo_image_data(
+    app: tauri::AppHandle,
+    state: State<'_, DbState>,
+    todo_id: i64,
+    data_b64: String,
+    ext: String,
+) -> Result<TodoAttachment, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let att =
+        crate::todo_attachments::import_image_from_base64(&conn, todo_id, &data_b64, &ext)?;
+    drop(conn);
+    let _ = app.emit("todos-changed", ());
+    Ok(att)
+}
+
+/// 新建待办暂存图片：读图返回 base64，不落盘不建行（保存待办后走 add_todo_image_data）
+#[tauri::command]
+pub fn stage_todo_image(path: String) -> Result<crate::todo_attachments::StagedImage, String> {
+    crate::todo_attachments::stage_image_from_path(&path)
+}
+
+#[tauri::command]
+pub fn attach_todo_file(
+    app: tauri::AppHandle,
+    state: State<'_, DbState>,
+    todo_id: i64,
+    path: String,
+) -> Result<TodoAttachment, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let att = crate::todo_attachments::attach_file_ref(&conn, todo_id, &path)?;
+    drop(conn);
+    let _ = app.emit("todos-changed", ());
+    Ok(att)
+}
+
+#[tauri::command]
+pub fn remove_todo_attachment(
+    app: tauri::AppHandle,
+    state: State<'_, DbState>,
+    attachment_id: i64,
+) -> Result<(), String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let removed = crate::todo_attachments::delete(&conn, attachment_id).map_err(err_str)?;
+    drop(conn);
+    let _ = app.emit("todos-changed", ());
+    if !removed {
+        return Err(format!("附件不存在: {attachment_id}"));
+    }
+    Ok(())
+}
+
+/// 打开附件：按 id 查库取路径再调系统打开——**绝不**向前端暴露裸路径打开命令。
+/// 图片取桶内绝对路径；引用文件取原路径；失效（源文件不在）如实报错。
+#[tauri::command]
+pub fn open_todo_attachment(state: State<'_, DbState>, attachment_id: i64) -> Result<(), String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let att = crate::todo_attachments::get(&conn, attachment_id)
+        .map_err(err_str)?
+        .ok_or_else(|| format!("附件不存在: {attachment_id}"))?;
+    let path = match att.kind.as_str() {
+        "image" => crate::todo_attachments::image_abs_path(att.todo_id, &att.stored_name),
+        _ => std::path::PathBuf::from(&att.src_path),
+    };
+    drop(conn);
+    if !path.exists() {
+        return Err("原始文件不存在，可能已被移动或删除".into());
+    }
+    process::open_path(&path.to_string_lossy())
+}
+
+/// 在文件夹中显示附件（explorer /select）
+#[tauri::command]
+pub fn reveal_todo_attachment(state: State<'_, DbState>, attachment_id: i64) -> Result<(), String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let att = crate::todo_attachments::get(&conn, attachment_id)
+        .map_err(err_str)?
+        .ok_or_else(|| format!("附件不存在: {attachment_id}"))?;
+    let path = match att.kind.as_str() {
+        "image" => crate::todo_attachments::image_abs_path(att.todo_id, &att.stored_name),
+        _ => std::path::PathBuf::from(&att.src_path),
+    };
+    drop(conn);
+    if !path.exists() {
+        return Err("原始文件不存在，可能已被移动或删除".into());
+    }
+    process::reveal_in_explorer(&path.to_string_lossy())
+}
+
+/// 删除撤销恢复：重建附件行并把 .trash 里的旧目录移回新待办桶（快照由前端撤销层携带）
+#[tauri::command]
+pub fn restore_todo_attachments(
+    app: tauri::AppHandle,
+    state: State<'_, DbState>,
+    new_todo_id: i64,
+    old_todo_id: i64,
+    items: Vec<TodoAttachmentInput>,
+) -> Result<Vec<TodoAttachment>, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let restored = crate::todo_attachments::restore_rows(&conn, new_todo_id, &items).map_err(err_str)?;
+    drop(conn);
+    let _ = crate::todo_attachments::restore_todo_dir(old_todo_id, new_todo_id);
+    let _ = app.emit("todos-changed", ());
+    Ok(restored)
 }
 
 #[tauri::command]
@@ -1093,9 +1234,15 @@ pub fn delete_todo(app: tauri::AppHandle, state: State<'_, DbState>, id: i64) ->
     // 子待办经外键级联删除，返回被级联的子 id 仅供日志
     let kids = todo::delete(&conn, id).map_err(err_str)?;
     drop(conn);
+    // 附件目录整体移入 .trash（撤销恢复时移回；启动时清空）。图片按待办分桶，
+    // 级联删掉的子待办桶也要一并收走（Q18 定案：图片随待办删除）
+    let mut trashed = usize::from(crate::todo_attachments::move_todo_dir_to_trash(id));
+    for kid in &kids {
+        trashed += usize::from(crate::todo_attachments::move_todo_dir_to_trash(*kid));
+    }
     let _ = app.emit("todos-changed", ());
     if kids.is_empty() {
-        log::info!("删除待办: id={}", id);
+        log::info!("删除待办: id={}{}", id, if trashed > 0 { " (附件入 .trash)" } else { "" });
     } else {
         log::info!("删除待办: id={} (级联删除子待办 {} 条)", id, kids.len());
     }

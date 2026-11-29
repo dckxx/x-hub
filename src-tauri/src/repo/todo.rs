@@ -4,7 +4,21 @@ use crate::todo_recurrence;
 use rusqlite::{params, Connection, Result};
 
 pub(crate) const COLS: &str =
-    "id, title, done, priority, created_at, updated_at, completed_at, due_at, remind_at, remind_fired, parent_id, sort_order, version, description, pinned, repeat_mode, repeat_every, repeat_unit, repeat_weekdays, repeat_month_day, repeat_month_nth, repeat_end_mode, repeat_end_at, repeat_count, repeat_done_count, repeat_last_done_at, remind_notify_mode";
+    "id, title, done, priority, created_at, updated_at, completed_at, due_at, remind_at, remind_fired, parent_id, sort_order, version, description, pinned, repeat_mode, repeat_every, repeat_unit, repeat_weekdays, repeat_month_day, repeat_month_nth, repeat_end_mode, repeat_end_at, repeat_count, repeat_done_count, repeat_last_done_at, remind_notify_mode, quadrant";
+
+/// 四象限合法值：1=重要紧急 / 2=重要不紧急 / 3=不重要紧急 / 4=不重要不紧急
+pub const QUADRANT_MIN: i64 = 1;
+pub const QUADRANT_MAX: i64 = 4;
+
+/// 旧三态 priority → 四象限映射（扩展桥 / AI 工具的兼容写法，与迁移回填同一语义）：
+/// 普通(0) → 4 不重要不紧急；重要(1) → 2 重要不紧急；紧急(2) → 1 重要紧急。
+pub fn priority_to_quadrant(priority: i64) -> i64 {
+    match priority {
+        1 => 2,
+        2 => 1,
+        _ => 4,
+    }
+}
 
 pub fn list(conn: &Connection) -> Result<Vec<Todo>> {
     let mut stmt = conn.prepare(&format!(
@@ -55,10 +69,25 @@ pub fn get(conn: &Connection, id: i64) -> Result<Todo> {
     )
 }
 
-pub fn update(conn: &Connection, id: i64, title: &str, priority: i64) -> Result<Todo> {
+/// 行内改名（priority 已退役，圆点即象限，走 set_quadrant）
+pub fn update(conn: &Connection, id: i64, title: &str) -> Result<Todo> {
     conn.execute(
-        "UPDATE todos SET title = ?1, priority = ?2, updated_at = ?3, version = version + 1 WHERE id = ?4",
-        params![title, priority, now(), id],
+        "UPDATE todos SET title = ?1, updated_at = ?2, version = version + 1 WHERE id = ?3",
+        params![title, now(), id],
+    )?;
+    get(conn, id)
+}
+
+/// 设置四象限归置（圆点点击 / 象限拖拽改写；校验 1..=4）
+pub fn set_quadrant(conn: &Connection, id: i64, quadrant: i64) -> Result<Todo> {
+    if !(QUADRANT_MIN..=QUADRANT_MAX).contains(&quadrant) {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "quadrant 超出 1..=4: {quadrant}"
+        )));
+    }
+    conn.execute(
+        "UPDATE todos SET quadrant = ?1, updated_at = ?2, version = version + 1 WHERE id = ?3",
+        params![quadrant, now(), id],
     )?;
     get(conn, id)
 }
@@ -95,18 +124,23 @@ fn not_found_or_conflict(conn: &Connection, id: i64, label: &str) -> String {
 /// 乐观锁更新（局域网同步写回）：仅当记录的 version == expected_version 才更新并 +1，
 /// 否则返回 CONFLICT 错误（带 prefix，供桥 handler / 扩展后端识别）。
 /// 不校验（expected = None）时等价于普通更新，供主 UI 本地写回使用。
+/// 乐观锁更新（标题 + 四象限；扩展桥 / AI 工具侧先把旧 priority 语义经
+/// priority_to_quadrant 映射再传入）。expected_version 命中才更新，否则 CONFLICT。
 pub fn update_with_version(
     conn: &Connection,
     id: i64,
     title: &str,
-    priority: i64,
+    quadrant: i64,
     expected_version: Option<i64>,
 ) -> Result<Todo, String> {
+    if !(QUADRANT_MIN..=QUADRANT_MAX).contains(&quadrant) {
+        return Err(format!("INVALID: quadrant 超出 1..=4: {quadrant}"));
+    }
     let affected = conn
         .execute(
-            "UPDATE todos SET title = ?1, priority = ?2, updated_at = ?3, version = version + 1
+            "UPDATE todos SET title = ?1, quadrant = ?2, updated_at = ?3, version = version + 1
              WHERE id = ?4 AND (?5 IS NULL OR version = ?5)",
-            params![title, priority, now(), id, expected_version],
+            params![title, quadrant, now(), id, expected_version],
         )
         .map_err(|e| e.to_string())?;
     if affected == 0 {
@@ -635,6 +669,7 @@ pub fn row_to_todo(row: &rusqlite::Row) -> Result<Todo> {
         repeat_done_count: row.get(24)?,
         repeat_last_done_at: row.get(25)?,
         remind_notify_mode: row.get(26)?,
+        quadrant: row.get(27)?,
     })
 }
 
@@ -736,9 +771,9 @@ mod tests {
     fn update_changes_title_and_priority() {
         let conn = setup();
         let t = create(&conn, "旧标题", None, None).unwrap();
-        let updated = update(&conn, t.id, "新标题", 2).unwrap();
+        let updated = update(&conn, t.id, "新标题").unwrap();
         assert_eq!(updated.title, "新标题");
-        assert_eq!(updated.priority, 2);
+        assert_eq!(updated.quadrant, 4); // update 只改名，象限不动（priority 已退役）
     }
 
     #[test]
@@ -855,22 +890,53 @@ mod tests {
         let t = create(&conn, "原标题", None, None).unwrap();
         assert_eq!(t.version, 0);
 
-        // 版本命中：更新并自增 version
-        let updated = update_with_version(&conn, t.id, "新标题", 1, Some(0)).unwrap();
+        // 版本命中：更新并自增 version（第 4 参现为 quadrant，合法值 1..=4）
+        let updated = update_with_version(&conn, t.id, "新标题", 2, Some(0)).unwrap();
         assert_eq!(updated.title, "新标题");
+        assert_eq!(updated.quadrant, 2);
         assert_eq!(updated.version, 1);
 
         // 版本不匹配：返回 CONFLICT，数据不被覆盖
-        let err = update_with_version(&conn, t.id, "冲突写入", 2, Some(0)).unwrap_err();
+        let err = update_with_version(&conn, t.id, "冲突写入", 1, Some(0)).unwrap_err();
         assert!(err.starts_with("CONFLICT"));
         let t2 = get(&conn, t.id).unwrap();
         assert_eq!(t2.title, "新标题");
         assert_eq!(t2.version, 1);
 
         // 不校验（None）等价普通更新
-        let local = update_with_version(&conn, t.id, "本地直写", 0, None).unwrap();
+        let local = update_with_version(&conn, t.id, "本地直写", 4, None).unwrap();
         assert_eq!(local.title, "本地直写");
         assert_eq!(local.version, 2);
+    }
+
+    #[test]
+    fn update_with_version_rejects_invalid_quadrant() {
+        let conn = setup();
+        let t = create(&conn, "象限校验", None, None).unwrap();
+        let err = update_with_version(&conn, t.id, "越界", 0, None).unwrap_err();
+        assert!(err.starts_with("INVALID"), "quadrant=0 必须被拒：{err}");
+        assert_eq!(get(&conn, t.id).unwrap().quadrant, 4, "非法值不得写库");
+    }
+
+    #[test]
+    fn set_quadrant_roundtrip_and_validate() {
+        let conn = setup();
+        let t = create(&conn, "挪象限", None, None).unwrap();
+        assert_eq!(t.quadrant, 4, "新建默认落「不重要不紧急」");
+        let moved = set_quadrant(&conn, t.id, 1).unwrap();
+        assert_eq!(moved.quadrant, 1);
+        assert!(moved.version > t.version, "象限改写走乐观锁自增");
+        assert!(set_quadrant(&conn, t.id, 5).is_err());
+        assert!(set_quadrant(&conn, t.id, 0).is_err());
+    }
+
+    #[test]
+    fn priority_to_quadrant_matches_migration_semantics() {
+        // 与迁移回填同一映射：普通→4、重要→2、紧急→1
+        assert_eq!(priority_to_quadrant(0), 4);
+        assert_eq!(priority_to_quadrant(1), 2);
+        assert_eq!(priority_to_quadrant(2), 1);
+        assert_eq!(priority_to_quadrant(9), 4, "越界值按普通处理");
     }
 
     #[test]
@@ -893,7 +959,7 @@ mod tests {
         let conn = setup();
         let t = create(&conn, "待删", None, None).unwrap();
         // 先改一次让 version=1
-        update_with_version(&conn, t.id, "已改", 0, Some(0)).unwrap();
+        update_with_version(&conn, t.id, "已改", 4, Some(0)).unwrap();
 
         // 用旧版本删除：CONFLICT，记录仍存在
         let err = delete_with_version(&conn, t.id, Some(0)).unwrap_err();
@@ -929,7 +995,7 @@ mod tests {
         let t = create(&conn, "原始", None, None).unwrap();
         assert_eq!(t.version, 0);
 
-        let u = update(&conn, t.id, "改标题", 2).unwrap();
+        let u = update(&conn, t.id, "改标题").unwrap();
         assert_eq!(u.version, 1);
 
         let g = toggle(&conn, t.id).unwrap();
@@ -943,7 +1009,7 @@ mod tests {
     fn with_version_reports_not_found_for_missing_id() {
         // 记录不存在必须报 NOT_FOUND 而非 CONFLICT（同步端不应反复重试一条已删记录）
         let conn = setup();
-        let err = update_with_version(&conn, 9999, "x", 0, Some(0)).unwrap_err();
+        let err = update_with_version(&conn, 9999, "x", 4, Some(0)).unwrap_err();
         assert!(err.starts_with("NOT_FOUND"), "{err}");
         let err = toggle_with_version(&conn, 9999, None).unwrap_err();
         assert!(err.starts_with("NOT_FOUND"), "{err}");
@@ -952,9 +1018,9 @@ mod tests {
         let err = delete_with_version(&conn, 9999, None).unwrap_err();
         assert!(err.starts_with("NOT_FOUND"), "{err}");
 
-        // 对照：记录存在但版本不匹配仍报 CONFLICT
+        // 对照：记录存在但版本不匹配仍报 CONFLICT（quadrant 必须合法，0 会先撞 INVALID）
         let t = create(&conn, "存在", None, None).unwrap();
-        let err = update_with_version(&conn, t.id, "x", 0, Some(5)).unwrap_err();
+        let err = update_with_version(&conn, t.id, "x", 4, Some(5)).unwrap_err();
         assert!(err.starts_with("CONFLICT"), "{err}");
     }
 

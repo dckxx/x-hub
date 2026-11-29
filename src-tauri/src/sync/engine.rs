@@ -435,7 +435,7 @@ fn load_note(conn: &Connection, id: i64) -> Option<crate::models::Note> {
 // repo 模块的行转换是私有 fn——这里用等价的列序读取（列清单以 repo 常量为准，避免双写漂移）。
 // 若 repo 增列，此处的编译期断言（下方 tests::cols_aligned）会先炸。
 fn todo_row_to_model(r: &rusqlite::Row) -> rusqlite::Result<crate::models::Todo> {
-    // 列序必须与 repo::todo::COLS 逐字一致（remind_notify_mode 在最后一位）
+    // 列序必须与 repo::todo::COLS 逐字一致（quadrant 在最后一位）
     Ok(crate::models::Todo {
         id: r.get(0)?,
         title: r.get(1)?,
@@ -464,6 +464,7 @@ fn todo_row_to_model(r: &rusqlite::Row) -> rusqlite::Result<crate::models::Todo>
         repeat_done_count: r.get(24)?,
         repeat_last_done_at: r.get(25)?,
         remind_notify_mode: r.get(26)?,
+        quadrant: r.get(27)?,
     })
 }
 
@@ -636,6 +637,7 @@ mod tests {
 
     #[test]
     fn byte_budget_splits_batch_and_oversize_row_still_goes_alone() {
+        let _limit_guard = lock_record_limit();
         // 单批必须同时守住条数与字节：100 条大笔记能轻松超服务端批总量 → 整批 413，
         // 而队列头不变，下次重试还是同一批，同步就此永久卡死（2026-11 实测）。
         let conn = db::init_in_memory().unwrap();
@@ -657,8 +659,18 @@ mod tests {
         assert_eq!(b2.consumed[0].entity, "note");
     }
 
+    /// 进程级 RECORD_LIMIT 是全局单例（运行时自适应阈值），并行测试里谁收紧谁还原
+    /// 存在窗口：byte_budget 的 800KB 大笔记会被别例的 64KB 阈值误判成超限
+    /// （实测踩过：加测后调度一变就间歇红）。三个碰阈值的用例共用这把测试锁互斥；
+    /// 锁中毒（有测试 panic）时强行进入，避免连环失败。
+    fn lock_record_limit() -> std::sync::MutexGuard<'static, ()> {
+        static RECORD_LIMIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        RECORD_LIMIT_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     #[test]
     fn record_over_server_limit_is_prechecked_out_with_details() {
+        let _limit_guard = lock_record_limit();
         // 单条密文超服务端上限（2MiB）：本地预检直接跳过 + 清 outbox（oversize 列表），
         // 不入 items/consumed——发送只会被拒，留着它就堵住队列头（2026-11 实测卡死）。
         // 小条目不受影响，照常进批。
@@ -686,6 +698,7 @@ mod tests {
 
     #[test]
     fn shrink_record_limit_adapts_to_older_server() {
+        let _limit_guard = lock_record_limit();
         // 部署的服务端可能比默认上限旧/小（实测旧版 256KB 且整批 413）：
         // commands 层收到整批 TOO_LARGE 后调 shrink_record_limit 收紧阈值，
         // 重建批次时超限条目直接走本地预检，不再反复撞 413。

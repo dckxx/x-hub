@@ -1,6 +1,6 @@
 /**
  * 锁文件里的下载地址只能是公网 npm。
- * 内网源（例如 mirrors.casiosz.cn）在 GitHub CI 上解析不了，npm ci 会失败。
+ * 内网源（例如 mirrors.example-internal.cn）在 GitHub CI 上解析不了，npm ci 会失败。
  *
  *   node scripts/check-npm-registry.mjs          发现内网源就失败
  *   node scripts/check-npm-registry.mjs --fix    先改成 registry.npmjs.org 再检查

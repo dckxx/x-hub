@@ -97,6 +97,121 @@ pub async fn device_delete(path: &str, token: &str, device_id: &str) -> Result<V
     send(reqwest::Method::DELETE, path, token, Some(device_id), None).await
 }
 
+/// 下载一张图片的密文（原始字节）+ 解密所需的头。
+///
+/// 与 `device_get` 分开：资产端点回的是 `application/octet-stream`，走 JSON 解析必失败。
+/// 返回 `(密文, nonce_b64, key_version)`——服务端把这两个值放头里（协议 §13.3）。
+pub async fn device_get_asset(
+    path: &str,
+    token: &str,
+    device_id: &str,
+) -> Result<(Vec<u8>, String, i64), String> {
+    let url = format!("{}{}", base_url(), path);
+    let c = client()?;
+    let resp = c
+        .request(reqwest::Method::GET, &url)
+        .bearer_auth(token)
+        .headers(device_headers(Some(device_id)))
+        .send()
+        .await
+        .map_err(|e| format!("NETWORK_ERROR: {e}"))?;
+    let status = resp.status();
+    let header = |name: &str| -> String {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let nonce_b64 = header("x-asset-nonce");
+    let key_version: i64 = header("x-asset-key-version").parse().unwrap_or(0);
+    if !status.is_success() {
+        // 404 = 云端没有这张图（还没传到 / 已被回收）。调用方据此跳过而不是报错——
+        // 一张图缺失不该阻断整轮同步（协议 §13.4「失败不阻断」）。
+        if status.as_u16() == 404 {
+            return Err("ASSET_NOT_FOUND".into());
+        }
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err("AUTH_REVOKED: 设备授权已失效".into());
+        }
+        return Err(format!("HTTP_{}: 下载图片失败", status.as_u16()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("NETWORK_ERROR: {e}"))?
+        .to_vec();
+    Ok((bytes, nonce_b64, key_version))
+}
+
+/// 带 body 的 DELETE（图片回收要上报保留清单）。
+/// reqwest 的 DELETE 允许 body，服务端用 `c.req.json()` 读取——与 GET 不能带 body 不同。
+pub async fn device_delete_json(
+    path: &str,
+    token: &str,
+    device_id: &str,
+    body: Value,
+) -> Result<Value, String> {
+    send(reqwest::Method::DELETE, path, token, Some(device_id), Some(body)).await
+}
+
+/// 上传一张图片的密文（原始字节，不走 base64——大图 base64 会让体积与内存都翻倍）。
+/// nonce / key_version 走头：它们是解密所需的明文元数据（与 sync_records 那两个字段同性质）。
+pub async fn device_put_asset(
+    path: &str,
+    token: &str,
+    device_id: &str,
+    nonce_b64: &str,
+    key_version: i64,
+    bytes: Vec<u8>,
+) -> Result<Value, String> {
+    let url = format!("{}{}", base_url(), path);
+    let c = client()?;
+    let mut headers = device_headers(Some(device_id));
+    if let Ok(v) = reqwest::header::HeaderValue::from_str(nonce_b64) {
+        headers.insert(reqwest::header::HeaderName::from_static("x-asset-nonce"), v);
+    }
+    if let Ok(v) = reqwest::header::HeaderValue::from_str(&key_version.to_string()) {
+        headers.insert(reqwest::header::HeaderName::from_static("x-key-version"), v);
+    }
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/octet-stream"),
+    );
+    let resp = c
+        .request(reqwest::Method::PUT, &url)
+        .bearer_auth(token)
+        .headers(headers)
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| format!("NETWORK_ERROR: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let parsed: Option<Value> = serde_json::from_str(&text).ok();
+        let code = parsed
+            .as_ref()
+            .and_then(|v| v.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("HTTP_ERROR");
+        let msg = parsed
+            .as_ref()
+            .and_then(|v| v.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(format!("AUTH_REVOKED: {}", if msg.is_empty() { "设备授权已失效" } else { msg }));
+        }
+        return Err(format!(
+            "{}: {}",
+            code.to_uppercase(),
+            if msg.is_empty() { format!("服务端返回 {}", status.as_u16()) } else { msg.to_string() }
+        ));
+    }
+    serde_json::from_str(&text).map_err(|e| format!("INTERNAL: 响应解析失败 {e}"))
+}
+
 /// 设备名（X-Device-Label 复用 account 的口径：COMPUTERNAME 优先）
 pub fn device_name() -> String {
     crate::account::device_label()

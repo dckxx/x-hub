@@ -87,6 +87,17 @@ export function doneAtLabel(
 }
 
 /**
+ * 绝对时刻文案 `YYYY年M月D日 HH:MM`（后端 UTC 字符串入参，内部补 Z 解析）。
+ * 导出用：创建/完成时间写进文件一律用绝对时间——「今天 18:00」离开上下文就没意义了。
+ * 解析失败（旧数据缺失/格式异常）返回 null，调用方自行决定是否省略。
+ */
+export function fmtServerTimeFull(s: string | null): string | null {
+  const d = parseServerDate(s)
+  if (!d) return null
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${fmtHM(d.getTime())}`
+}
+
+/**
  * 完整截止文案（悬停提示/明细用）：`YYYY年M月D日 HH:MM`。
  * 当天结束（23:5x，日期型截止的约定时刻）不显示时间，避免把「今天做完就行」说成 23:59。
  */

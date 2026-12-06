@@ -645,8 +645,13 @@ pub fn run() {
                 Ok(bytes) => tauri::http::Response::builder()
                     .header("Content-Type", mime)
                     .header("Access-Control-Allow-Origin", "*")
-                    // 内容哈希命名 ⇒ 同名即同内容，可长缓存
-                    .header("Cache-Control", "public, max-age=31536000, immutable")
+                    // ⚠️ 不能写 immutable 长缓存：内容哈希命名确实保证「同名即同内容」，
+                    // 但那是在**同一台机器内部**成立的。云同步会在运行期把缺失的图
+                    // 从云端下载落盘（sync::assets::download_asset），而此前的 404
+                    // 已被 WebView 缓存成「打不开」；immutable 会让那次失败缓存永不
+                    // 过期，表现为「同步明明下载了，笔记里还是破图」。
+                    // 短缓存：正常浏览走缓存，下载补齐后一分钟内自愈。
+                    .header("Cache-Control", "public, max-age=60")
                     .body(bytes)
                     .unwrap(),
                 Err(_) => tauri::http::Response::builder()
@@ -1131,6 +1136,7 @@ pub fn run() {
             sync::commands::sync_device_list,
             sync::commands::sync_revoke_device,
             sync::commands::sync_disable,
+            sync::commands::sync_change_passphrase,
             commands::list_resources,
             commands::create_resource,
             commands::update_resource,
@@ -1226,6 +1232,7 @@ pub fn run() {
             commands::unfloat_countdown,
             commands::set_countdown_card_visible,
             commands::list_snippets,
+            commands::list_snippet_tags,
             commands::create_snippet,
             commands::update_snippet,
             commands::delete_snippet,

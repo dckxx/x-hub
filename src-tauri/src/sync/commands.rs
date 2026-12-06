@@ -322,6 +322,10 @@ pub async fn sync_now(app: AppHandle, state: State<'_, DbState>) -> Result<Value
     let mut pushed = 0usize;
     let mut push_failed = 0usize;
     let mut rejected_total = 0usize;
+    /// 被丢弃条目的可读标识（entity uid 标题），用于本轮末尾汇总一条日志。
+    /// 单条丢弃的明细日志在循环里已打，但一轮可能有几十条——汇总一行才好排查
+    /// 「到底哪几篇没上去」。
+    let mut rejected_list: Vec<String> = Vec::new();
     for _batch_round in 0..50 {
         let batch = {
             let conn = lock(&state)?;
@@ -336,6 +340,9 @@ pub async fn sync_now(app: AppHandle, state: State<'_, DbState>) -> Result<Value
         // 「N 条被服务端拒收」提示随之带到界面），明细日志在 engine 里已打
         if !batch.oversize.is_empty() {
             rejected_total += batch.oversize.len();
+            for e in &batch.oversize {
+                rejected_list.push(format!("{}:{}", e.entity, e.uid.as_deref().unwrap_or("?")));
+            }
             let conn = lock(&state)?;
             engine::clear_consumed(&conn, &batch.oversize).map_err(err_str)?;
         }
@@ -401,6 +408,7 @@ pub async fn sync_now(app: AppHandle, state: State<'_, DbState>) -> Result<Value
                 // 只有 stale 才值得重试——那是本端旧了，重拉后自然收敛。
                 Some("rejected") => {
                     rejected_total += 1;
+                    rejected_list.push(format!("{}:{}", entry.entity, entry.uid.as_deref().unwrap_or("?")));
                     consumed.push(entry.clone());
                     log::warn!(
                         "[云同步] 服务端拒收，已跳过: entity={} uid={} reason={}",
@@ -421,11 +429,155 @@ pub async fn sync_now(app: AppHandle, state: State<'_, DbState>) -> Result<Value
         tokio::time::sleep(std::time::Duration::from_millis(engine::PUSH_MIN_INTERVAL_MS)).await;
     }
 
+    // ---- 图片资产：先下载本地缺失的，再补传云端缺的 ----
+    // 单独一段而不是塞进 push 批次：正文单条上限 2MB，截图动辄 1~2MB，
+    // 两者混在一条 payload 里会把笔记本身推到超限。
+    // 失败不阻断本轮同步（文字已经上去了），下轮再补——与 outbox 失败的语义一致。
+    let mut assets_uploaded = 0usize;
+    let mut assets_downloaded = 0usize;
+    let (space_id, key_version) = {
+        let conn = lock(&state)?;
+        (
+            repo::meta_get(&conn, engine::META_SPACE).map_err(err_str)?.unwrap_or_default(),
+            engine::status(&conn).key_version,
+        )
+    };
+    if !space_id.is_empty() {
+        // asset_key 由 record_key 现推（见 crypto::derive_asset_key）：老安装不用重新输口令
+        let asset_key = crypto::derive_asset_key(&record_key, &space_id);
+
+        // 网络调用全在锁外：先拿云端清单（失败按空集处理，多传幂等）。
+        // 下载与上传都依赖它：下载要知道「云端有没有这张」，上传要知道「传过没有」。
+        let remote = super::assets::remote_asset_ids(&device_token, &device_id)
+            .await
+            .unwrap_or_default();
+
+        // ---- 下载：把正文引用、本地却缺失的图取回来 ----
+        // 换机 / 重装 / 手滑删了 images 目录之后，笔记里的图只存在于云端。
+        // 早于本条修复的版本只有上传没有下载，用户看到的是「图片全部打不开」。
+        // 放在上传之前做：先补齐本地缺失，再算上传清单，避免刚下回来的图又被当成
+        // 「云端没有」重传一遍。
+        let missing = {
+            let conn = lock(&state)?;
+            super::assets::collect_missing_assets(&conn, &remote)
+        };
+        match missing {
+            Ok(ids) if !ids.is_empty() => {
+                log::info!("[云同步] 图片同步：本地缺失 {} 张，开始下载", ids.len());
+                for id in &ids {
+                    match super::assets::download_asset(
+                        &device_token,
+                        &device_id,
+                        &asset_key,
+                        &space_id,
+                        id,
+                    )
+                    .await
+                    {
+                        Ok(Some(_)) => assets_downloaded += 1,
+                        // 清单说云端有、实际 404：并发回收导致，跳过即可
+                        Ok(None) => {}
+                        Err(e) => log::warn!("[云同步] 图片下载失败 {id}: {e}"),
+                    }
+                }
+                if assets_downloaded > 0 {
+                    log::info!("[云同步] 图片同步：下载 {assets_downloaded} 张");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("[云同步] 收集缺失图片失败: {e}"),
+        }
+
+        // 锁内只读正文，算完立刻放锁
+        let pending = {
+            let conn = lock(&state)?;
+            super::assets::collect_pending_assets(&conn, &remote, key_version)
+        };
+        match pending {
+            Ok(items) => {
+                for (id, bytes) in &items {
+                    match super::assets::upload_asset(
+                        &device_token,
+                        &device_id,
+                        &asset_key,
+                        &space_id,
+                        key_version,
+                        id,
+                        bytes,
+                    )
+                    .await
+                    {
+                        Ok(_) => assets_uploaded += 1,
+                        Err(e) => log::warn!("[云同步] 图片上传失败 {id}: {e}"),
+                    }
+                }
+                if assets_uploaded > 0 {
+                    log::info!("[云同步] 图片同步：上传 {assets_uploaded} 张");
+                }
+
+                // ---- 孤儿回收：云端有、但本地已无任何引用的图片删掉 ----
+                //
+                // ⚠️ 前置条件（缺一不可，否则**跳过回收**）：
+                // 本轮的拉取与推送必须全部干净。原因：保留清单是从本地库算出来的，
+                // 而本地库的内容可能还没收敛——
+                //   · pull 有 failed → 有的笔记没解密落库，它引用的图片在清单里缺席
+                //   · push 有 failed / rejected → 本地记录没上云，云端视角与本地不一致
+                // 这两种情况下算出来的清单是**残缺的**，据此回收会删掉仍被引用的图片。
+                // 虽然现在桌面端也会下载缺失的图（本函数上方那段），但回收删掉的是
+                // **云端**副本：若某台设备本地也没有这张图，删了就再也取不回来。
+                // 所以宁可留下孤儿资产（下轮干净时再回收），也绝不在没对账平时动手。
+                let sync_clean = failed_total == 0 && push_failed == 0 && rejected_total == 0;
+                if !sync_clean {
+                    log::warn!(
+                        "[云同步] 本轮同步未收敛（拉取失败 {failed_total} / 推送失败 {push_failed} / 被拒 {rejected_total}），跳过图片回收"
+                    );
+                } else {
+                    let keep = {
+                        let conn = lock(&state)?;
+                        super::assets::local_referenced_asset_ids(&conn)
+                    };
+                    match keep {
+                        Ok(keep) => {
+                            // 清单空 → reclaim_remote_assets 内部直接 Err，不会发请求
+                            match super::assets::reclaim_remote_assets(&device_token, &device_id, &keep).await {
+                                Ok(0) => {}
+                                Ok(n) => log::info!(
+                                    "[云同步] 图片回收：删除 {n} 张云端孤儿资产（保留 {} 张）",
+                                    keep.len()
+                                ),
+                                Err(e) => log::warn!("[云同步] 图片回收失败（下轮重试）: {e}"),
+                            }
+                        }
+                        // 失败即跳过：残缺清单不能拿去删东西
+                        Err(e) => log::warn!("[云同步] 计算保留清单失败，跳过回收: {e}"),
+                    }
+                }
+            }
+            Err(e) => log::warn!("[云同步] 收集待传图片失败: {e}"),
+        }
+    }
+
     // ---- 收敛：push 中出现 stale/equal 后窄拉一轮 ----
     // （MVP：整页轻拉一次；出现高频冲突再升级为按 uid 过滤）
 
-    if applied_total > 0 {
-        let _ = app.emit("sync-applied", json!({ "applied": applied_total }));
+    // 被丢弃条目汇总：这些**不会自动重试**（已清出 outbox），对用户等于永久不上云。
+    // 打一条 WARN 把清单列全，排查「某条数据为什么别的设备看不到」时不用翻几十行日志。
+    if !rejected_list.is_empty() {
+        log::warn!(
+            "[云同步] 本轮共 {} 条因体积超限/服务端拒收被丢弃（不会重试，需用户拆分后重新保存）: {}",
+            rejected_list.len(),
+            rejected_list.join(", ")
+        );
+    }
+
+    // 应用过远端记录、或下载过图片，都要让前端重载。
+    // 图片下载不走任何 *-changed 通道（Rust 直接写盘），前端不知道本地文件已补齐；
+    // 只发 sync-applied 给记录是够的——前端收到后会刷新 notes，编辑器据此重挂图片。
+    if applied_total > 0 || assets_downloaded > 0 {
+        let _ = app.emit(
+            "sync-applied",
+            json!({ "applied": applied_total, "assetsDownloaded": assets_downloaded }),
+        );
     }
     Ok(json!({
         "applied": applied_total,
@@ -434,6 +586,10 @@ pub async fn sync_now(app: AppHandle, state: State<'_, DbState>) -> Result<Value
         // 被服务端按条拒收（数据本身不可接受，已跳过）：界面要明确告知，
         // 否则用户只会看到「同步完成」而某些条目悄悄没上云
         "rejected": rejected_total,
+        // 本轮补传的图片张数（SyncPanel 可据此展示「同步了 N 张图」）
+        "assets": assets_uploaded,
+        // 本轮下载回来的图片张数（换机/重装时补齐本地缺失的图）
+        "assetsDownloaded": assets_downloaded,
     }))
 }
 
@@ -468,18 +624,259 @@ pub async fn sync_disable(state: State<'_, DbState>) -> Result<Value, String> {
         let _ = repo::meta_del(&conn, engine::META_SPACE);
         let _ = repo::meta_del(&conn, engine::META_DEVICE);
         let _ = repo::meta_del(&conn, engine::META_PULL_SEQ);
+        // ⚠️ `initial_pushed` 必须一起清：它是「本机已做过一次全量推送」的标记，
+        // 而 sync_enable 重新开启时会建/轮换到一个**新空间**——那个空间里什么都没有。
+        // 不清标记的后果（2026-12-06 实测）：重新开启后 mark_all_dirty_if_first_push
+        // 直接返回 0，本地存量一条都不会推上去，云端永远空着。
+        let _ = repo::meta_del(&conn, engine::META_INITIAL_PUSHED);
+        // outbox 也要一并清空：它承载的是「推给旧空间」的意图，而旧空间的 device
+        // 已经吊销。留着只会在新空间里重放一批旧处理态（且可能含用户已删的行）。
+        // 新空间的全量推送由 initial_pushed 重置后重新标脏覆盖。
+        let _ = conn.execute("DELETE FROM sync_outbox", []);
     }
     Ok(json!({ "ok": true }))
 }
 
+/// 更换同步口令（全量重加密轮换）。
+///
+/// 顺序**不可调换**，每一步都是为了让「中途失败也不会锁死空间」：
+///
+///   ① 拉取云端全部密文（用**旧钥匙**解密成明文）
+///   ② 本地派生新 master / record_key（新盐由本端生成）
+///   ③ 用**新钥匙**重新加密 → `POST /sync/repush`（只接受更高 key_version）
+///   ④ 全部成功后**才**调 `/sync/spaces/:id/passphrase` 换服务端的盐与 key_version
+///
+/// 为什么必须最后才换 salt：`/passphrase` 一执行，服务端就声明「本空间用新盐 + 新
+/// key_version」。若此刻库里还有旧钥匙密文，新钥匙解不开（AAD 里 key_version 不符）、
+/// 旧盐又已被覆盖导致旧钥匙再也算不出来 —— 空间数据永久锁死。
+/// 服务端侧还有一道门控（旧密文没搬完就 409），这里是第二道。
+///
+/// 只需要一个口令参数（新口令）；旧钥匙从系统钥匙串取，不需要用户再输一次旧口令。
+#[tauri::command]
+pub async fn sync_change_passphrase(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    new_passphrase: String,
+) -> Result<Value, String> {
+    if new_passphrase.trim().chars().count() < 8 {
+        return Err("新口令至少 8 位".into());
+    }
+
+    // ---- 锁段 1：读绑定、旧 key_version、生成新盐 ----
+    let (space_id, device_id, old_key_version) = {
+        let conn = lock(&state)?;
+        let s = engine::status(&conn);
+        match (s.space_id, s.device_id) {
+            (Some(sp), Some(d)) => (sp, d, s.key_version),
+            _ => return Err("NOT_PAIRED: 尚未开启云同步".into()),
+        }
+    };
+    let old_key = crypto::load_record_key().ok_or("NO_KEY: 请先设置同步口令")?;
+    let device_token = crypto::load_device_token().ok_or("NOT_PAIRED: 请重新开启云同步")?;
+    let new_salt: [u8; 16] = random_bytes(16)?.try_into().expect("16 字节盐");
+
+    // ---- 拉取云端全部记录（锁外 HTTP）----
+    // 换口令必须覆盖**云端所有行**，不只是本地已有的那些（别的设备可能推过本地没有的数据）。
+    // 分页上限 50 页 × 200 条 = 1 万条封顶；超过就明确报错，别做半套。
+    let mut all: Vec<serde_json::Value> = Vec::new();
+    let mut since: i64 = 0;
+    for _ in 0..50 {
+        let resp = api::device_get(
+            &format!("/sync/changes?since={since}&limit=200"),
+            &device_token,
+            &device_id,
+        )
+        .await
+        .map_err(|e| auth_error(&state, e))?;
+        let changes = resp["changes"].as_array().cloned().unwrap_or_default();
+        if changes.is_empty() {
+            break;
+        }
+        let page_last = changes
+            .iter()
+            .filter_map(|c| c["seq"].as_i64())
+            .max()
+            .unwrap_or(since);
+        all.extend(changes);
+        if resp["has_more"].as_bool() != Some(true) || page_last <= since {
+            break;
+        }
+        since = page_last;
+        tokio::task::yield_now().await;
+    }
+    if all.len() >= 50 * 200 {
+        return Err("云端记录超过 1 万条，暂不支持在线换口令；请联系支持".into());
+    }
+
+    // ---- 逐条解密（旧钥匙）→ 重加密（新钥匙）----
+    let new_master = crypto::derive_master(&new_passphrase, &new_salt);
+    let new_record_key = crypto::derive_record_key(&new_master, &space_id);
+    let new_recovery_prf = crypto::derive_recovery_prf(&new_master, &space_id);
+    let new_key_version = old_key_version + 1;
+
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    let mut failed = 0usize;
+    for ch in &all {
+        let entity = ch["entity"].as_str().unwrap_or_default();
+        let uid = ch["uid"].as_str().unwrap_or_default();
+        let updated_at = ch["updated_at"].as_i64().unwrap_or(0);
+        let nonce_b64 = ch["nonce"].as_str().unwrap_or_default();
+        let ct_b64 = ch["payload_ct"].as_str().unwrap_or_default();
+
+        // 已经是新版本的行（重复执行 / 上次中途成功过）：原样搬过去，不必再解密
+        if ch["key_version"].as_i64().unwrap_or(1) >= new_key_version {
+            items.push(json!({
+                "entity": entity,
+                "uid": uid,
+                "updated_at": updated_at,
+                "deleted_at": ch["deleted_at"].clone(),
+                "key_version": new_key_version,
+                "nonce": nonce_b64,
+                "payload_ct": ct_b64,
+            }));
+            continue;
+        }
+
+        let nonce = match decode_b64(nonce_b64) {
+            Ok(v) if v.len() == crypto::NONCE_LEN => v,
+            _ => {
+                failed += 1;
+                continue;
+            }
+        };
+        let ct = match decode_b64(ct_b64) {
+            Ok(v) => v,
+            Err(_) => {
+                failed += 1;
+                continue;
+            }
+        };
+        let plain = match crypto::open_record(
+            &old_key,
+            entity,
+            uid,
+            updated_at,
+            nonce.as_slice().try_into().unwrap(),
+            &ct,
+        ) {
+            Ok(p) => p,
+            Err(_) => {
+                // 旧钥匙解不开：要么本机钥匙不对，要么这批里混着更早的 key_version。
+                // 直接放弃整轮 —— 带着「解不开的行」去换 salt 就是锁死空间。
+                failed += 1;
+                continue;
+            }
+        };
+        let mut new_nonce = [0u8; crypto::NONCE_LEN];
+        getrandom::fill(&mut new_nonce).map_err(err_str)?;
+        let new_ct = crypto::seal_record(
+            &new_record_key,
+            entity,
+            uid,
+            updated_at,
+            &plain,
+            &new_nonce,
+        )?;
+        items.push(json!({
+            "entity": entity,
+            "uid": uid,
+            "updated_at": updated_at,
+            "deleted_at": ch["deleted_at"].clone(),
+            "key_version": new_key_version,
+            "nonce": base64_encode(&new_nonce),
+            "payload_ct": base64_encode(&new_ct),
+        }));
+    }
+
+    if failed > 0 {
+        return Err(format!(
+            "有 {failed} 条记录无法用当前口令解密，换口令已中止（空间未被改动）。\
+             请确认本机同步正常后再试，或联系支持"
+        ));
+    }
+
+    // ---- 把「本地有、云端还没有」的行也一起搬过去 ----
+    // 只搬云端现有行会漏掉：用户刚建/刚改、还没推上去的条目。它们此刻只存在于本地，
+    // 而换完口令后 outbox 里的脏标记仍在 —— 下一轮 sync_now 会用新钥匙推上去，
+    // 所以这里**不需要**额外处理（也就不会漏）。加这段注释是为了说明「为什么可以不搬」，
+    // 避免以后有人误以为漏了又加一层重复推送。
+    if items.is_empty() {
+        log::info!("[云同步] 换口令：云端没有密文要搬（空空间），直接换 salt");
+    }
+
+    // ---- 分批 repush（锁外 HTTP；条数与字节双预算同 push）----
+    let mut resent = 0usize;
+    for chunk in items.chunks(engine::PUSH_BATCH_ITEMS) {
+        let resp = api::device_post(
+            "/sync/repush",
+            &device_token,
+            &device_id,
+            json!({ "items": chunk }),
+        )
+        .await
+        .map_err(|e| auth_error(&state, e))?;
+        let results = resp["results"].as_array().cloned().unwrap_or_default();
+        for r in &results {
+            match r["status"].as_str() {
+                Some("ok") => resent += 1,
+                // equal = 这一条已经是新版本（幂等重放），算成功
+                Some("equal") => {}
+                Some("rejected") => {
+                    return Err(format!(
+                        "重加密提交被拒收（{}）：换口令已中止，空间未被改动",
+                        r["error"].as_str().unwrap_or("unknown")
+                    ));
+                }
+                _ => {
+                    return Err("重加密提交未获确认：换口令已中止，空间未被改动".into());
+                }
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+
+    // ---- 换服务端的盐与 key_version（这一步一旦成功就不可逆）----
+    // 注意是 POST（服务端 `sync.post("/sync/spaces/:id/passphrase")`），不是 PUT。
+    api::owner_post(
+        &format!("/sync/spaces/{space_id}/passphrase"),
+        json!({
+            "kdf_salt": crypto::hex_encode(&new_salt),
+            "kdf_params": kdf_params_json(),
+            "recovery_hash": sha256_hex(&new_recovery_prf),
+            "expect_key_version": new_key_version,
+        }),
+    )
+    .await
+    .map_err(owner_auth_error)?;
+
+    // ---- 落本机新钥匙（最后一步；失败则提示重新开启同步）----
+    crypto::store_keys(&new_record_key, &new_recovery_prf)
+        .map_err(|e| format!("服务端已换口令，但写入本机钥匙串失败：{e}。请关掉再重新开启云同步并输入新口令"))?;
+    {
+        let conn = lock(&state)?;
+        repo::meta_set(&conn, engine::META_KEY_VERSION, &new_key_version.to_string()).map_err(err_str)?;
+        // 游标重置：repush 给每条都分配了新的 seq（更高），不重置的话本机拉不到这些新密文。
+        // 从 0 重扫是安全的：本地已有的行 updated_at 与远端相同 → 判 equal 直接跳过
+        // （本地存的是明文，不需要替换密文）；本地缺的行才会真正落库。
+        repo::meta_set(&conn, engine::META_PULL_SEQ, "0").map_err(err_str)?;
+        // ⚠️ **不能**清 outbox：里面是「已改但还没推上去」的本地编辑。
+        // repush 搬的是云端现有内容，不包含这些待推改动；清掉等于让它们永久丢失。
+        // 留着反而正好——下一轮 sync_now 会用新 record_key 重新加密后推上去
+        //（build_push_items 每次都按当前钥匙现加密，不会带上旧版本密文）。
+    }
+
+    log::info!(
+        "[云同步] 换口令完成: space={space_id} key_version {old_key_version} → {new_key_version}，重加密 {resent} 条"
+    );
+    let _ = app.emit("sync-passphrase-changed", json!({ "keyVersion": new_key_version }));
+    Ok(json!({
+        "keyVersion": new_key_version,
+        "reencrypted": resent,
+        "total": items.len(),
+    }))
+}
+
 /// 自动同步（窗口聚焦 / 定时器 / 配对完成 / 本地改动后调用）。
-///
-/// 手动「立即同步」是同步**唯一**的触发入口曾是本期最严重的可用性缺陷：配对完成后
-/// 桌面一次都没推过，手机上点「立即同步」自然只能拿到空空间（用户看起来就是
-/// 「配对成功但同步不过来」）。这个命令把协议 §6.4 的档 0 触发点补齐：
-/// 静默、节流、失败不打扰用户（outbox 与游标都持久化，下次触发接着来）。
-///
-/// 返回本轮结果；未开启同步 / 节流窗口内返回 `{skipped: true}`。
 #[tauri::command]
 pub async fn sync_auto(app: AppHandle, state: State<'_, DbState>) -> Result<Value, String> {
     if !sync_ready(&state) {
@@ -559,6 +956,11 @@ async fn verify_record_key(device_token: &str, device_id: &str, record_key: &[u8
 fn decode_b64(s: &str) -> Result<Vec<u8>, String> {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.decode(s).map_err(|_| "记录编码不合法".to_string())
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {

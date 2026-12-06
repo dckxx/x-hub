@@ -217,6 +217,11 @@ fn query_list(conn: &Connection, where_clause: &str, id: i64) -> Result<Vec<Todo
     rows.collect()
 }
 
+/// 按待办查附件（单条 todo_id 的读取口）。
+/// 目前前端一次性拉全量（`list_all` → 按 todo_id 分组），生产路径暂未用到这里，
+/// 但它是该表唯一的「单待办维度」读取口，单测也依赖它——保留而非删除，
+/// 将来按需懒加载附件时直接可用。
+#[allow(dead_code)]
 pub fn list_for_todo(conn: &Connection, todo_id: i64) -> Result<Vec<TodoAttachment>> {
     query_list(conn, "WHERE todo_id = ?1", todo_id)
 }

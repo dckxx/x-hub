@@ -521,6 +521,10 @@ pub struct Snippet {
     pub id: i64,
     pub title: String,
     pub content: String,
+    /// 类型标签名列表（轻量自由词，与笔记/待办那两套标签体系无关）。
+    /// 落库为逗号分隔串，这里拆成数组给前端直接用
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub is_pinned: bool,
     pub copy_count: i64,
     pub last_copied_at: String,

@@ -36,6 +36,14 @@ const TIME_MS_MAX: i64 = 4_102_444_800_000;
 /// 倒计时时长/间隔的分钟上限（10 年）：防 `minutes * 60_000` 溢出
 const MAX_COUNTDOWN_MINUTES: i64 = 5_259_600;
 
+/// 工具参数里的 tags 数组（缺省/非数组 → 空）
+fn tags_arg(args: &Value) -> Vec<String> {
+    args.get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).map(|s| s.to_string()).collect())
+        .unwrap_or_default()
+}
+
 fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty())
 }
@@ -991,11 +999,12 @@ impl AgentTool for AddSnippet {
     fn name(&self) -> &'static str { "add_snippet" }
     fn description(&self) -> &'static str { "保存一条提示词/常用片段到提示词百宝箱。" }
     fn level(&self) -> Level { Level::Write }
-    fn parameters(&self) -> Value { json!({"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"}},"required":["title","content"]}) }
+    fn parameters(&self) -> Value { json!({"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"description":"类型标签（可选），如 [\"写作\",\"翻译\"]"}},"required":["title","content"]}) }
     fn execute(&self, args: &Value, ctx: ToolCtx) -> ToolOutcome {
         let Some(title) = arg_str(args, "title") else { return ToolOutcome::err("缺少 title 参数", String::new()) };
         let Some(content) = arg_str(args, "content") else { return ToolOutcome::err("缺少 content 参数", String::new()) };
-        let s = match repo::snippet::create(ctx.conn, title, content) { Ok(s) => s, Err(e) => return db_err(e) };
+        let tags = tags_arg(args);
+        let s = match repo::snippet::create(ctx.conn, title, content, &tags) { Ok(s) => s, Err(e) => return db_err(e) };
         ToolOutcome::ok(format!("已保存「{}」", s.title), format!("已保存提示词 [{}] {}", s.id, s.title))
     }
 }
@@ -1019,8 +1028,14 @@ impl AgentTool for UpdateSnippet {
         let id = s.id;
         let title = arg_str(args, "title").unwrap_or(&s.title);
         let content = arg_str(args, "content").unwrap_or(&s.content);
-        if arg_str(args, "title").is_some() || arg_str(args, "content").is_some() {
-            let _ = match repo::snippet::update(ctx.conn, id, title, content) { Ok(s) => s, Err(e) => return db_err(e) };
+        // 标签：显式传 tags 才覆盖，缺省沿用原标签（update 的落库语义是整份覆盖，
+        // 直接传空数组会把已有标签冲掉——AI 只改标题时不该动分类）
+        let tags = match args.get("tags") {
+            Some(_) => tags_arg(args),
+            None => s.tags.clone(),
+        };
+        if arg_str(args, "title").is_some() || arg_str(args, "content").is_some() || args.get("tags").is_some() {
+            let _ = match repo::snippet::update(ctx.conn, id, title, content, &tags) { Ok(s) => s, Err(e) => return db_err(e) };
         }
         let mut pinned_note = "";
         if let Some(want) = args.get("pinned").and_then(|v| v.as_bool()) {
@@ -1570,7 +1585,7 @@ mod tests {
     #[test]
     fn get_snippet_returns_content_and_errors_on_missing() {
         let conn = crate::db::init_in_memory().unwrap();
-        let s = repo::snippet::create(&conn, "写作润色", "请把下面的文字改写得更简洁：").unwrap();
+        let s = repo::snippet::create(&conn, "写作润色", "请把下面的文字改写得更简洁：", &[]).unwrap();
         let out = GetSnippet.execute(&json!({ "snippet_id": s.id }), ToolCtx::new(&conn));
         assert!(out.ok, "{}", out.summary);
         assert!(out.detail.contains("请把下面的文字改写得更简洁"), "正文要完整返回：{}", out.detail);
@@ -1840,7 +1855,7 @@ mod tests {
         let out = DeleteTodo.execute(&json!({"todo_id": 2026}), ToolCtx::new(&conn));
         assert!(out.ok, "{}", out.summary);
         // 提示词「404」：读/改兜底
-        let s = repo::snippet::create(&conn, "404", "页面不存在").unwrap();
+        let s = repo::snippet::create(&conn, "404", "页面不存在", &[]).unwrap();
         let out = GetSnippet.execute(&json!({"snippet_id": 404}), ToolCtx::new(&conn));
         assert!(out.ok, "{}", out.summary);
         assert!(out.detail.contains("页面不存在"));

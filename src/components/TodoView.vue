@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
-import { Check, CheckCheck, ChevronLeft, ChevronRight, Download, ListTodo, Plus, Trash2, X } from 'lucide-vue-next'
+import { Check, CheckCheck, ChevronLeft, ChevronRight, CornerDownRight, Download, ListTodo, Plus, Trash2, X } from 'lucide-vue-next'
 import { isTauri, tauriApi } from '../api/tauri'
 import { useStore } from '../stores/workbench'
 import type { Todo, TodoOccurrence, TodoTag } from '../api/tauri'
 import { useTodoDrag } from '../composables/useTodoDrag'
 import { useTodoRestore, todoAttachmentSnapshot } from '../composables/useTodoRestore'
+import { useFocusTrap } from '../composables/useFocusTrap'
 import { sanitizeExportFilename } from '../utils/noteExport'
 import { buildTodosMarkdown, type TodoExportItem } from '../utils/todoExport'
 import { calendarCellLabel, calendarDayLabel, festivalOf } from '../utils/lunar'
@@ -20,6 +21,7 @@ import {
   dueBadge,
   fmtDueFull,
   fmtHM,
+  fmtServerTimeFull,
   inDoneHorizon,
   inHorizon,
   isoKey,
@@ -324,7 +326,7 @@ function chipsOf(key: string) {
   }
 }
 
-/** 右侧日历下方「选中那天」的待办清单：点格子切换（默认今天），未完成在前、已完成在后 */
+/** 日历下方「选中那天」的待办清单：点格子切换（默认今天） */
 const selectedDay = ref(isoKey(new Date()))
 const selectedDayLabel = computed(() => {
   const [y, m, d] = selectedDay.value.split('-').map(Number)
@@ -332,13 +334,55 @@ const selectedDayLabel = computed(() => {
 })
 const selectedTodos = computed<Todo[]>(() => realByDay.value.get(selectedDay.value) ?? [])
 
-/** 当天明细拆两段：未完成在前、已完成在后。完成时间只出现在已完成段里，
- *  不和「几点截止」混排——两段时间各占自己的名分。 */
+/** 日历下方「选中那天」的待办明细：未完成在前、已完成在后。
+ *  两段各自**按父子分组成缩进行**（父子关系在明细里必须能一眼看出来）：
+ *  子待办紧跟在所属父行下面、缩进一档；父不在当天（或分在另一段）的子待办
+ *  降为顶级行展示，但带「归属：父标题」标注，不让它变成无主的孤儿。 */
+interface DayRowItem {
+  todo: Todo
+  /** 0 = 顶级行，1 = 缩进子行（其父就在上一行） */
+  depth: 0 | 1
+  /** 子待办但父不在当前段时，父标题（用于归属标注） */
+  parentTitle?: string
+}
+
+/** 单段（未完成/已完成）内：按「父 → 其子」聚簇拍平为带深度的行列表。
+ *  子待办排序沿用 compareChildOrder（与列表/卡片同一口径）。 */
+function buildDayRows(list: Todo[]): DayRowItem[] {
+  const ids = new Set(list.map((t) => t.id))
+  const kidsByParent = new Map<number, Todo[]>()
+  const topLevel: Todo[] = []
+  for (const t of list) {
+    if (t.parent_id != null && ids.has(t.parent_id)) {
+      const arr = kidsByParent.get(t.parent_id)
+      if (arr) arr.push(t)
+      else kidsByParent.set(t.parent_id, [t])
+    } else {
+      topLevel.push(t)
+    }
+  }
+  const rows: DayRowItem[] = []
+  for (const t of topLevel) {
+    rows.push({
+      todo: t,
+      depth: 0,
+      // 父不在本段（跨天 / 跨完成状态）时，标出归属
+      parentTitle: t.parent_id != null ? titleOf.value.get(t.parent_id) : undefined,
+    })
+    const kids = kidsByParent.get(t.id)
+    if (kids?.length) {
+      for (const k of kids.slice().sort(compareChildOrder)) rows.push({ todo: k, depth: 1 })
+    }
+  }
+  return rows
+}
+
+/** 两段各自成组：完成时间只出现在已完成段里，不和「几点截止」混排 */
 const selectedDayParts = computed(() => {
   const list = selectedTodos.value
   return {
-    undone: list.filter((t) => !t.done),
-    done: list.filter((t) => t.done),
+    undone: buildDayRows(list.filter((t) => !t.done)),
+    done: buildDayRows(list.filter((t) => t.done)),
   }
 })
 
@@ -681,14 +725,72 @@ async function completeOverdue() {
   showToast(ok === list.length ? `已处理 ${ok} 条逾期待办` : `已处理 ${ok}/${list.length} 条，其余没能完成，请重试`)
 }
 
-// ---- 一键导出（内容跟随当前「范围 + 标签 + 未完成/已完成」筛选，即列表正显示的数据） ----
+// ---- 一键导出（内容跟随当前「范围 + 标签 + 未完成/已完成」筛选，即列表正显示的数据；
+//      范围选「全部」时先弹一层选择：要不要连已完成/未完成一起全量导出） ----
 
 const exporting = ref(false)
+/** 「全部」范围导出前的选项弹窗（三个出口：导出全部 / 仅当前筛选 / 取消） */
+const exportAsk = ref(false)
+const exportDialogRef = ref<HTMLElement | null>(null)
+useFocusTrap(exportAsk, exportDialogRef)
+
+/** 「全部待办」清单：不看范围/标签/未完成-已完成形态，全量顶级待办。
+ *  已完成按完成时间倒序——「回顾上周做完了什么」直接读这段 */
+const exportAllTodos = computed(() => {
+  const tops = store.state.todos.filter((t) => t.parent_id == null)
+  const doneMs = (t: Todo) => parseServerDate(t.completed_at)?.getTime() ?? 0
+  return {
+    undone: tops.filter((t) => !t.done).sort(compareByOrder),
+    done: tops.filter((t) => t.done).sort((a, b) => doneMs(b) - doneMs(a)),
+  }
+})
+const exportAllCount = computed(
+  () => exportAllTodos.value.undone.length + exportAllTodos.value.done.length,
+)
+
+/** 导出按钮可用性：「全部」范围下即使当前形态筛空（如已完成 + 无已完成条目），
+ *  只要还有待办就能走「导出全部」，不该被置灰挡死 */
+const canExport = computed(
+  () => visible.value.length > 0 || (horizon.value === 'all' && exportAllCount.value > 0),
+)
+
+/** 导出入口：非「全部」范围直接导出当前筛选；「全部」范围先问一句 */
+function requestExport() {
+  if (!isTauri() || exporting.value || !canExport.value) return
+  if (horizon.value === 'all') {
+    exportAsk.value = true
+    return
+  }
+  void doExport(false)
+}
+
+function closeExportAsk() {
+  exportAsk.value = false
+}
+
+/** 弹窗 Esc 关闭（焦点陷阱只管 Tab；Esc 由使用者自己挂，与 ConfirmDialog 同一口径） */
+function onExportAskKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    closeExportAsk()
+  }
+}
+watch(exportAsk, (on) => {
+  if (typeof window === 'undefined') return
+  if (on) window.addEventListener('keydown', onExportAskKeydown)
+  else window.removeEventListener('keydown', onExportAskKeydown)
+})
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') window.removeEventListener('keydown', onExportAskKeydown)
+})
 
 /** Todo → 导出条目。日期一律用绝对时间（「今天 18:00」写进文件就失去意义了）；
- *  优先级/周期文案与行内一致，子待办递归带出 */
+ *  创建时间必带且标注为「创建」，截止/完成/周期文案与行内一致，子待办递归带出 */
 function toExportItem(t: Todo): TodoExportItem {
-  const badges: string[] = []
+  // 创建时间放第一位：它是每条待办都有的基线时间，先读到「什么时候提的这件事」，
+  // 再看截止/完成才有对照。标签文案明写「创建」二字，避免与截止/完成混为一谈。
+  const created = fmtServerTimeFull(t.created_at)
+  const badges: string[] = [created ? `创建 ${created}` : '创建时间未知']
   if (t.done) {
     const done = doneAtLabel(t.completed_at, today.value)
     badges.push(done ? `已完成 ${done.full}` : '已完成')
@@ -717,29 +819,74 @@ function toExportItem(t: Todo): TodoExportItem {
   }
 }
 
-/** 导出为 Markdown：按视图分组（置顶/逾期/今天/本周…）组装 → 保存对话框选路径 → 落盘。
- *  内容跟随当前「范围 + 标签 + 未完成/已完成」筛选，与列表同一份时间锚
- *  （有截止按截止，没截止按创建），已完成数据同样按这个口径落范围档 */
-async function exportTodos() {
-  if (!isTauri() || exporting.value || !visible.value.length) return
-  const scopeLabel = HORIZONS.find((h) => h.key === horizon.value)?.label ?? '全部'
-  const filters = [showDone.value ? '已完成' : '未完成']
-  if (tagFilter.value.length) {
-    const names = allTags.value
-      .filter((t) => tagFilter.value.includes(t.id))
-      .map((t) => t.name)
-    if (names.length) filters.push(`标签：${names.join('、')}`)
+/** 「全部待办」的导出分组：未完成沿用视图分组（置顶/逾期/今天/本周/本月/以后/无日期），
+ *  已完成单独一段按完成时间倒序——两类混在同一时间桶里读不出「做完了什么」 */
+function allExportGroups(): { groups: Array<{ label: string; items: TodoExportItem[] }>; count: number } {
+  const { undone, done } = exportAllTodos.value
+  const buckets: Todo[][] = VIEW_GROUP_META.map(() => [])
+  for (const t of undone) buckets[viewGroupOf(t, today.value)].push(t)
+  const groups: Array<{ label: string; items: TodoExportItem[] }> = []
+  VIEW_GROUP_META.forEach((meta, i) => {
+    const items = buckets[i].slice().sort(compareByOrder)
+    if (items.length) groups.push({ label: meta.label, items: items.map((t) => toExportItem(t)) })
+  })
+  if (done.length) groups.push({ label: '已完成', items: done.map((t) => toExportItem(t)) })
+  return { groups, count: undone.length + done.length }
+}
+
+/**
+ * 导出为 Markdown → 保存对话框选路径 → 落盘。
+ * `all = true`：全量导出（未完成 + 已完成，忽略范围/标签/形态筛选）；
+ * `all = false`：跟随当前「范围 + 标签 + 未完成/已完成」筛选，与列表同一份时间锚
+ * （有截止按截止，没截止按创建），已完成数据同样按这个口径落范围档。
+ */
+async function doExport(all: boolean) {
+  exportAsk.value = false
+  if (!isTauri() || exporting.value) return
+  if (!all && !visible.value.length) return
+  if (all && !exportAllCount.value) return
+  // 守卫覆盖**整个流程**（含保存对话框打开期间）：原先只在落盘阶段置 exporting，
+  // 对话框开着时再点一次导出会叠出第二个同级对话框，用户不知道该关哪个。
+  // 用 try/finally 统一复位，任何 return / 抛错路径都不会把按钮永久锁死。
+  exporting.value = true
+  try {
+    await runExport(all)
+  } finally {
+    exporting.value = false
   }
+}
+
+/** 导出的主体（不含守卫）：调用方已确保单次执行、且会复位 exporting */
+async function runExport(all: boolean) {
   const now = new Date()
   const p2 = (n: number) => String(n).padStart(2, '0')
-  const md = buildTodosMarkdown(
-    {
-      scope: scopeLabel,
-      time: `${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日 ${p2(now.getHours())}:${p2(now.getMinutes())}`,
-      filters,
-    },
-    groups.value.map((g) => ({ label: g.label, items: g.items.map((t) => toExportItem(t)) })),
-  )
+  const stamp = `${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日 ${p2(now.getHours())}:${p2(now.getMinutes())}`
+
+  let scopeLabel: string
+  let filters: string[]
+  let exportGroups: Array<{ label: string; items: TodoExportItem[] }>
+  let total: number
+
+  if (all) {
+    scopeLabel = '全部待办'
+    filters = ['未完成 + 已完成', '不限时间']
+    const built = allExportGroups()
+    exportGroups = built.groups
+    total = built.count
+  } else {
+    scopeLabel = HORIZONS.find((h) => h.key === horizon.value)?.label ?? '全部'
+    filters = [showDone.value ? '已完成' : '未完成']
+    if (tagFilter.value.length) {
+      const names = allTags.value
+        .filter((t) => tagFilter.value.includes(t.id))
+        .map((t) => t.name)
+      if (names.length) filters.push(`标签：${names.join('、')}`)
+    }
+    exportGroups = groups.value.map((g) => ({ label: g.label, items: g.items.map((t) => toExportItem(t)) }))
+    total = visible.value.length
+  }
+
+  const md = buildTodosMarkdown({ scope: scopeLabel, time: stamp, filters }, exportGroups)
   let path: string | null = null
   try {
     // 保存对话框走 Rust 侧命令（plugin-dialog 的 JS save() 在 dev 的 localhost 页面
@@ -756,16 +903,13 @@ async function exportTodos() {
     return
   }
   if (typeof path !== 'string' || !path) return
-  exporting.value = true
   try {
     await tauriApi.exportTodos(path, md)
     // toast 只回显文件名：完整路径是用户刚在对话框里选的，全路径在窄面板下占满整行
     const fileName = path.split(/[\\/]/).pop() ?? path
-    showToast(`已导出 ${visible.value.length} 条 → ${fileName}`)
+    showToast(`已导出 ${total} 条 → ${fileName}`)
   } catch (e) {
     showToast(`导出失败：${typeof e === 'string' ? e : String(e)}`)
-  } finally {
-    exporting.value = false
   }
 }
 
@@ -965,9 +1109,9 @@ function onVirtualDown(e: PointerEvent) {
           <button
             type="button"
             class="tv-ghost"
-            :disabled="!visible.length || exporting"
-            title="导出当前范围与标签筛选下的待办（Markdown）"
-            @click="exportTodos"
+            :disabled="!canExport || exporting"
+            :title="horizon === 'all' ? '导出待办（Markdown）：可选导出全部待办或仅当前筛选' : '导出当前范围与标签筛选下的待办（Markdown）'"
+            @click="requestExport"
           >
             <Download :size="13" :stroke-width="2" />导出
           </button>
@@ -1078,9 +1222,9 @@ function onVirtualDown(e: PointerEvent) {
           <button
             type="button"
             class="tv-ghost"
-            :disabled="!visible.length || exporting"
-            title="导出当前范围与标签筛选下的待办（Markdown）"
-            @click="exportTodos"
+            :disabled="!canExport || exporting"
+            :title="horizon === 'all' ? '导出待办（Markdown）：可选导出全部待办或仅当前筛选' : '导出当前范围与标签筛选下的待办（Markdown）'"
+            @click="requestExport"
           >
             <Download :size="13" :stroke-width="2" />导出
           </button>
@@ -1415,31 +1559,38 @@ function onVirtualDown(e: PointerEvent) {
                 未完成 <span class="cnt">{{ selectedDayParts.undone.length }}</span>
               </p>
               <!-- 前方圆点 = 完成开关，右侧标题/时间 = 打开编辑：两个动作各有各的命中区，
-                   别再整行一键（整行点开编辑会把「勾掉」这件事挡死，用户报的就是这个） -->
+                   别再整行一键（整行点开编辑会把「勾掉」这件事挡死，用户报的就是这个）。
+                   父行下紧跟其子待办（depth=1 缩进一档）；父不在当天时子行带归属标注 -->
               <div
-                v-for="t in selectedDayParts.undone"
-                :key="t.id"
+                v-for="row in selectedDayParts.undone"
+                :key="row.todo.id"
                 class="tv-dayview-row"
+                :class="{ 'is-sub': row.depth > 0 }"
               >
                 <button
                   type="button"
                   class="tv-dv-check"
-                  :disabled="dayToggling.has(t.id)"
-                  :title="`完成「${t.title}」`"
-                  :aria-label="`完成「${t.title}」`"
-                  @click="toggleDayTodo(t)"
+                  :disabled="dayToggling.has(row.todo.id)"
+                  :title="`完成「${row.todo.title}」`"
+                  :aria-label="`完成「${row.todo.title}」`"
+                  @click="toggleDayTodo(row.todo)"
                 ></button>
-                <button type="button" class="tv-dv-open" :title="t.title" @click="openEdit(t)">
-                  <span class="tv-dv-title">{{ t.title }}</span>
-                  <span class="tv-dv-time">{{ t.due_at ? fmtHM(t.due_at) : '' }}</span>
+                <button type="button" class="tv-dv-open" :title="row.todo.title" @click="openEdit(row.todo)">
+                  <span class="tv-dv-title">{{ row.todo.title }}</span>
+                  <!-- 子待办且父不在本段：标出归属，别让缩进行看起来像无主的顶级条目 -->
+                  <span v-if="row.parentTitle" class="tv-dv-parent" :title="`归属：${row.parentTitle}`">
+                    <CornerDownRight :size="9" :stroke-width="2.4" aria-hidden="true" />
+                    <span class="tv-dv-parent-name">{{ row.parentTitle }}</span>
+                  </span>
+                  <span class="tv-dv-time">{{ row.todo.due_at ? fmtHM(row.todo.due_at) : '' }}</span>
                 </button>
                 <!-- 悬浮删除：与左列表 TodoRow 同一套删除语义（级联删子 + toast 撤销），无二次确认 -->
                 <button
                   type="button"
                   class="tv-dv-del"
-                  :title="kidsOf.get(t.id)?.length ? '删除（级联删除子待办）' : '删除'"
-                  :aria-label="kidsOf.get(t.id)?.length ? `删除「${t.title}」及其子待办` : `删除「${t.title}」`"
-                  @click="removeTodo(t)"
+                  :title="kidsOf.get(row.todo.id)?.length ? '删除（级联删除子待办）' : '删除'"
+                  :aria-label="kidsOf.get(row.todo.id)?.length ? `删除「${row.todo.title}」及其子待办` : `删除「${row.todo.title}」`"
+                  @click="removeTodo(row.todo)"
                 >
                   <Trash2 :size="12" :stroke-width="2" />
                 </button>
@@ -1450,35 +1601,40 @@ function onVirtualDown(e: PointerEvent) {
                 已完成 <span class="cnt">{{ selectedDayParts.done.length }}</span>
               </p>
               <div
-                v-for="t in selectedDayParts.done"
-                :key="t.id"
+                v-for="row in selectedDayParts.done"
+                :key="row.todo.id"
                 class="tv-dayview-row done"
+                :class="{ 'is-sub': row.depth > 0 }"
               >
                 <button
                   type="button"
                   class="tv-dv-check on"
-                  :disabled="dayToggling.has(t.id)"
-                  :title="`取消完成「${t.title}」`"
-                  :aria-label="`取消完成「${t.title}」`"
-                  @click="toggleDayTodo(t)"
+                  :disabled="dayToggling.has(row.todo.id)"
+                  :title="`取消完成「${row.todo.title}」`"
+                  :aria-label="`取消完成「${row.todo.title}」`"
+                  @click="toggleDayTodo(row.todo)"
                 >
                   <Check :size="11" :stroke-width="3" />
                 </button>
                 <button
                   type="button"
                   class="tv-dv-open"
-                  :title="`${t.title}（${doneMetaLabel(t, today)}）`"
-                  @click="openEdit(t)"
+                  :title="`${row.todo.title}（${doneMetaLabel(row.todo, today)}）`"
+                  @click="openEdit(row.todo)"
                 >
-                  <span class="tv-dv-title">{{ t.title }}</span>
-                  <span class="tv-dv-time">{{ doneRowTime(t) }}</span>
+                  <span class="tv-dv-title">{{ row.todo.title }}</span>
+                  <span v-if="row.parentTitle" class="tv-dv-parent" :title="`归属：${row.parentTitle}`">
+                    <CornerDownRight :size="9" :stroke-width="2.4" aria-hidden="true" />
+                    <span class="tv-dv-parent-name">{{ row.parentTitle }}</span>
+                  </span>
+                  <span class="tv-dv-time">{{ doneRowTime(row.todo) }}</span>
                 </button>
                 <button
                   type="button"
                   class="tv-dv-del"
-                  :title="kidsOf.get(t.id)?.length ? '删除（级联删除子待办）' : '删除'"
-                  :aria-label="kidsOf.get(t.id)?.length ? `删除「${t.title}」及其子待办` : `删除「${t.title}」`"
-                  @click="removeTodo(t)"
+                  :title="kidsOf.get(row.todo.id)?.length ? '删除（级联删除子待办）' : '删除'"
+                  :aria-label="kidsOf.get(row.todo.id)?.length ? `删除「${row.todo.title}」及其子待办` : `删除「${row.todo.title}」`"
+                  @click="removeTodo(row.todo)"
                 >
                   <Trash2 :size="12" :stroke-width="2" />
                 </button>
@@ -1527,6 +1683,37 @@ function onVirtualDown(e: PointerEvent) {
       @confirm="completeOverdue"
       @cancel="overdueConfirm = false"
     />
+
+    <!-- 「全部」范围导出前的选择弹窗：默认口径提示全量（含已完成/未完成、不限时间），
+         想只导当前筛选也能一键走另一条；两条出口都写明条数，避免导完才发现范围不对 -->
+    <Teleport to="body">
+      <div v-if="exportAsk" class="modal-mask" data-floating-surface @click.self="closeExportAsk">
+        <div ref="exportDialogRef" class="modal-card export-ask" role="dialog" aria-modal="true">
+          <h2 class="export-ask-title">导出待办</h2>
+          <p class="export-ask-msg">
+            当前范围是「全部」。是否导出<strong>所有待办</strong>——不限时间、未完成与已完成一起（共
+            {{ exportAllCount }} 条）？
+          </p>
+          <p class="export-ask-hint">
+            选「仅当前筛选」则只导出列表此刻显示的内容（{{ visible.length }} 条，含当前标签筛选）。
+          </p>
+          <div class="export-ask-foot">
+            <button type="button" class="export-ask-btn" @click="closeExportAsk">取消</button>
+            <button
+              type="button"
+              class="export-ask-btn"
+              :disabled="!visible.length"
+              @click="doExport(false)"
+            >
+              仅当前筛选（{{ visible.length }}）
+            </button>
+            <button type="button" class="export-ask-btn primary" @click="doExport(true)">
+              导出全部待办（{{ exportAllCount }}）
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </section>
 </template>
 
@@ -2151,7 +2338,11 @@ function onVirtualDown(e: PointerEvent) {
   align-items: center;
   gap: 7px;
   width: 100%;
+  /* 右侧常驻让出删除钮的 22px 位：时间戳因此整体左移、与右边缘拉开距离，
+     且 hover 显删除钮时不再把时间往左顶（旧实现靠 width 0→22 过渡挤压，时间会横向跳动） */
   padding: 4px 6px;
+  padding-right: 28px;
+  position: relative;
   font-size: 0.75rem;
   text-align: left;
   color: var(--text-1);
@@ -2160,6 +2351,60 @@ function onVirtualDown(e: PointerEvent) {
 }
 .tv-dayview-row:hover {
   background: var(--bg-card-soft);
+}
+/* 子待办缩进行：左侧让出缩进档 + 一条竖向引导线，父子归属在视觉上连成一组
+   （与 TodoRow 的子行缩进同一语言，但在明细里用引导线坐实「谁属于谁」）。
+   width 必须回到 auto：父级是 flex column（默认 stretch 自动铺满），
+   若沿用 width:100% 再叠 margin-left:18px，子行会超宽 18px，右侧时间戳被挤出容器裁掉 */
+.tv-dayview-row.is-sub {
+  width: auto;
+  margin-left: 18px;
+  padding-left: 8px;
+  position: relative;
+}
+.tv-dayview-row.is-sub::before {
+  content: '';
+  position: absolute;
+  left: -7px;
+  top: 0;
+  bottom: 50%;
+  width: 6px;
+  border-left: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+  border-bottom-left-radius: 4px;
+  opacity: 0.45;
+  pointer-events: none;
+}
+.tv-dayview-row.is-sub .tv-dv-check {
+  width: 15px;
+  height: 15px;
+}
+.tv-dayview-row.is-sub .tv-dv-title {
+  font-size: 0.72rem;
+  color: var(--text-2);
+}
+/* 归属标注：父不在当天时，子行必须能看出属于哪条主任务（角标 + 父标题，超长省略） */
+.tv-dv-parent {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 40%;
+  padding: 0 5px;
+  font-size: 0.62rem;
+  line-height: 15px;
+  color: var(--text-4);
+  background: var(--bg-card-soft);
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  white-space: nowrap;
+}
+/* 父标题超长时省略：药丸自身保持定宽上限，不让长标题把时间列挤没 */
+.tv-dv-parent-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 /* 前方圆点 = 完成开关：尺寸与列表行的 .todo-check 取齐（18px，可点面积不打折），
    视觉仍是原来的细描边圆点 */
@@ -2224,11 +2469,16 @@ function onVirtualDown(e: PointerEvent) {
   font-size: 0.68rem;
   color: var(--text-4);
 }
-/* 悬浮删除钮（当天明细行）：hover/键盘聚焦所在行时展宽浮现（width 0→22px 过渡），
-   右侧时间戳平滑让位不跳动；图标与 hover 红底语义跟左列表 .todo-del 同款 */
+/* 悬浮删除钮（当天明细行）：绝对定位在行右缘的预留位里，hover/键盘聚焦时淡入。
+   不再用 width 0→22 过渡——挤压式展宽会让右侧时间戳横向跳动；
+   预留位由 .tv-dayview-row 的 padding-right 常驻让出。
+   图标与 hover 红底语义跟左列表 .todo-del 同款 */
 .tv-dv-del {
-  flex-shrink: 0;
-  width: 0;
+  position: absolute;
+  right: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 22px;
   height: 22px;
   padding: 0;
   border: none;
@@ -2238,15 +2488,15 @@ function onVirtualDown(e: PointerEvent) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
   cursor: pointer;
   opacity: 0;
-  transition: width 0.15s ease, opacity 0.15s ease, background 0.18s, color 0.18s;
+  pointer-events: none;
+  transition: opacity 0.15s ease, background 0.18s, color 0.18s;
 }
 .tv-dayview-row:hover .tv-dv-del,
 .tv-dayview-row:focus-within .tv-dv-del {
-  width: 22px;
   opacity: 1;
+  pointer-events: auto;
 }
 .tv-dv-del:hover {
   background: var(--c-red-soft);
@@ -2549,6 +2799,68 @@ function onVirtualDown(e: PointerEvent) {
 }
 .tq-tip {
   margin-left: auto;
+}
+
+/* ---- 「全部」范围导出的选择弹窗（复用全局 .modal-mask / .modal-card） ---- */
+.export-ask {
+  width: 420px;
+  padding: 20px 22px;
+}
+.export-ask-title {
+  margin: 0 0 10px;
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--text-1);
+}
+.export-ask-msg {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.65;
+  color: var(--text-2);
+}
+.export-ask-msg strong {
+  color: var(--brand-500);
+  font-weight: 700;
+}
+.export-ask-hint {
+  margin: 8px 0 0;
+  font-size: 0.72rem;
+  line-height: 1.6;
+  color: var(--text-4);
+}
+.export-ask-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 18px;
+}
+.export-ask-btn {
+  padding: 6px 13px;
+  font-size: 0.76rem;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--bg-card-soft);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background 0.18s, color 0.18s, border-color 0.18s;
+}
+.export-ask-btn:hover:not(:disabled) {
+  color: var(--text-1);
+  border-color: var(--border-strong);
+}
+.export-ask-btn.primary {
+  background: var(--brand-500);
+  border-color: var(--brand-500);
+  color: #fff;
+  font-weight: 600;
+}
+.export-ask-btn.primary:hover:not(:disabled) {
+  color: #fff;
+  filter: brightness(1.06);
+}
+.export-ask-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 </style>

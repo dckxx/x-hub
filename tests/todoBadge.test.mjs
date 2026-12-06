@@ -6,7 +6,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { doneMetaLabel, dueBadge, fmtDueFull, inDoneHorizon, inHorizon, nextRepeatLabel } from '../src/utils/todoSchedule.ts'
+import { doneMetaLabel, dueBadge, fmtDueFull, fmtServerTimeFull, inDoneHorizon, inHorizon, nextRepeatLabel } from '../src/utils/todoSchedule.ts'
 
 const at = (y, m, d, h = 12, min = 0) => new Date(y, m - 1, d, h, min).getTime()
 /** 后端 completed_at 的存储形态：本地时刻 → 无时区后缀的 UTC 字符串 */
@@ -165,4 +165,22 @@ test('已完成范围筛选：同一时间锚（截止??创建），无置顶/�
   const noTime = { due_at: null, created_at: '' }
   assert.equal(inDoneHorizon(noTime, 'today', today), false)
   assert.equal(inDoneHorizon(noTime, 'all', today), true)
+})
+
+test('创建时间文案：后端 UTC 字符串补 Z 解析为本地绝对时刻', () => {
+  // 存储形态为无时区后缀的 UTC（同 completed_at 口径），必须按 UTC 解析再转本地
+  const local = new Date(2026, 10, 20, 9, 5)
+  const stored = serverStr(local)
+  assert.equal(fmtServerTimeFull(stored), '2026年11月20日 09:05')
+})
+
+test('创建时间文案：带 T 与毫秒的 ISO 同样可解析', () => {
+  const local = new Date(2026, 0, 3, 7, 8)
+  assert.equal(fmtServerTimeFull(local.toISOString()), '2026年1月3日 07:08')
+})
+
+test('创建时间文案：缺失/非法输入返回 null，由调用方兜底', () => {
+  assert.equal(fmtServerTimeFull(null), null)
+  assert.equal(fmtServerTimeFull(''), null)
+  assert.equal(fmtServerTimeFull('not-a-date'), null)
 })

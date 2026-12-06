@@ -1872,6 +1872,19 @@ fn data_resources_delete(
     })
 }
 
+/// 从桥调用参数里取标签数组（缺省/非数组 → 空）。扩展不传 tags 时行为与旧版一致。
+fn tags_arg(args: &Value) -> Vec<String> {
+    args.get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn data_snippets_create(
     app: &tauri::AppHandle,
     state: &DbState,
@@ -1884,8 +1897,10 @@ fn data_snippets_create(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let tags = tags_arg(&args);
     data_write(app, state, Some("snippets-changed"), |conn| {
-        let snippet = repo::snippet::create(conn, &title, &content).map_err(|e| e.to_string())?;
+        let snippet =
+            repo::snippet::create(conn, &title, &content, &tags).map_err(|e| e.to_string())?;
         serde_json::to_value(snippet).map_err(|e| e.to_string())
     })
 }
@@ -1906,8 +1921,10 @@ fn data_snippets_update(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let tags = tags_arg(&args);
     data_write(app, state, Some("snippets-changed"), |conn| {
-        let snippet = repo::snippet::update(conn, id, &title, &content).map_err(|e| e.to_string())?;
+        let snippet =
+            repo::snippet::update(conn, id, &title, &content, &tags).map_err(|e| e.to_string())?;
         serde_json::to_value(snippet).map_err(|e| e.to_string())
     })
 }

@@ -438,7 +438,7 @@ watch(
         aria-label="添加待办"
         @keydown.enter="onAddKeydown"
       ></textarea>
-      <p class="todo-input-hint">回车：新建待办　·　粘贴序号列表（1. 2. 3.）可拆成多条</p>
+      <p class="todo-input-hint">回车：新建待办　·　粘贴序号列表（1. 2. 3.）可拆成多条　·　双击已有待办可编辑</p>
     </div>
 
     <!-- 标签筛选行：与待办视图同语言（chips + 未完成计数），点标签即查待办。

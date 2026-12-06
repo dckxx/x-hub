@@ -38,8 +38,8 @@ pub fn outbox_clear(conn: &Connection, entity: &str, rowid: i64) -> rusqlite::Re
 /// 返回回填数量。回填的 UPDATE 会再触发脏触发器，但 outbox 同键 upsert 幂等，无副作用。
 pub fn ensure_uids(conn: &Connection) -> rusqlite::Result<usize> {
     let mut filled = 0;
-    for entity in ["todo", "note"] {
-        let table = if entity == "todo" { "todos" } else { "notes" };
+    for entity in super::ENTITIES {
+        let Some(table) = super::table_of(entity) else { continue };
         let pairs: Vec<(i64, i64)> = {
             let mut stmt = conn.prepare(
                 &format!(
@@ -67,7 +67,12 @@ pub fn ensure_uids(conn: &Connection) -> rusqlite::Result<usize> {
 
 /// 按业务行读 uid（upsert 推送用）
 pub fn uid_of(conn: &Connection, entity: &str, rowid: i64) -> rusqlite::Result<Option<String>> {
-    let table = if entity == "todo" { "todos" } else { "notes" };
+    // 未知实体必须显式失败，不能回落成 notes（那会把新实体的查询打到错表上）
+    let Some(table) = super::table_of(entity) else {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "未知同步实体: {entity}"
+        )));
+    };
     let mut stmt = conn.prepare(&format!("SELECT sync_uid FROM {table} WHERE id = ?"))?;
     let uid = stmt.query_row(params![rowid], |r| r.get(0))?;
     Ok(uid)

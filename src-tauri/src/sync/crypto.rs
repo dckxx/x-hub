@@ -21,6 +21,10 @@ const MASTER_LEN: usize = 64;
 
 const HKDF_RECORD_INFO: &[u8] = b"xhub-sync-record-v1";
 const HKDF_AUTH_INFO: &[u8] = b"xhub-sync-auth-v1";
+/// 图片资产钥匙：从 record_key 再派生一层（域分离）。选两级而不是从 master 直出，
+/// 是为了让**老版本升级上来的设备**不必重新入力口令——本机钥匙串只留了 record_key，
+/// 有它就能推出 asset_key；从 master 派生则要重跑 scrypt（口令已不在内存里）。
+const HKDF_ASSET_INFO: &[u8] = b"xhub-sync-asset-v1";
 pub const NONCE_LEN: usize = 24; // XChaCha
 
 // ---------------- 编码 ----------------
@@ -85,6 +89,13 @@ pub fn derive_recovery_prf(master: &[u8], space_id: &str) -> [u8; 32] {
     hkdf_sha256(master, space_id.as_bytes(), HKDF_AUTH_INFO)
 }
 
+/// 图片资产钥匙：HKDF(record_key, salt=space_id, info=asset)，与小程序 deriveAssetKey 对齐。
+/// 两级派生（master → record_key → asset_key）换来可迁移性：只要本机还留着 record_key，
+/// 升级后就能推出 asset_key，不必让用户重新输入口令。
+pub fn derive_asset_key(record_key: &[u8], space_id: &str) -> [u8; 32] {
+    hkdf_sha256(record_key, space_id.as_bytes(), HKDF_ASSET_INFO)
+}
+
 fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
     let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
     let mut okm = [0u8; 32];
@@ -141,6 +152,56 @@ pub fn open_record(
     String::from_utf8(pt).map_err(|_| "PAYLOAD_NOT_UTF8".to_string())
 }
 
+// ---------------- 图片资产（二进制） ----------------
+
+/// 资产 AAD：绑定空间与图片标识，**不绑时间戳**——图片按内容哈希命名，
+/// 同一 id 的内容永不变；换口令后密文重传但 id 不变，绑时间戳反而会让重传失效。
+/// 服务端把某空间的图挪到另一空间、或换 id，客户端解密就会失败。
+/// 与小程序 `assetAad` 逐字节一致。
+fn asset_aad(space_id: &str, asset_id: &str) -> Vec<u8> {
+    format!("v1|asset|{space_id}|{asset_id}").into_bytes()
+}
+
+/// 加密一张图片的原始字节；返回 ct||tag
+pub fn seal_asset(
+    asset_key: &[u8],
+    space_id: &str,
+    asset_id: &str,
+    bytes: &[u8],
+    nonce: &[u8; NONCE_LEN],
+) -> Result<Vec<u8>, String> {
+    let cipher = XChaCha20Poly1305::new_from_slice(asset_key).map_err(|_| "BAD_KEY")?;
+    cipher
+        .encrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: bytes,
+                aad: &asset_aad(space_id, asset_id),
+            },
+        )
+        .map_err(|_| "AEAD_SEAL_FAILED".to_string())
+}
+
+/// 解密一张图片；钥匙不对/密文被篡改时返回 Err
+pub fn open_asset(
+    asset_key: &[u8],
+    space_id: &str,
+    asset_id: &str,
+    nonce: &[u8; NONCE_LEN],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, String> {
+    let cipher = XChaCha20Poly1305::new_from_slice(asset_key).map_err(|_| "BAD_KEY")?;
+    cipher
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad: &asset_aad(space_id, asset_id),
+            },
+        )
+        .map_err(|_| "AEAD_OPEN_FAILED".to_string())
+}
+
 // ---------------- 本机密钥存取（系统钥匙串；与账号 token 同级保护） ----------------
 
 const KEYRING_SERVICE: &str = "x-hub-sync";
@@ -166,8 +227,26 @@ fn keyring_del(key: &str) {
 
 /// 口令派生后立即落钥匙串（master 不存——要重建就从口令重算）
 pub fn store_keys(record_key: &[u8], recovery_prf: &[u8]) -> Result<(), String> {
-    keyring_set(KEY_RECORD, &hex_encode(record_key))?;
-    keyring_set(KEY_RECOVERY, &hex_encode(recovery_prf))
+    // 两把钥匙必须**要么都换成新的、要么都保持旧的**：
+    // keyring 没有事务，第二个写失败会留下「record_key 已新、recovery_prf 还旧」的
+    // 混合状态——同步本身还能用（只用 record_key），但「无桌面时用口令恢复登录」
+    // 会拿新口令算出的 proof 去比服务端的旧 hash，永远 401，而且用户完全看不出原因。
+    // 所以先写 recovery_prf：它只在恢复登录时用，中途失败影响面小，且下面的回滚
+    // 能把它写回旧值。
+    let prev_recovery = keyring_get(KEY_RECOVERY);
+    keyring_set(KEY_RECOVERY, &hex_encode(recovery_prf))?;
+    if let Err(e) = keyring_set(KEY_RECORD, &hex_encode(record_key)) {
+        // 回滚已写进去的 recovery_prf，避免留下不一致（回滚失败也只能认了：
+        // 调用方拿到 Err 会让用户重新开启同步，那时两把钥匙都会重写）
+        match prev_recovery {
+            Some(old) => {
+                let _ = keyring_set(KEY_RECOVERY, &old);
+            }
+            None => keyring_del(KEY_RECOVERY),
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn load_record_key() -> Option<[u8; 32]> {
@@ -260,6 +339,38 @@ mod tests {
         assert_eq!(hex_encode(&sealed), hex_encode(&ct), "密文与小程序端不一致");
         // 反向：能解开手机端产出的密文
         assert_eq!(open_record(&record_key, entity, uid, updated_at, &nonce, &ct).unwrap(), payload);
+
+        // ---- 图片资产：钥匙分离派生 + AAD 换域 ----
+        let asset = &expect["asset"];
+        let asset_key = derive_asset_key(&record_key, space_id);
+        assert_eq!(hex_encode(&asset_key), asset["asset_key_hex"].as_str().unwrap(), "asset_key 派生不一致");
+
+        let asset_space = asset["space_id"].as_str().unwrap();
+        let asset_id = asset["asset_id"].as_str().unwrap();
+        assert_eq!(
+            String::from_utf8(asset_aad(asset_space, asset_id)).unwrap(),
+            asset["aad"].as_str().unwrap()
+        );
+
+        let a_nonce: [u8; NONCE_LEN] = hex_decode(asset["nonce_hex"].as_str().unwrap())
+            .unwrap()
+            .as_slice()
+            .try_into()
+            .unwrap();
+        let a_plain = hex_decode(asset["plain_hex"].as_str().unwrap()).unwrap();
+        let a_ct = hex_decode(asset["ct_hex"].as_str().unwrap()).unwrap();
+
+        let a_sealed = seal_asset(&asset_key, asset_space, asset_id, &a_plain, &a_nonce).unwrap();
+        assert_eq!(hex_encode(&a_sealed), hex_encode(&a_ct), "图片密文与小程序端不一致");
+        // 反向：解开手机端加密的图片密文
+        assert_eq!(
+            open_asset(&asset_key, asset_space, asset_id, &a_nonce, &a_ct).unwrap(),
+            a_plain
+        );
+        // AAD 绑空间：换个空间 id 必须解不开
+        assert!(open_asset(&asset_key, "WRONGSPC", asset_id, &a_nonce, &a_ct).is_err());
+        // 记录钥匙不能解图（域分离生效）
+        assert!(open_asset(&record_key, asset_space, asset_id, &a_nonce, &a_ct).is_err());
     }
 
     #[test]

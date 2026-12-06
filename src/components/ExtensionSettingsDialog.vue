@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { FolderOpen, MessageSquare, Trash2, X } from 'lucide-vue-next'
+import { FolderOpen, MessageSquare, RotateCw, Trash2, X } from 'lucide-vue-next'
 import { useFocusTrap } from '../composables/useFocusTrap'
 import { accentOf, iconSrc } from '../composables/useResourceIcon'
 import { tauriApi, type ExtensionEntry } from '../api/tauri'
@@ -227,8 +227,26 @@ async function openDir() {
   }
 }
 
-async function confirmUninstall() {
-  if (!ext.value) return
+/** 重启 service 后端：先停后起、端口重新分配，扩展页无需刷新
+ *  （`service.request` 每次按 extId 现查端口映射）。非 service 扩展不显示该按钮 */
+const restarting = ref(false)
+
+async function restartService() {
+  if (!ext.value || restarting.value) return
+  const id = ext.value.id
+  const name = ext.value.name
+  restarting.value = true
+  try {
+    const port = await tauriApi.restartExtensionService(id)
+    showToast(`已重启「${name}」的后端（新端口 ${port}）`)
+  } catch (e) {
+    showToast(`重启后端失败：${String(e)}`)
+  } finally {
+    restarting.value = false
+  }
+}
+
+async function confirmUninstall() {  if (!ext.value) return
   uninstalling.value = true
   try {
     await tauriApi.uninstallExtension(ext.value.id)
@@ -463,6 +481,24 @@ async function confirmUninstall() {
                   反馈问题
                 </button>
                 <span class="es-foot-spacer"></span>
+                <!-- 重启后端：仅 service 扩展（web 扩展没有进程可重启）。
+                     放在卸载左侧，与危险操作保持距离 -->
+                <button
+                  v-if="ext.runtime === 'service'"
+                  class="ghost-btn"
+                  type="button"
+                  :disabled="restarting"
+                  :title="`停止并重新启动「${ext.name}」的本地后端进程（改完后端代码后用；端口会重新分配，扩展页无需刷新）`"
+                  @click="restartService"
+                >
+                  <RotateCw
+                    :size="14"
+                    :stroke-width="2"
+                    aria-hidden="true"
+                    :class="{ 'es-spin': restarting }"
+                  />
+                  {{ restarting ? '重启中…' : '重启后端' }}
+                </button>
                 <button class="es-danger-btn" type="button" @click="confirming = true">
                   <Trash2 :size="14" :stroke-width="2" aria-hidden="true" />
                   卸载扩展
@@ -842,6 +878,21 @@ async function confirmUninstall() {
 }
 .es-foot-spacer {
   flex: 1;
+}
+/* 重启后端进行中：图标转起来，给「正在停→起」一个可见反馈（进程重启有几百毫秒的空窗） */
+.es-spin {
+  animation: es-spin 0.9s linear infinite;
+}
+@keyframes es-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+/* 无障碍：尊重「减少动态效果」偏好，改为静态图标（按钮文案已说明状态） */
+@media (prefers-reduced-motion: reduce) {
+  .es-spin {
+    animation: none;
+  }
 }
 .es-confirm-tip {
   margin: 0;

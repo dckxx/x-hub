@@ -158,6 +158,7 @@ const state = reactive<StoreState>({
     glass_opacity: 1,
     workbench_rounded: true,
     sidebar_toggle: false,
+    sidebar_width: 220,
     window: {
       width: 1400,
       height: 900,
@@ -366,12 +367,13 @@ export function useStore() {
     sortSnippets()
   }
 
-  function localSnippet(title: string, content: string): Snippet {
+  function localSnippet(title: string, content: string, tags: string[] = []): Snippet {
     const now = new Date().toISOString()
     return {
       id: Date.now(),
       title,
       content,
+      tags,
       is_pinned: false,
       copy_count: 0,
       last_copied_at: '',
@@ -385,19 +387,19 @@ export function useStore() {
     state.snippets = await tauriApi.listSnippets()
   }
 
-  async function addSnippet(title: string, content: string) {
+  async function addSnippet(title: string, content: string, tags: string[] = []) {
     const s = isTauri()
-      ? await tauriApi.createSnippet(title, content)
-      : localSnippet(title, content)
+      ? await tauriApi.createSnippet(title, content, tags)
+      : localSnippet(title, content, tags)
     state.snippets.push(s)
     sortSnippets()
     return s
   }
 
-  async function editSnippet(id: number, title: string, content: string) {
+  async function editSnippet(id: number, title: string, content: string, tags: string[] = []) {
     const s = isTauri()
-      ? await tauriApi.updateSnippet(id, title, content)
-      : { ...(state.snippets.find((x) => x.id === id) ?? localSnippet(title, content)), title, content, updated_at: new Date().toISOString() }
+      ? await tauriApi.updateSnippet(id, title, content, tags)
+      : { ...(state.snippets.find((x) => x.id === id) ?? localSnippet(title, content)), title, content, tags, updated_at: new Date().toISOString() }
     replaceSnippet(s)
     return s
   }
@@ -1816,6 +1818,15 @@ export function useStore() {
     await tauriApi.saveConfig(state.config)
   }
 
+  /** 侧边栏展开态宽度（px）：钳到 200–360，与设置面板滑块的取值范围同一份口径 */
+  async function setSidebarWidth(value: number) {
+    const clamped = Math.min(360, Math.max(200, Math.round(value)))
+    if (state.config.sidebar_width === clamped) return
+    state.config.sidebar_width = clamped
+    if (!isTauri()) return
+    await tauriApi.saveConfig(state.config)
+  }
+
   /** 时钟卡片语录（空串时 ClockCard 回退默认句子） */
   async function setClockQuote(value: string) {
     state.config.clock_quote = value
@@ -2408,6 +2419,7 @@ export function useStore() {
     setTitlebarWidgetSlot,
     setTitlebarWidgetSlotsBulk,
     setSidebarToggle,
+    setSidebarWidth,
     setAlwaysOnTop,
     setGlobalShortcut,
     setSearchShortcut,

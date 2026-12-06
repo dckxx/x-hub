@@ -2007,12 +2007,22 @@ pub fn list_snippets(state: State<'_, DbState>) -> Result<Vec<Snippet>, String> 
     Ok(snippets)
 }
 
+/// 全部提示词用过的标签名（去重）——管理弹窗顶部「已有标签」行与编辑时的候选来源。
+/// 独立一条命令而不是让前端从列表里算：列表可能被扩展桥按权限裁剪，标签总览不该跟着缺。
+#[tauri::command]
+pub fn list_snippet_tags(state: State<'_, DbState>) -> Result<Vec<String>, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    snippet::all_tags(&conn).map_err(err_str)
+}
+
 #[tauri::command]
 pub fn create_snippet(
     app: tauri::AppHandle,
     state: State<'_, DbState>,
     title: String,
     content: String,
+    // 类型标签（可选：None/不传按空处理，老前端与扩展桥调用不受影响）
+    tags: Option<Vec<String>>,
 ) -> Result<Snippet, String> {
     let t = title.trim();
     if t.is_empty() {
@@ -2023,7 +2033,7 @@ pub fn create_snippet(
         return Err("内容不能为空".into());
     }
     let conn = state.0.lock().map_err(|e| e.to_string())?;
-    let snippet = snippet::create(&conn, t, c).map_err(err_str)?;
+    let snippet = snippet::create(&conn, t, c, tags.as_deref().unwrap_or(&[])).map_err(err_str)?;
     drop(conn);
     let _ = app.emit("snippets-changed", ());
     log::info!("添加提示词: id={} {}", snippet.id, snippet.title);
@@ -2037,6 +2047,8 @@ pub fn update_snippet(
     id: i64,
     title: String,
     content: String,
+    // 类型标签（可选：None = 清空标签，与「编辑时以整份表单覆盖」的语义一致）
+    tags: Option<Vec<String>>,
 ) -> Result<Snippet, String> {
     let t = title.trim();
     if t.is_empty() {
@@ -2047,7 +2059,7 @@ pub fn update_snippet(
         return Err("内容不能为空".into());
     }
     let conn = state.0.lock().map_err(|e| e.to_string())?;
-    let snippet = snippet::update(&conn, id, t, c).map_err(err_str)?;
+    let snippet = snippet::update(&conn, id, t, c, tags.as_deref().unwrap_or(&[])).map_err(err_str)?;
     drop(conn);
     let _ = app.emit("snippets-changed", ());
     log::info!("更新提示词: id={} {}", snippet.id, snippet.title);

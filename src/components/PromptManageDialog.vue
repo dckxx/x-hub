@@ -13,7 +13,7 @@ import {
 import { Pencil, Pin, Plus, Trash2, X } from 'lucide-vue-next'
 import { useFocusTrap } from '../composables/useFocusTrap'
 import { useStore } from '../stores/workbench'
-import type { Snippet } from '../api/tauri'
+import { isTauri, tauriApi } from '../api/tauri'
 
 const props = defineProps<{ visible: boolean }>()
 const emit = defineEmits<{ (e: 'close'): void }>()
@@ -27,11 +27,95 @@ const showToast = inject<(msg: string, action?: { label: string; onClick: () => 
 )
 const store = useStore()
 
+/** store.state 是 readonly() 深只读代理：顶层与嵌套数组都只读。
+ *  这些 handler 只读不写，用结构类型接收，避免到处写 DeepReadonly<Snippet> */
+type SnippetRO = {
+  readonly id: number
+  readonly title: string
+  readonly content: string
+  readonly tags?: readonly string[]
+  readonly is_pinned: boolean
+}
+
 // ---- 顶部新增表单 ----
 const adding = ref(false)
 const newTitle = ref('')
 const newContent = ref('')
 const newTitleRef = ref<HTMLInputElement | null>(null)
+
+// ---- 类型标签 ----
+/** 全库已有标签名（去重）：弹窗顶部「已有标签」行的数据源，也是新建/编辑时的候选。
+ *  每次打开弹窗重拉一次（可能在别处新建过提示词/改过标签） */
+const knownTags = ref<string[]>([])
+/** 当前筛选选中的标签（空数组 = 不过滤）；与看板/待办同款「多选 OR」语义 */
+const tagFilter = ref<string[]>([])
+/** 新增表单里选中的标签 */
+const newTags = ref<string[]>([])
+/** 行内编辑里选中的标签 */
+const editTags = ref<string[]>([])
+/** 新建标签的输入框（新增表单与行内编辑各一个，避免相互干扰） */
+const newTagInput = ref('')
+const editTagInput = ref('')
+
+async function loadKnownTags() {
+  try {
+    if (isTauri()) knownTags.value = await tauriApi.listSnippetTags()
+    else {
+      // 浏览器预览：从当前列表就地归并
+      const set = new Set<string>()
+      for (const s of store.state.snippets) for (const t of s.tags ?? []) set.add(t)
+      knownTags.value = [...set]
+    }
+  } catch {
+    // 读取失败沿用上次结果，不影响主流程
+  }
+}
+
+/** 点候选标签：已选则取消，未选则加入（上限与后端一致，12 个） */
+function toggleTag(list: 'new' | 'edit', name: string) {
+  const target = list === 'new' ? newTags : editTags
+  const i = target.value.indexOf(name)
+  if (i >= 0) target.value.splice(i, 1)
+  else if (target.value.length < 12) target.value.push(name)
+}
+
+/** 新建标签：从输入框取名字，加入候选池并选中。同名（忽略大小写）不重复创建 */
+function commitNewTag(list: 'new' | 'edit') {
+  const inputRef = list === 'new' ? newTagInput : editTagInput
+  const raw = inputRef.value.trim()
+  if (!raw) return
+  // 与后端 encode_tags 同口径：逗号会破坏落库格式，转空格；超长按字符截断
+  const name = raw.replace(/[,，]/g, ' ').trim().slice(0, 24)
+  if (!name) return
+  const exists = knownTags.value.find((t) => t.toLowerCase() === name.toLowerCase())
+  const canonical = exists ?? name
+  if (!exists) knownTags.value.push(canonical)
+  const target = list === 'new' ? newTags : editTags
+  if (!target.value.includes(canonical) && target.value.length < 12) target.value.push(canonical)
+  inputRef.value = ''
+}
+
+/** 列表按当前标签筛选（OR：任一命中即显示） */
+const visibleSnippets = computed(() => {
+  const want = tagFilter.value
+  if (!want.length) return store.state.snippets
+  return store.state.snippets.filter((s) => (s.tags ?? []).some((t) => want.includes(t)))
+})
+
+function toggleTagFilter(name: string) {
+  const i = tagFilter.value.indexOf(name)
+  if (i >= 0) tagFilter.value.splice(i, 1)
+  else tagFilter.value.push(name)
+}
+
+/** 每个标签挂着几条提示词（chip 计数 = 点它会筛出多少条） */
+const tagCounts = computed(() => {
+  const map = new Map<string, number>()
+  for (const s of store.state.snippets) {
+    for (const t of s.tags ?? []) map.set(t, (map.get(t) ?? 0) + 1)
+  }
+  return map
+})
 
 // ---- 行内编辑 ----
 const editingId = ref<number | null>(null)
@@ -59,7 +143,10 @@ async function saveAdd() {
   const title = newTitle.value.trim()
   const content = newContent.value.trim()
   if (!title || !content) return
-  await store.addSnippet(title, content)
+  // 输入框里还没回车的标签顺手收编（用户填了名字直接点保存的常见路径）
+  if (newTagInput.value.trim()) commitNewTag('new')
+  await store.addSnippet(title, content, [...newTags.value])
+  void loadKnownTags()
   cancelAdd()
   showToast('已添加')
 }
@@ -68,40 +155,49 @@ function cancelAdd() {
   adding.value = false
   newTitle.value = ''
   newContent.value = ''
+  newTags.value = []
+  newTagInput.value = ''
 }
 
-function startEdit(s: Snippet) {
+function startEdit(s: SnippetRO) {
   adding.value = false
   editingId.value = s.id
   editTitle.value = s.title
   editContent.value = s.content
+  editTags.value = [...(s.tags ?? [])]
+  editTagInput.value = ''
   void nextTick(() => editTitleRef.value?.focus())
 }
 
-async function saveEdit(s: Snippet) {
+async function saveEdit(s: SnippetRO) {
   const title = editTitle.value.trim()
   const content = editContent.value.trim()
   if (!title || !content) return
-  await store.editSnippet(s.id, title, content)
+  if (editTagInput.value.trim()) commitNewTag('edit')
+  await store.editSnippet(s.id, title, content, [...editTags.value])
+  void loadKnownTags()
   editingId.value = null
   showToast('已保存')
 }
 
 function cancelEdit() {
   editingId.value = null
+  editTags.value = []
+  editTagInput.value = ''
 }
 
-async function togglePin(s: Snippet) {
+async function togglePin(s: SnippetRO) {
   await store.toggleSnippetPin(s.id)
 }
 
-async function remove(s: Snippet) {
+async function remove(s: SnippetRO) {
   await store.removeSnippet(s.id)
   if (editingId.value === s.id) editingId.value = null
   showToast('已删除', {
     label: '撤销',
     onClick: async () => {
-      await store.addSnippet(s.title, s.content)
+      await store.addSnippet(s.title, s.content, [...(s.tags ?? [])])
+      void loadKnownTags()
       showToast('已恢复提示词')
     },
   })
@@ -118,14 +214,21 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 watch(
   () => props.visible,
   (v) => {
-    if (!v) {
-      adding.value = false
-      newTitle.value = ''
-      newContent.value = ''
-      editingId.value = null
-      editTitle.value = ''
-      editContent.value = ''
+    if (v) {
+      void loadKnownTags()
+      return
     }
+    adding.value = false
+    newTitle.value = ''
+    newContent.value = ''
+    editingId.value = null
+    editTitle.value = ''
+    editContent.value = ''
+    newTags.value = []
+    editTags.value = []
+    newTagInput.value = ''
+    editTagInput.value = ''
+    // 筛选保留：关掉弹窗再打开还停在原来的分类上，符合「继续看这一类」的预期
   },
 )
 </script>
@@ -160,6 +263,31 @@ watch(
             </button>
           </div>
 
+          <!-- 已有标签筛选行：默认没有标签时整行不出现；多选 OR 语义，chip 上带计数 -->
+          <div v-if="knownTags.length" class="pm-tagbar">
+            <span class="pm-tagbar-label">标签</span>
+            <button
+              v-for="t in knownTags"
+              :key="t"
+              type="button"
+              class="pm-tag-chip"
+              :class="{ on: tagFilter.includes(t) }"
+              :title="`按「${t}」筛选（再点取消）`"
+              @click="toggleTagFilter(t)"
+            >
+              {{ t }}<span class="cnt">{{ tagCounts.get(t) ?? 0 }}</span>
+            </button>
+            <button
+              v-if="tagFilter.length"
+              type="button"
+              class="pm-tag-clear"
+              title="清除标签筛选"
+              @click="tagFilter = []"
+            >
+              清除
+            </button>
+          </div>
+
           <!-- 新增表单 -->
           <div v-if="adding" class="pm-form">
             <input
@@ -179,6 +307,53 @@ watch(
               spellcheck="false"
               @keydown.esc="cancelAdd"
             ></textarea>
+            <!-- 类型标签：点已有标签即选中/取消；右侧输入框可新建（回车加入并选中） -->
+            <div class="pm-tag-picker">
+              <div v-if="knownTags.length" class="pm-tag-picker-chips">
+                <button
+                  v-for="t in knownTags"
+                  :key="t"
+                  type="button"
+                  class="pm-tag-chip"
+                  :class="{ on: newTags.includes(t) }"
+                  @click="toggleTag('new', t)"
+                >
+                  {{ t }}
+                </button>
+              </div>
+              <div class="pm-tag-new">
+                <input
+                  v-model="newTagInput"
+                  class="field-input pm-tag-new-input"
+                  type="text"
+                  maxlength="24"
+                  placeholder="新建标签，回车加入"
+                  @keydown.enter.prevent="commitNewTag('new')"
+                  @keydown.esc="cancelAdd"
+                />
+                <button
+                  type="button"
+                  class="pm-tag-new-btn"
+                  :disabled="!newTagInput.trim()"
+                  @click="commitNewTag('new')"
+                >
+                  加入
+                </button>
+              </div>
+              <div v-if="newTags.length" class="pm-tag-selected">
+                <span class="pm-tag-selected-label">已选</span>
+                <button
+                  v-for="t in newTags"
+                  :key="t"
+                  type="button"
+                  class="pm-tag-chip on"
+                  :title="`移除「${t}」`"
+                  @click="toggleTag('new', t)"
+                >
+                  {{ t }}<X :size="9" :stroke-width="2.6" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
             <div class="pm-form-actions">
               <button class="ghost-btn" type="button" @click="cancelAdd">取消</button>
               <button class="pill-btn" type="button" :disabled="!canAddSave" @click="saveAdd">
@@ -187,9 +362,9 @@ watch(
             </div>
           </div>
 
-          <div v-if="store.state.snippets.length > 0" class="pm-list">
+          <div v-if="visibleSnippets.length > 0" class="pm-list">
             <div
-              v-for="s in store.state.snippets"
+              v-for="s in visibleSnippets"
               :key="s.id"
               class="pm-row"
               :class="{ editing: editingId === s.id }"
@@ -213,6 +388,52 @@ watch(
                     spellcheck="false"
                     @keydown.esc="cancelEdit"
                   ></textarea>
+                  <div class="pm-tag-picker">
+                    <div v-if="knownTags.length" class="pm-tag-picker-chips">
+                      <button
+                        v-for="t in knownTags"
+                        :key="t"
+                        type="button"
+                        class="pm-tag-chip"
+                        :class="{ on: editTags.includes(t) }"
+                        @click="toggleTag('edit', t)"
+                      >
+                        {{ t }}
+                      </button>
+                    </div>
+                    <div class="pm-tag-new">
+                      <input
+                        v-model="editTagInput"
+                        class="field-input pm-tag-new-input"
+                        type="text"
+                        maxlength="24"
+                        placeholder="新建标签，回车加入"
+                        @keydown.enter.prevent="commitNewTag('edit')"
+                        @keydown.esc="cancelEdit"
+                      />
+                      <button
+                        type="button"
+                        class="pm-tag-new-btn"
+                        :disabled="!editTagInput.trim()"
+                        @click="commitNewTag('edit')"
+                      >
+                        加入
+                      </button>
+                    </div>
+                    <div v-if="editTags.length" class="pm-tag-selected">
+                      <span class="pm-tag-selected-label">已选</span>
+                      <button
+                        v-for="t in editTags"
+                        :key="t"
+                        type="button"
+                        class="pm-tag-chip on"
+                        :title="`移除「${t}」`"
+                        @click="toggleTag('edit', t)"
+                      >
+                        {{ t }}<X :size="9" :stroke-width="2.6" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
                   <div class="pm-form-actions">
                     <button class="ghost-btn" type="button" @click="cancelEdit">取消</button>
                     <button
@@ -231,6 +452,9 @@ watch(
                 <div class="pm-row-main">
                   <span class="pm-row-title" :title="s.title">{{ s.title }}</span>
                   <p class="pm-row-preview" :title="s.content">{{ s.content }}</p>
+                  <div v-if="s.tags?.length" class="pm-row-tags">
+                    <span v-for="t in s.tags" :key="t" class="pm-tag-chip static">{{ t }}</span>
+                  </div>
                 </div>
                 <div class="pm-row-actions">
                   <button
@@ -264,7 +488,8 @@ watch(
           </div>
 
           <div v-else-if="!adding" class="pm-empty">
-            <p>暂无提示词，点击左上角 ＋ 添加第一条</p>
+            <p v-if="tagFilter.length">没有符合所选标签的提示词</p>
+            <p v-else>暂无提示词，点击左上角 ＋ 添加第一条</p>
           </div>
         </div>
       </div>
@@ -274,7 +499,7 @@ watch(
 
 <style scoped>
 .pm-card {
-  width: 560px;
+  width: 600px;
   max-height: calc(100vh - 80px);
   display: flex;
   flex-direction: column;
@@ -336,6 +561,147 @@ watch(
   display: flex;
   justify-content: flex-end;
   gap: 10px;
+}
+
+/* ---- 类型标签 ---- */
+/* 顶部「已有标签」筛选行：chip + 计数，多选 OR；没有标签时整行不渲染 */
+.pm-tagbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 0 10px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.pm-tagbar-label {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--text-4);
+}
+.pm-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  font-size: 0.7rem;
+  font-family: inherit;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-pill);
+  background: var(--bg-card-soft);
+  color: var(--text-3);
+  cursor: pointer;
+  transition: border-color 0.18s, color 0.18s, background 0.18s;
+}
+.pm-tag-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text-1);
+}
+.pm-tag-chip.on {
+  border-color: var(--brand-500);
+  background: var(--brand-50);
+  color: var(--brand-500);
+  font-weight: 600;
+}
+/* 列表行上的标签是纯展示（不响应点击）：样式同 chip 但去掉交互感 */
+.pm-tag-chip.static {
+  cursor: default;
+  font-size: 0.65rem;
+  padding: 1px 7px;
+}
+.pm-tag-chip.static:hover {
+  border-color: var(--border-soft);
+  color: var(--text-3);
+}
+.pm-tag-chip .cnt {
+  font-size: 0.6rem;
+  font-weight: 600;
+  color: var(--text-4);
+  background: var(--bg-page);
+  border-radius: var(--radius-pill);
+  padding: 1px 4px;
+  line-height: 1;
+}
+.pm-tag-chip.on .cnt {
+  color: var(--brand-500);
+}
+.pm-tag-clear {
+  border: none;
+  background: transparent;
+  padding: 2px 6px;
+  font-size: 0.7rem;
+  color: var(--brand-500);
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+}
+.pm-tag-clear:hover {
+  background: var(--brand-50);
+}
+/* 表单里的标签选择器：已有标签 chips + 新建输入 + 已选区 */
+.pm-tag-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--bg-card-soft);
+}
+.pm-tag-picker-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.pm-tag-new {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.pm-tag-new-input {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.75rem;
+  padding: 5px 9px;
+}
+.pm-tag-new-btn {
+  flex-shrink: 0;
+  padding: 5px 11px;
+  font-size: 0.72rem;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--bg-card-solid);
+  color: var(--text-2);
+  cursor: pointer;
+}
+.pm-tag-new-btn:hover:not(:disabled) {
+  border-color: var(--brand-500);
+  color: var(--brand-500);
+}
+.pm-tag-new-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.pm-tag-selected {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-soft);
+}
+.pm-tag-selected-label {
+  font-size: 0.65rem;
+  font-weight: 700;
+  color: var(--text-4);
+}
+/* 列表行底部的标签行 */
+.pm-row-tags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
 }
 .pm-list {
   flex: 1;

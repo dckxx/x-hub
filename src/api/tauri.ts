@@ -259,6 +259,8 @@ export interface Snippet {
   id: number
   title: string
   content: string
+  /** 类型标签（自由词，与笔记/待办两套标签体系无关；空数组 = 无标签） */
+  tags: string[]
   is_pinned: boolean
   copy_count: number
   last_copied_at: string
@@ -333,6 +335,8 @@ export interface AppConfig {
   /** 工作台外框圆角（默认开启）：主窗四角 12px 圆角；关闭即直角 */
   workbench_rounded: boolean
   sidebar_toggle: boolean // 侧边栏展开/收缩功能开关（默认关闭）
+  /** 侧边栏展开态宽度（px，200–360，默认 220）；收起态恒为 56px */
+  sidebar_width: number
   window: WindowState
   global_shortcut: string
   dashboard_mid_content: string
@@ -1339,6 +1343,10 @@ export interface SyncNowResult {
   failed: number
   /** 服务端按条拒收、已跳过 outbox 的条目数（数据本身不可接受，重试也不会成功） */
   rejected?: number
+  /** 本轮上传的图片张数 */
+  assets?: number
+  /** 本轮下载回来的图片张数（换机/重装后补齐本地缺失的图） */
+  assetsDownloaded?: number
 }
 
 /** sync_poll_pairing：pending / completed / expired / cancelled */
@@ -1822,10 +1830,12 @@ export const tauriApi = {
   getThemeConfig: () => invoke<ThemeConfig>('get_theme_config'),
   getSystemInfo: () => invoke<SystemInfo>('get_system_info'),
   listSnippets: () => invoke<Snippet[]>('list_snippets'),
-  createSnippet: (title: string, content: string) =>
-    invoke<Snippet>('create_snippet', { title, content }),
-  updateSnippet: (id: number, title: string, content: string) =>
-    invoke<Snippet>('update_snippet', { id, title, content }),
+  createSnippet: (title: string, content: string, tags: string[] = []) =>
+    invoke<Snippet>('create_snippet', { title, content, tags }),
+  updateSnippet: (id: number, title: string, content: string, tags: string[] = []) =>
+    invoke<Snippet>('update_snippet', { id, title, content, tags }),
+  /** 全部提示词用过的标签名（去重）——管理弹窗顶部标签行 + 编辑时候选来源 */
+  listSnippetTags: () => invoke<string[]>('list_snippet_tags'),
   deleteSnippet: (id: number) => invoke<void>('delete_snippet', { id }),
   toggleSnippetPin: (id: number) => invoke<Snippet>('toggle_snippet_pin', { id }),
   recordSnippetCopy: (id: number) => invoke<Snippet>('record_snippet_copy', { id }),
@@ -2161,6 +2171,12 @@ export const tauriApi = {
   syncPairingCancel: (pairingId: string) => invoke<void>('sync_pairing_cancel', { pairingId }),
   /** 一次完整同步轮（pull → push）；应用过远端数据则后端广播 sync-applied */
   syncNow: () => invoke<SyncNowResult>('sync_now'),
+  /** 更换同步口令：全量解密 → 新钥匙重加密 → repush → 换服务端 salt。
+   *  失败时后端保证空间未被改动（不会留下新旧钥匙混存的状态）。 */
+  syncChangePassphrase: (newPassphrase: string) =>
+    invoke<{ keyVersion: number; reencrypted: number; total: number }>('sync_change_passphrase', {
+      newPassphrase,
+    }),
   /** 设备列表（本空间的活跃设备）；limits = 生效的绑定上限（后台可按账号调整，旧服务端无此字段） */
   syncDeviceList: () => invoke<{ devices: SyncDeviceInfo[]; limits?: { desktop: number; mini: number } }>('sync_device_list'),
   /** 撤销某台设备（主人操作，撤销后该设备需重新扫码） */

@@ -84,7 +84,11 @@ pub fn status(conn: &Connection) -> Status {
 
 /// 行的 LWW 时间戳：sync_updated_at 优先，NULL 回退解析 updated_at 文本，再回退当前时间
 pub fn row_sync_ms(conn: &Connection, entity: &str, rowid: i64) -> i64 {
-    let table = if entity == "todo" { "todos" } else { "notes" };
+    let Some(table) = super::table_of(entity) else {
+        // 未知实体：返回当前时间让 LWW 判定为「相等」，不会把数据写错表
+        log::warn!("[云同步] row_sync_ms 收到未知实体: {entity}");
+        return now_ms();
+    };
     let sql = format!("SELECT sync_updated_at, updated_at FROM {table} WHERE id = ?1");
     let row: Option<(Option<i64>, String)> = conn
         .query_row(&sql, params![rowid], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -108,14 +112,24 @@ fn uid_of_row(conn: &Connection, entity: &str, rowid: i64) -> Option<String> {
 
 /// 首次同步（云端为空）时把全部本地行标脏——"本地优先"的落云动作。
 /// 只做一次（meta 标记）；此后增量全部交给触发器。
+///
+/// ⚠️ 必须按 `row_filter_of` 过滤：`bookmark` 实体映射到 resources 表，但表里还装着
+/// app/file；`note` 实体映射到 notes 表，但 kind='sheet' 不参与同步。
+/// 不过滤的后果（2026-12-06 实测）：首推把 app/file 也标脏 → 构建载荷时
+/// `load_bookmark` 带 `AND kind='web'` 查不到 → `ok_or("bookmark 行消失")?` 直接
+/// 打断整批 → **第一次开同步一条都推不上去**，还报一句无从排查的错。
 pub fn mark_all_dirty_if_first_push(conn: &Connection) -> rusqlite::Result<usize> {
     if repo::meta_get(conn, META_INITIAL_PUSHED)?.is_some() {
         return Ok(0);
     }
     let mut total = 0;
-    for (entity, table) in [("todo", "todos"), ("note", "notes")] {
+    for entity in super::ENTITIES {
+        let Some(table) = super::table_of(entity) else { continue };
+        let where_clause = super::row_filter_of(entity)
+            .map(|f| format!(" WHERE {f}"))
+            .unwrap_or_default();
         let ids: Vec<i64> = {
-            let mut stmt = conn.prepare(&format!("SELECT id FROM {table} ORDER BY id"))?;
+            let mut stmt = conn.prepare(&format!("SELECT id FROM {table}{where_clause} ORDER BY id"))?;
             let rows = stmt.query_map([], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<Vec<i64>>>()?
         };
@@ -200,12 +214,36 @@ pub fn build_push_items(
                 "x": {},
             })
             .to_string()
-        } else if e.entity == "todo" {
-            let t = load_todo(conn, e.rowid).ok_or("todo 行消失")?;
-            super::map::todo_payload(conn, &t)
         } else {
-            let n = load_note(conn, e.rowid).ok_or("note 行消失")?;
-            super::map::note_payload(conn, &n)
+            // 按实体显式分发：新增实体忘了在这里加分支时，会走到 None 分支被跳过并告警，
+            // 而不是被当成 note 塞进笔记表（历史 bug 的复现路径）。
+            //
+            // ⚠️ 行取不到时一律进 `skipped`（清掉 outbox），**绝不 `?` 打断整批**：
+            // outbox 是触发器/首推写进来的，里面混进一行查不到的表行（app/file 被误标脏、
+            // 表格笔记、或用户在标脏与推送之间删掉了这行）是完全可能的。一行坏数据
+            // 打断整批的后果是这台设备的同步永久卡死（队列头不变，每轮重试同一批）——
+            // 与 commands 层「rejected 必须丢弃、只有 stale 才重试」是同一条口径。
+            let payload = match e.entity.as_str() {
+                "todo" => load_todo(conn, e.rowid).map(|t| super::map::todo_payload(conn, &t)),
+                "note" => load_note(conn, e.rowid).map(|n| super::map::note_payload(conn, &n)),
+                "prompt" => load_prompt(conn, e.rowid).map(|p| super::map::prompt_payload(conn, &p)),
+                "bookmark" => load_bookmark(conn, e.rowid).map(|r| super::map::bookmark_payload(conn, &r)),
+                other => {
+                    log::warn!("[云同步] 未知实体 {} 无法构建载荷，已跳过", other);
+                    batch.skipped.push(e);
+                    continue;
+                }
+            };
+            let Some(payload) = payload else {
+                log::warn!(
+                    "[云同步] {} 行 id={} 取不到（可能不属于同步范围或已被删除），跳过该条",
+                    e.entity,
+                    e.rowid
+                );
+                batch.skipped.push(e);
+                continue;
+            };
+            payload
         };
         let mut nonce = [0u8; 24];
         getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
@@ -263,7 +301,7 @@ pub fn clear_consumed(conn: &Connection, consumed: &[OutboxEntry]) -> rusqlite::
 
 /// 行标题（日志可读性）：notes / todos 都有 title 列；查失败返回空串
 fn row_title(conn: &Connection, entity: &str, rowid: i64) -> String {
-    let table = if entity == "todo" { "todos" } else { "notes" };
+    let Some(table) = super::table_of(entity) else { return String::new() };
     conn.query_row(
         &format!("SELECT title FROM {table} WHERE id = ?1"),
         params![rowid],
@@ -358,13 +396,14 @@ pub fn apply_remote_changes(
             }
         };
         // 远端胜出即清算本行未推的本地脏标（内容已是远端版本，再推只是冗余）
-        let pending_rowid: Option<i64> = conn
-            .query_row(
-                &format!("SELECT id FROM {} WHERE sync_uid = ?1", if entity == "todo" { "todos" } else { "notes" }),
+        let pending_rowid: Option<i64> = super::table_of(&entity).and_then(|table| {
+            conn.query_row(
+                &format!("SELECT id FROM {table} WHERE sync_uid = ?1"),
                 params![uid],
                 |r| r.get(0),
             )
-            .ok();
+            .ok()
+        });
         if let Some(rid) = pending_rowid {
             let _ = conn.execute("DELETE FROM sync_outbox WHERE entity = ? AND rowid_ref = ?", params![entity, rid]);
         }
@@ -373,10 +412,17 @@ pub fn apply_remote_changes(
             count_failed(&mut stats, is_cur_key);
             continue;
         }
-        let outcome = if entity == "todo" {
-            super::map::apply_todo(conn, &payload)
-        } else {
-            super::map::apply_note(conn, &payload)
+        let outcome = match entity.as_str() {
+            "todo" => super::map::apply_todo(conn, &payload),
+            "note" => super::map::apply_note(conn, &payload),
+            "prompt" => super::map::apply_prompt(conn, &payload),
+            "bookmark" => super::map::apply_bookmark(conn, &payload),
+            other => {
+                log::warn!("[云同步] 未知实体 {}，跳过应用", other);
+                let _ = repo::apply_end(conn);
+                count_failed(&mut stats, is_cur_key);
+                continue;
+            }
         };
         let _ = repo::apply_end(conn);
         match outcome {
@@ -400,7 +446,8 @@ fn count_failed(stats: &mut ApplyStats, is_current_key: bool) {
     }
 }
 
-fn local_ms_by_uid(conn: &Connection, entity: &str, uid: &str) -> Option<i64> {    let table = if entity == "todo" { "todos" } else { "notes" };
+fn local_ms_by_uid(conn: &Connection, entity: &str, uid: &str) -> Option<i64> {
+    let table = super::table_of(entity)?;
     let sql = format!("SELECT id FROM {table} WHERE sync_uid = ?1");
     let rowid: Option<i64> = conn.query_row(&sql, params![uid], |r| r.get(0)).ok();
     rowid.map(|id| row_sync_ms(conn, entity, id))
@@ -408,7 +455,9 @@ fn local_ms_by_uid(conn: &Connection, entity: &str, uid: &str) -> Option<i64> { 
 
 /// 本地较新 → 重新标脏（outbox 同键 upsert 幂等）
 pub fn mark_dirty_by_uid(conn: &Connection, entity: &str, uid: &str) -> rusqlite::Result<()> {
-    let table = if entity == "todo" { "todos" } else { "notes" };
+    let Some(table) = super::table_of(entity) else {
+        return Ok(()); // 未知实体：没有可标脏的表，静默跳过（上层按 failed 记账）
+    };
     let rowid: Option<i64> = conn.query_row(&format!("SELECT id FROM {table} WHERE sync_uid = ?1"), params![uid], |r| r.get(0)).ok();
     if let Some(rowid) = rowid {
         conn.execute(
@@ -425,6 +474,30 @@ pub fn mark_dirty_by_uid(conn: &Connection, entity: &str, uid: &str) -> rusqlite
 fn load_todo(conn: &Connection, id: i64) -> Option<crate::models::Todo> {
     let sql = format!("SELECT {} FROM todos WHERE id = ?1", crate::repo::todo::COLS);
     conn.query_row(&sql, params![id], |r| todo_row_to_model(r)).ok()
+}
+
+/// 提示词行加载：直接复用 repo 的 row_to_snippet（它已处理 tags 列的编解码），
+/// 不另写一份列序——两处列序漂移会静默读错字段。
+fn load_prompt(conn: &Connection, id: i64) -> Option<crate::models::Snippet> {
+    conn.query_row(
+        "SELECT id, title, content, is_pinned, copy_count, last_copied_at, created_at, updated_at, tags
+           FROM snippets WHERE id = ?1",
+        params![id],
+        crate::repo::snippet::row_to_snippet,
+    )
+    .ok()
+}
+
+/// 书签行加载：复用 repo 的 row_to_resource（列序以 repo 为唯一真相源）
+fn load_bookmark(conn: &Connection, id: i64) -> Option<crate::models::Resource> {
+    conn.query_row(
+        "SELECT id, kind, name, target, category, icon, args, sort_order, last_launched_at,
+                created_at, updated_at, zone_id, description, remark, remark_label
+           FROM resources WHERE id = ?1 AND kind = 'web'",
+        params![id],
+        crate::repo::resource::row_to_resource,
+    )
+    .ok()
 }
 
 fn load_note(conn: &Connection, id: i64) -> Option<crate::models::Note> {
@@ -718,5 +791,34 @@ mod tests {
         // 还原默认（其他测试用默认阈值）
         shrink_record_limit(MAX_RECORD_CT_BYTES);
         assert_eq!(record_limit(), MAX_RECORD_CT_BYTES);
+    }
+
+    /// 回归：关闭同步后再重新开启（新空间）必须重新全量标脏。
+    ///
+    /// 旧实现 `sync_disable` 只删 space / device / pull_seq 三个 meta，**不删
+    /// `initial_pushed`**；而 `mark_all_dirty_if_first_push` 只认这个标记。
+    /// 结果：用户关掉同步、过阵子用新空间重新开 → 返回 0，本地存量一条都不上云，
+    /// 云端永远是空的（实测）。这里锁住「重置后必须能重新标脏」的口径。
+    #[test]
+    fn reenable_after_disable_marks_everything_dirty_again() {
+        let conn = db::init_in_memory().unwrap();
+        crate::repo::todo::create(&conn, "已有数据", None, None).unwrap();
+        crate::repo::note::create(&conn, "已有笔记").unwrap();
+
+        // 首次开启：全量标脏，随后推送完成
+        let first = mark_all_dirty_if_first_push(&conn).unwrap();
+        assert_eq!(first, 2);
+        conn.execute("DELETE FROM sync_outbox", []).unwrap();
+        assert_eq!(mark_all_dirty_if_first_push(&conn).unwrap(), 0, "标记已存在，不重复标脏");
+
+        // 模拟 sync_disable 的重置动作（口径与 commands::sync_disable 保持一致）
+        for k in [META_SPACE, META_DEVICE, META_PULL_SEQ, META_INITIAL_PUSHED] {
+            repo::meta_del(&conn, k).unwrap();
+        }
+        conn.execute("DELETE FROM sync_outbox", []).unwrap();
+
+        // 重新开启（新空间）：必须重新全量标脏，否则新空间永远收不到存量数据
+        let again = mark_all_dirty_if_first_push(&conn).unwrap();
+        assert_eq!(again, 2, "重新开启必须重新全量标脏（否则云端永远空着）");
     }
 }

@@ -13,9 +13,16 @@ name: Release (macOS)
 #     会和主线的同名 tag 冲突，所以入口必须是 workflow_dispatch 而不是 push tags；
 #   - 手动触发 = 你只在方便的时候占用 mac runner。
 #
+# 两种架构：
+#   用 matrix 在两个 runner 上**原生**构建（各自编自己的目标），不是单 runner 交叉编译：
+#   - arm64：macos-14（Apple Silicon）
+#   - x64  ：macos-13（Intel）
+#   并行的墙钟时间与单架构相当（各 20~30 分钟），比在 arm64 上串行交叉编 x64（时间翻倍、
+#   更容易撞 45 分钟 timeout）安全；失败也互相隔离，能立刻分辨是哪一种架构编不过。
+#
 # 用法：
 #   Actions → Release (macOS) → Run workflow → 选分支（如 feat/macos）→ Run
-#   产物在 run 页面底部的 Artifacts 里下载。
+#   产物在 run 页面底部的 Artifacts 里：x-hub-macos-arm64 / x-hub-macos-x64
 #   想把产物再挂到某个已存在的 draft Release 上，填 release_tag（如 v0.10.1）。
 
 on:
@@ -33,19 +40,27 @@ on:
 permissions:
   contents: write # 仅 release_tag 非空时用到（向已有 Release 追加资产）
 
-# 同一分支不并发跑：两个 mac 构建同时排队只会互相拖慢，且会翻倍占用额度
-concurrency:
-  group: release-macos-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   build:
-    # 钉死 macos-14（Apple Silicon / arm64）而不是 macos-latest：
-    # latest 会随 GitHub 调整漂移，构建产物的架构会跟着变。
-    # 需要 Intel 版（x64）时改成 macos-13，同时把下面产物名里的 mac-arm64 换成 mac-x64。
-    runs-on: macos-14
+    strategy:
+      # 一种架构失败不影响另一种继续产出（排查时最有用）
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14 # Apple Silicon
+            arch: arm64
+          - runner: macos-13 # Intel
+            arch: x64
+            # ⚠️ macos-13 若在你的仓库计划里不可用（GitHub 曾计划下线 Intel runner），
+            #    可去掉这一条只出 arm64，或改为在 macos-14 上交叉编译 x86_64
+    runs-on: ${{ matrix.runner }}
     # 不写默认能用满 6 小时：排队/卡住时会长期占着 runner
     timeout-minutes: 45
+    # 放在 job 级并带上矩阵维度：写在 workflow 级会让两个架构挤进同一个 group 串行执行，
+    # 并行就白搭了。同架构重复触发才互相去重。
+    concurrency:
+      group: release-macos-${{ github.ref }}-${{ matrix.arch }}
+      cancel-in-progress: false
 
     steps:
       - name: Checkout
@@ -68,14 +83,15 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          # 与 Windows 的缓存显式分开，避免跨平台串用
-          key: macos-arm64
+          # 与 Windows 缓存、以及另一种架构的缓存都分开，避免跨平台/跨架构串用
+          key: macos-${{ matrix.arch }}
 
       - name: Install frontend dependencies
         run: npm ci
 
       - name: Build Tauri app (app + dmg)
-        # tauri.conf.json 的 bundle.targets 已是 ["app","dmg"]，这里显式写一遍便于排查
+        # 不传 --target：每个 runner 都以自己的原生架构构建，省掉 rustup target add
+        # 与交叉链接的工具链麻烦。tauri.conf.json 的 bundle.targets 已是 ["app","dmg"]。
         run: npm run tauri:build -- --bundles app,dmg
 
       - name: Package artifacts
@@ -83,6 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           VER=$(node -p "require('./package.json').version")
+          ARCH="${{ matrix.arch }}"
           APP_DIR="src-tauri/target/release/bundle/macos"
           DMG_DIR="src-tauri/target/release/bundle/dmg"
 
@@ -92,25 +109,27 @@ jobs:
           fi
 
           # .app 是目录，GitHub Release 资产必须是文件 ⇒ 用 ditto 保留包内权限/符号链接
-          ditto -c -k --sequesterRsrc --keepParent "$APP_DIR/x-hub.app" "x-hub-${VER}-mac-arm64.app.zip"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$APP_DIR/x-hub.app" "x-hub-${VER}-mac-${ARCH}.app.zip"
 
           DMG=$(ls "$DMG_DIR"/*.dmg 2>/dev/null | head -n1 || true)
           if [ -n "$DMG" ]; then
-            cp "$DMG" "x-hub-${VER}-mac-arm64.dmg"
+            cp "$DMG" "x-hub-${VER}-mac-${ARCH}.dmg"
           else
             echo "::warning::未生成 dmg，仅上传 .app.zip"
           fi
 
           ls -lh x-hub-* || true
-          echo "app_zip=x-hub-${VER}-mac-arm64.app.zip" >> "$GITHUB_OUTPUT"
+          # 记录实际架构，便于在日志里核对产物（lipo 读二进制真实架构）
+          lipo -info "$APP_DIR/x-hub.app/Contents/MacOS/x-hub" || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: x-hub-macos-arm64
+          name: x-hub-macos-${{ matrix.arch }}
           path: |
-            x-hub-*-mac-arm64.app.zip
-            x-hub-*-mac-arm64.dmg
+            x-hub-*-mac-${{ matrix.arch }}.app.zip
+            x-hub-*-mac-${{ matrix.arch }}.dmg
           if-no-files-found: error
           retention-days: 14
 
@@ -120,7 +139,7 @@ jobs:
         with:
           tag_name: ${{ inputs.release_tag }}
           files: |
-            x-hub-*-mac-arm64.app.zip
-            x-hub-*-mac-arm64.dmg
+            x-hub-*-mac-${{ matrix.arch }}.app.zip
+            x-hub-*-mac-${{ matrix.arch }}.dmg
           # 不覆盖 Win 侧写入的正文，只追加资产
           fail_on_unmatched_files: false

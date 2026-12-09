@@ -21,7 +21,7 @@
 | `src/composables/useExtensionFrame.ts` | **WebKit 双跳导航竞态修复（间歇白屏根因）** | `load()` 先设 `src='about:blank'` 销毁旧页，`await read_extension_entry`（本地 IO 常在几毫秒内返回）后再设真实入口——两次导航落在同一周期时 **WKWebView 会丢弃第二次**，iframe 永停 about:blank → 8 秒看门狗判白屏（实测 0ms 间隔必丢、≥10ms 稳定；WebView2/Chromium 无此行为，故 Windows 从未暴露；IPC 耗时波动 → 时好时坏）。修复：真实入口延迟 30ms 到下一宏任务再设，带 generation/disposed 守卫 |
 | `src/components/SudaFormDialog.vue` + `src/utils/platform.ts` | **速达「添加应用」macOS 适配** | 原「程序」选择器写死 `filters: ['exe','lnk']`——macOS 文件选择框里其余文件全部置灰，根本选不了。修复：mac 上不做扩展名过滤（`.app` 包在 NSOpenPanel 里整体可选，命令行工具/脚本无扩展名也不挡），新增 `IS_MAC` 平台工具；程序路径占位文案 mac 化 |
 | `src-tauri/src/commands.rs` | **`parse_dropped_path` 支持 `.app`** | 原只认 `.exe/.lnk`，选/拖 `.app` 直接报「仅支持 .exe」。新增 `.app` 分支：名称取包目录名、target 即 `.app` 目录（启动走 `open`）、图标经 `app_icon::extract_icon_png` 读 `CFBundleIconFile` 转 PNG 落缓存（实测 Safari → 256×256 PNG）；错误文案按平台区分；拖拽导入同链路受益；单测 `parse_dropped_path_supports_mac_app_bundle` 钉住行为 |
-| `src-tauri/src/commands.rs` | **速达「扫描已安装应用」macOS 暂缓**（用户决定） | 原 PowerShell 扫开始菜单/MSIX 专属，macOS 上不可用。按用户决定不移植，手动添加为主路径；后续若需要可扫 `/Applications` 的 `.app` 包 |
+| `src-tauri/src/commands.rs` | **速达扫描三件套补齐 macOS 实现**（2026-12-09，**取消原「暂缓」决定**） | 三个扫描命令（已安装应用 / 桌面 / 浏览器书签）原全走 PowerShell，mac 上 100% 报错「PowerShell 执行错误」。补齐 mac 实现：① **已安装应用**：遍历 `/Applications`、`/System/Applications`、`~/Applications` 的 `.app`（深度 ≤3，**命中外层包即停止下钻**，跳过隐藏项/符号链接/卸载器），target = `.app` 目录本身（启动走 `process.rs` 的 `open` 分支）、图标由 `app_icon.rs` 读 `CFBundleIconFile`；② **桌面**：`~/Desktop` 一层（不递归），`.app`→应用（**先判包名再判目录**，否则包会被当成文件夹）、`.webloc`/`.url`→网页（`plutil -convert json` 读 `URL`，老系统不支持则跳过）、`.lnk`→跳过（mac 解析不了，不导出死链）、`.command/.sh/.tool`→应用，分类排序与 Windows 同口径；③ **浏览器书签**：Chromium 系换 mac 数据路径（`~/Library/Application Support/<厂商>`），并**新增 Safari 源**（`~/Library/Safari/Bookmarks.plist` → plutil→JSON，标题取 `URIDictionary.title`，根节点 BookmarksBar/BookmarksMenu/ReadingList 转中文；macOS 11 的 plutil 无 JSON 输出时 Safari 源整体缺席、不影响其它浏览器）。`delete_desktop_shortcuts` 的允许扩展名同步平台化（mac 认 `.webloc`/`.url`，绝不动 `.app`/文件夹/普通文件）。**mac 专用实现刻意保持跨平台可编译**（纯 `std::fs` + `serde_json` + `dirs`，非 mac 构建标 `allow(dead_code)`）——本机 Windows 即可 `cargo check/test` 覆盖，不必等 mac 真机；该策略当场抓出 `scan_desktop_candidates_mac` 里 `entries` 变量遮蔽的编译错误。新增 6 个单测锁口径（包名识别/卸载器过滤/停止下钻/`.url` 解析/Safari 根名映射/Safari 树递归） |
 | `src-tauri/src/secret.rs` + `Cargo.toml` | **备注落盘加密补齐（原非 Windows 直接报错）** | 原「备注加密仅支持 Windows」——macOS 上给速达资源设备注会直接报错，旧库里的 `dp1:` 密文也读不出。补齐为 AES-256-GCM（新增 `aes-gcm` 依赖，仅非 Windows 编译）：密钥 32 字节随机，存**数据目录之外**的 `<config_dir>/x-hub-security/remark.v1.key`（0600），与 DPAPI「凭据不随数据目录迁移」语义对齐（同机同用户可解，数据目录搬走后按无备注处理）；选密钥文件而非钥匙串，避免本地 ad-hoc 重签后失去钥匙串 ACL；两平台共用 `dp1:` 前缀，跨平台残值互解不开 → None，不会误当明文 |
 | `src-tauri/src/process.rs` | **`exe_file_name` 双分隔符解析** | 原用 `Path::file_name` 只认平台分隔符，macOS 上把整串 `C:\…\chrome.exe` 当文件名，跨平台同步的速达资源进程名匹配全废；改为按 `/` 与 `\` 双分隔符取末段（尾分隔符行为与 `Path` 对齐） |
 | `src-tauri/src/process.rs` | **`launch_program` 存在性校验** | `sh -c` 对不存在路径与 Windows `cmd /C` 一样「假成功」（spawn 成功、命令在 shell 内才失败），点错路径界面毫无反应。对单一路径形态（无空白、含分隔符）目标先校验直接报错；带空白的 shell 片段与裸命令名（如 `code`，PATH 查找）保持 cmd /C 等价能力不变 |
@@ -51,7 +51,7 @@
 - **系统托盘**：`tauri-plugin-tray-icon`（跨平台）
 - **本地通知/倒计时**：`notify.rs`、`countdown_window.rs` 等均有非 Windows 回退
 - **系统资源监视**：`sysinfo`（跨平台）
-- **速达、全局搜索**：均有 `cfg(not(target_os = "windows"))` 兜底；**悬浮球已完整移植**（见上表）
+- **速达、全局搜索**：均有 `cfg(not(target_os = "windows"))` 兜底；**速达「扫描已安装应用 / 桌面 / 浏览器书签（含 Safari）」已补齐 mac 实现**（2026-12-09，见上表）；**悬浮球已完整移植**（见上表）
 - **云端/账号/AI 对话/更新**：纯 Rust + reqwest + keyring，与平台无关（keyring 已启用 `apple-native`）
 - **剪贴板历史**：macOS 用独立的 `clipboard_mac.rs`（见上表），支持文本历史；图片/文件/富文本暂不支持（后续可引入 NSPasteboard）
 
@@ -99,7 +99,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 - 剪贴板闭环实测（2026-11-01）：同进程 JXA 写入→立即读回码点正确；图片写→探→读回 sha 一致；多文件含中文/空格路径往返一致；文件读取走 readObjectsForClasses 主路径
 - 上游 v0.9.6 同步验证（2026-11-01）：Rust 481 全绿（含上游新增 3 测试）、前端 141 全过、构建通过；截图/GIF 录屏首次使用时系统会弹「屏幕录制」权限（xcap 采集，拒绝后采集报错），GIF 帧率性能与选区层收窗延迟待实测（mac 无 GDI BitBlt 快路径，逐帧 xcap）
 - recorder 多显示器/HiDPI 坐标修复（2026-11-01）：Rust 481 全绿、构建换装完成；运行验证点 = 按快捷键后日志「选区层已显示（shot）：2940x1912 @ (0,0)」应为**全屏物理尺寸**（修复前错现 1470x956），双屏下光标所在屏也要铺满
-- **上游 v0.10.0/v0.10.1 同步验证（2026-12-09，Windows 侧代理验证；mac 真机待跑）**：合并后 `cargo test` **578 全绿 / 0 失败**（含上游新增的待办附件、同步图片、四象限迁移测试）、`cargo check` 通过（4 warning：`autostart::ensure_registered` 未使用——本方移除自启后的 Windows 侧残留，macOS 目标该函数本就不编译；`sync/commands.rs` 三处 `unused_doc_comment` 为上游代码风格问题）；前端 `npm run test:utils` 177 全过、`vue-tsc + vite build` 通过；设置搜索索引重生成无变化。**mac 目标交叉检查本机不可行**：`cargo check --target aarch64-apple-darwin` 卡在 `objc2-exception-helper` 需要 macOS 的 C 编译器（`CC_FORCE_DISABLE` 亦不可绕过），故平台缺口靠静态审查得出（新代码引用的内部符号全部落在 `db`/`paths`/`repo`/`sync`/`todo_attachments` 跨平台模块，无 `Command::new`、无标准库平台 API）。**mac 真机待验证清单**：`./scripts/build-mac.sh --test` 与全量构建；启动日志（快捷键注册 / 悬浮球 / 剪贴板线程）；待办附件图片在 asset 协议下渲染、灯箱、「系统看图工具打开原图」、删待办→撤销后图片归位；`Cmd+V` 粘贴图片进编辑弹窗；云同步换口令与笔记图片补齐（缺图在 60s 内自愈） |
+- **上游 v0.10.0/v0.10.1 同步验证（2026-12-09，Windows 侧代理验证；mac 真机待跑）**：合并后 `cargo test` **584 全绿 / 0 失败**（含上游新增的待办附件、同步图片、四象限迁移测试，以及本轮新增的 6 个速达 mac 扫描单测）、`cargo check` 通过（6 warning：`autostart::ensure_registered` 未使用——本方移除自启后的 Windows 侧残留，macOS 目标该函数本就不编译；`sync/commands.rs` 三处 `unused_doc_comment` 为上游代码风格问题；另有两条 mac 扫描函数的 `allow(dead_code)` 已显式标注）；前端 `npm run test:utils` 177 全过、`vue-tsc + vite build` 通过；设置搜索索引重生成无变化。**mac 目标交叉检查本机仍不可行**（`objc2-exception-helper` 需要 macOS 的 C 编译器，`CC_FORCE_DISABLE` 不可绕过），故 mac 专用 Rust 代码改为**跨平台可编译 + 单测覆盖**（见速达表格行），语法与逻辑由本机 `cargo check/test` 把关。**mac 真机待验证清单**：`./scripts/build-mac.sh --test` 与全量构建；启动日志（快捷键注册 / 悬浮球 / 剪贴板线程）；待办附件图片在 asset 协议下渲染、灯箱、「系统看图工具打开原图」、删待办→撤销后图片归位；`Cmd+V` 粘贴图片进编辑弹窗；云同步换口令与笔记图片补齐（缺图 60s 内自愈）；速达三个扫描入口（`/Applications` 列表与图标、「清理桌面快捷方式」删的是 `.webloc`、Safari 书签分组排在首位） |
 
 ### ⚠️ 密钥文件须知
 
@@ -148,7 +148,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 1. **使用说明**：内联渲染的 docs/user-guide.md 是 Windows 手册（教 UAC/资源管理器等）——需内容级 mac 适配
 2. **工程化**：release.yml 增 mac 构建与 .dmg 产物；分发需 Developer ID 签名 + 公证；更新链路（COS + Ed25519）的 mac 安装/替换路径未验证——在官方清单提供 darwin 条目前，更新检查在 mac 上按「无更新」处理
-3. **速达裁剪/本地化**：用户已定调「macOS 有访达，速达价值不大」——保留待改（2026-10-31 用户决定）；「扫描已安装应用」同样暂缓
+3. ~~**速达裁剪/本地化**~~ **已取消（2026-12-09 用户决定：速达仍然需要，保留与 Windows 版的一致性）**：本轮已把三个扫描能力（已安装应用 / 桌面 / 浏览器书签，外加 Safari 源）的 macOS 实现补齐，见第一节表格。后续同步上游速达相关改动时**不得**再以「mac 有访达、速达价值不大」为由裁剪、隐藏或置灰速达功能——平台语义确实不存在的能力（UAC 提权、任务栏 API 等）除外，那些按既有做法在 mac 上隐藏并注明原因。
 
 > AI生成
 

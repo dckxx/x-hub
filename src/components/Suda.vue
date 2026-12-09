@@ -990,7 +990,8 @@ async function onResourceContext(e: MouseEvent, r: Resource) {
   }
   // 「打开文件所在位置」只对本地路径型资源有意义（程序/文件），网页没有所在目录
   if (r.kind !== 'web') {
-    items.push({ label: '打开文件所在位置', onClick: () => void onRevealInExplorer(r) })
+    // 平台用语：Windows 是资源管理器的「打开文件所在位置」，macOS 是访达的「在访达中显示」
+    items.push({ label: IS_MAC ? '在访达中显示' : '打开文件所在位置', onClick: () => void onRevealInExplorer(r) })
   }
   // smb/ftp 等远程协议只有系统能打开：内嵌面板/独立窗口/指定浏览器入口只对 http(s) 出
   let isWeb = false

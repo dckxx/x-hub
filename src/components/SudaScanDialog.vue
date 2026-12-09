@@ -14,7 +14,8 @@ export interface ScanItem {
   browser?: string
   /** 导入时归入的速达小类名（书签按文件夹归类时填；null = 默认归类/未归类） */
   category?: string | null
-  /** 桌面快捷方式原始路径（仅 .lnk/.url 有），供「导入后清理桌面快捷方式」用 */
+  /** 桌面快捷方式原始路径（Windows `.lnk`/`.url`；macOS `.webloc`/`.url`），
+   *  供「导入后清理桌面快捷方式」用 */
   source?: string | null
 }
 </script>
@@ -27,6 +28,12 @@ import type { BrowserProfileStat } from '../api/tauri'
 import { useStore } from '../stores/workbench'
 import { useFocusTrap } from '../composables/useFocusTrap'
 import { accentOf, iconSrc } from '../composables/useResourceIcon'
+import { IS_MAC } from '../utils/platform'
+
+/** 桌面「快捷方式」与「应用本体」的扩展名文案：两平台的桌面形态不同，
+ *  Windows 是 .lnk/.url + .exe，macOS 是 .webloc/.url + .app */
+const shortcutExtLabel = IS_MAC ? '.webloc / .url' : '.lnk / .url'
+const appExtLabel = IS_MAC ? '.app' : 'exe'
 
 const props = withDefaults(defineProps<{ visible: boolean; mode?: ScanMode }>(), {
   mode: 'apps',
@@ -220,8 +227,11 @@ interface BookmarkNode {
   rawFolder: string
 }
 
-/** 浏览器展示排序（检测不到的排在后面），顶层浏览器节点按此排序 */
-const BROWSER_ORDER = ['Chrome', 'Edge', 'Brave', 'Chromium']
+/** 浏览器展示排序（检测不到的排在后面），顶层浏览器节点按此排序。
+ *  macOS 上 Safari 是主力浏览器，排在最前；其余 Chromium 系与 Windows 同序 */
+const BROWSER_ORDER = IS_MAC
+  ? ['Safari', 'Chrome', 'Edge', 'Brave', 'Chromium']
+  : ['Chrome', 'Edge', 'Brave', 'Chromium']
 
 /** 条目在树中的路径分段：顶层 = 浏览器，其后为原始目录分段（空目录归「未分类」） */
 function treeSegments(it: ScanItem): string[] {
@@ -686,7 +696,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
                 @change="cleanShortcuts = !cleanShortcuts"
               />
               <span>
-                导入后<b>清理桌面快捷方式</b>（删掉这 {{ selectedShortcuts }} 个 .lnk / .url；文件 / 文件夹 / exe <b>不动</b>）
+                导入后<b>清理桌面快捷方式</b>（删掉这 {{ selectedShortcuts }} 个 {{ shortcutExtLabel }}；文件 / 文件夹 / {{ appExtLabel }} <b>不动</b>）
               </span>
             </label>
           </template>

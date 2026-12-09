@@ -25,6 +25,7 @@ import {
   type SystemInfo,
   type Tag,
   type Todo,
+  type TodoAttachment,
   type RepeatRuleInput,
   type TodoOccurrence,
   type TodoTag,
@@ -100,6 +101,8 @@ interface StoreState {
   /** 笔记文件夹树（速记改造；树由前端按 parent_id 组装） */
   noteFolders: NoteFolder[]
   todos: Todo[]
+  /** 待办附件映射 todoId → attachments[]（随待办列表一次拉齐；exists 由后端现查） */
+  todoAttachments: Record<number, TodoAttachment[]>
   stickies: Sticky[]
   detached: DetachedSticky[]
   countdowns: Countdown[]
@@ -131,6 +134,7 @@ const state = reactive<StoreState>({
   notes: [],
   noteFolders: [],
   todos: [],
+  todoAttachments: {},
   stickies: [],
   detached: [],
   countdowns: [],
@@ -154,6 +158,7 @@ const state = reactive<StoreState>({
     glass_opacity: 1,
     workbench_rounded: true,
     sidebar_toggle: false,
+    sidebar_width: 220,
     window: {
       width: 1400,
       height: 900,
@@ -285,6 +290,8 @@ export function useStore() {
     state.loaded = true
     // 待办标签与关联单独拉（不进 get_initial_data：老库/老版本兼容面更小）
     void refreshTodoTags()
+    // 待办附件映射随启动装载一次
+    void refreshTodoAttachments()
     // 笔记-标签关联单独拉（NoteFolderTree 标签筛选的数据源，响应式）
     void refreshNoteTagRows()
     // 速达小类单独拉（同上）
@@ -360,12 +367,13 @@ export function useStore() {
     sortSnippets()
   }
 
-  function localSnippet(title: string, content: string): Snippet {
+  function localSnippet(title: string, content: string, tags: string[] = []): Snippet {
     const now = new Date().toISOString()
     return {
       id: Date.now(),
       title,
       content,
+      tags,
       is_pinned: false,
       copy_count: 0,
       last_copied_at: '',
@@ -379,19 +387,19 @@ export function useStore() {
     state.snippets = await tauriApi.listSnippets()
   }
 
-  async function addSnippet(title: string, content: string) {
+  async function addSnippet(title: string, content: string, tags: string[] = []) {
     const s = isTauri()
-      ? await tauriApi.createSnippet(title, content)
-      : localSnippet(title, content)
+      ? await tauriApi.createSnippet(title, content, tags)
+      : localSnippet(title, content, tags)
     state.snippets.push(s)
     sortSnippets()
     return s
   }
 
-  async function editSnippet(id: number, title: string, content: string) {
+  async function editSnippet(id: number, title: string, content: string, tags: string[] = []) {
     const s = isTauri()
-      ? await tauriApi.updateSnippet(id, title, content)
-      : { ...(state.snippets.find((x) => x.id === id) ?? localSnippet(title, content)), title, content, updated_at: new Date().toISOString() }
+      ? await tauriApi.updateSnippet(id, title, content, tags)
+      : { ...(state.snippets.find((x) => x.id === id) ?? localSnippet(title, content)), title, content, tags, updated_at: new Date().toISOString() }
     replaceSnippet(s)
     return s
   }
@@ -988,6 +996,8 @@ export function useStore() {
           title,
           done: false,
           priority: 0,
+          // 新建默认落「不重要不紧急」；象限无自动重算（迁移/默认口径见 db.rs backfill_quadrant）
+          quadrant: 4,
           created_at: createdAt ?? new Date().toISOString(),
           updated_at: new Date().toISOString(),
           completed_at: null,
@@ -1050,51 +1060,45 @@ export function useStore() {
     return flipped
   }
 
-  async function updateTodo(id: number, title: string, priority: number) {
+  /** 行内改名（priority 已退役 v0.9.14：圆点改象限走 setTodoQuadrant，无自动置顶联动） */
+  async function updateTodo(id: number, title: string) {
     const i = state.todos.findIndex((t) => t.id === id)
     if (i < 0) return null
-    const wasPriority = state.todos[i].priority
-    let updated: Todo
     if (isTauri()) {
-      updated = await tauriApi.updateTodo(id, title, priority)
+      const updated = await tauriApi.updateTodo(id, title)
       state.todos[i] = updated
-    } else {
-      const cur = state.todos[i]
-      updated = { ...cur, title, priority, updated_at: new Date().toISOString() }
-      state.todos[i] = updated
+      return updated
     }
-    // 优先级与「置顶」联动（跟手动置顶同一状态，保证观感与行为一致）：
-    // 切到「紧急」(2) → 自动置顶并排到「置顶」组最前；从紧急降下来 → 取消自动置顶。
-    if (priority === 2 && wasPriority !== 2) await promoteUrgent(id)
-    else if (wasPriority === 2 && priority !== 2) await demoteUrgent(id)
+    const updated = { ...state.todos[i], title, updated_at: new Date().toISOString() }
+    state.todos[i] = updated
     return updated
   }
 
-  /**
-   * 优先级切成「紧急」时自动置顶：直接复用 `pinned` 字段（与手动置顶同一状态），
-   * 再把自己的排序位排到「置顶」组最前。只处理未完成的顶级待办（子项 / 已完成不参与）。
-   */
-  async function promoteUrgent(id: number) {
-    const t = state.todos.find((x) => x.id === id)
-    if (!t || t.parent_id != null || t.done) return
-    if (!t.pinned) await setTodoPinned(id, true)
-    const peers = state.todos
-      .filter((x) => x.parent_id == null && !x.done && x.id !== id && x.pinned)
-      .sort(compareByOrder)
-    await assignTodoOrder([id, ...peers.map((x) => x.id)])
-  }
-
-  /** 从「紧急」降级时取消自动置顶（仅当当前处于置顶态，避免无谓写库） */
-  async function demoteUrgent(id: number) {
-    const t = state.todos.find((x) => x.id === id)
-    if (!t || t.parent_id != null || !t.pinned) return
-    await setTodoPinned(id, false)
+  /** 四象限归置（1=重要紧急 / 2=重要不紧急 / 3=不重要紧急 / 4=不重要不紧急）：
+   *  圆点点击循环 / 象限拖拽共用这一个写入口；与置顶、priority 均无联动 */
+  async function setTodoQuadrant(id: number, quadrant: number) {
+    const i = state.todos.findIndex((t) => t.id === id)
+    if (i < 0) return null
+    if (isTauri()) {
+      const updated = await tauriApi.setTodoQuadrant(id, quadrant)
+      state.todos[i] = updated
+      return updated
+    }
+    const updated = { ...state.todos[i], quadrant, updated_at: new Date().toISOString() }
+    state.todos[i] = updated
+    return updated
   }
 
   async function deleteTodo(id: number) {
+    // 级联子 id 先记下来：过滤后查不回（.trash 收走的是父 + 全部子的桶，清理要对齐）
+    const kidIds = state.todos.filter((t) => t.parent_id === id).map((t) => t.id)
     if (isTauri()) await tauriApi.deleteTodo(id)
-    // 后端级联删除子待办，这里同步移出本地状态
+    // 后端级联删除子待办，这里同步移出本地状态（附件目录由后端移入 .trash，撤销走 restoreTodoAttachments）
     state.todos = state.todos.filter((t) => t.id !== id && t.parent_id !== id)
+    // 本地附件映射同步清掉父与子的桶（删除会打 self-write 回声标记，todos-changed 刷新被抑制，
+    // 这里的手动清理是唯一路径；撤销恢复由 restoreTodo 借快照重建）
+    delete state.todoAttachments[id]
+    for (const kid of kidIds) delete state.todoAttachments[kid]
   }
 
   /** 设置截止/提醒时刻（毫秒时间戳；null 即清除） */
@@ -1196,10 +1200,60 @@ export function useStore() {
     }
   }
 
-  /** 待办浮窗等外部修改后刷新列表 */
+  /** 待办浮窗等外部修改后刷新列表（附件清单随列表一次拉齐建映射） */
   async function refreshTodos() {
     if (!isTauri()) return
     state.todos = await tauriApi.listTodos()
+    await refreshTodoAttachments()
+  }
+
+  /** 重建 todoId → 附件[] 映射（exists 由后端现查） */
+  async function refreshTodoAttachments() {
+    if (!isTauri()) return
+    const map: Record<number, TodoAttachment[]> = {}
+    for (const att of await tauriApi.listAllTodoAttachments()) {
+      ;(map[att.todo_id] ??= []).push(att)
+    }
+    state.todoAttachments = map
+  }
+
+  // ---- 待办附件（图片收编 / 文件引用；行内与弹窗共用，落库即回填本地映射） ----
+
+  function pushTodoAttachment(att: TodoAttachment) {
+    const list = state.todoAttachments[att.todo_id] ?? []
+    state.todoAttachments[att.todo_id] = [...list, att]
+  }
+
+  /** 从磁盘选图导入（收编进桶，同待办内同内容按哈希去重） */
+  async function importTodoImageFile(todoId: number, path: string) {
+    const att = await tauriApi.importTodoImageFile(todoId, path)
+    pushTodoAttachment(att)
+    return att
+  }
+
+  /** 粘贴 / 拖入的图片 Blob（base64）导入 */
+  async function addTodoImageData(todoId: number, dataB64: string, ext: string) {
+    const att = await tauriApi.addTodoImageData(todoId, dataB64, ext)
+    pushTodoAttachment(att)
+    return att
+  }
+
+  /** 文件按原路径引用附加（不复制副本；源文件移动/删除后由 exists 标记失效） */
+  async function attachTodoFile(todoId: number, path: string) {
+    const att = await tauriApi.attachTodoFile(todoId, path)
+    pushTodoAttachment(att)
+    return att
+  }
+
+  async function removeTodoAttachment(attachmentId: number) {
+    await tauriApi.removeTodoAttachment(attachmentId)
+    for (const key of Object.keys(state.todoAttachments)) {
+      const tid = Number(key)
+      const list = state.todoAttachments[tid]
+      if (list?.some((a) => a.id === attachmentId)) {
+        state.todoAttachments[tid] = list.filter((a) => a.id !== attachmentId)
+      }
+    }
   }
 
   // ---- 待办升级：描述 / 置顶 / 周期 / 标签 ----
@@ -1764,6 +1818,15 @@ export function useStore() {
     await tauriApi.saveConfig(state.config)
   }
 
+  /** 侧边栏展开态宽度（px）：钳到 200–360，与设置面板滑块的取值范围同一份口径 */
+  async function setSidebarWidth(value: number) {
+    const clamped = Math.min(360, Math.max(200, Math.round(value)))
+    if (state.config.sidebar_width === clamped) return
+    state.config.sidebar_width = clamped
+    if (!isTauri()) return
+    await tauriApi.saveConfig(state.config)
+  }
+
   /** 时钟卡片语录（空串时 ClockCard 回退默认句子） */
   async function setClockQuote(value: string) {
     state.config.clock_quote = value
@@ -2292,6 +2355,7 @@ export function useStore() {
     createTodo,
     toggleTodo,
     updateTodo,
+    setTodoQuadrant,
     deleteTodo,
     scheduleTodo,
     setTodoNotifyMode,
@@ -2299,6 +2363,11 @@ export function useStore() {
     moveTodoChild,
     detachTodoChild,
     refreshTodos,
+    refreshTodoAttachments,
+    importTodoImageFile,
+    addTodoImageData,
+    attachTodoFile,
+    removeTodoAttachment,
     setTodoDescription,
     setTodoPinned,
     setTodoRepeat,
@@ -2340,6 +2409,7 @@ export function useStore() {
     setTitlebarWidgetSlot,
     setTitlebarWidgetSlotsBulk,
     setSidebarToggle,
+    setSidebarWidth,
     setAlwaysOnTop,
     setGlobalShortcut,
     setSearchShortcut,

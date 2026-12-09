@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, onUnmounted, provide, ref, watch } from 'vue'
 import { listen } from '@tauri-apps/api/event'
 import TitleBar from '../components/TitleBar.vue'
 import SudaWebPanel from '../components/SudaWebPanel.vue'
@@ -474,6 +474,66 @@ const sidebarCollapsed = ref(true)
 function toggleSidebar() {
   sidebarCollapsed.value = !sidebarCollapsed.value
 }
+
+// ---- 侧栏展开态宽度（设置 → 外观的滑块 / 侧栏右缘拖拽手柄，两条入口同一份口径）----
+/** 宽度范围：下限 200（再窄导航文字就挤成竖排），上限 360（超过就吃掉内容区） */
+const SIDEBAR_MIN_W = 200
+const SIDEBAR_MAX_W = 360
+
+/** 拖拽中的临时宽度：只在拖拽期间存在，松手落盘后清空回配置值。
+ *  拖拽期不写配置（每像素都 saveConfig 会把配置写爆），松手才一次落盘 */
+const sidebarWidthDraft = ref<number | null>(null)
+
+/** 生效宽度：拖拽草稿优先，否则取配置（老配置缺字段回退 220，与 Rust 默认值同口径） */
+const sidebarWidth = computed(() =>
+  clampSidebarWidth(sidebarWidthDraft.value ?? store.state.config.sidebar_width ?? 220),
+)
+
+function clampSidebarWidth(v: number): number {
+  return Math.min(SIDEBAR_MAX_W, Math.max(SIDEBAR_MIN_W, Math.round(v)))
+}
+
+const sbResizing = ref(false)
+/** 拖拽起点：按下时指针 x 与当时宽度，位移量叠加在起点宽度上（避免每帧累积误差） */
+let sbDrag: { startX: number; startW: number } | null = null
+
+function onSbResizeStart(e: PointerEvent) {
+  if (e.button !== 0 || sidebarCollapsed.value) return
+  e.preventDefault()
+  sbDrag = { startX: e.clientX, startW: sidebarWidth.value }
+  sidebarWidthDraft.value = sidebarWidth.value
+  sbResizing.value = true
+  document.body.classList.add('sb-resizing')
+  window.addEventListener('pointermove', onSbResizeMove)
+  window.addEventListener('pointerup', onSbResizeEnd, { once: true })
+  window.addEventListener('pointercancel', onSbResizeEnd, { once: true })
+}
+
+function onSbResizeMove(e: PointerEvent) {
+  if (!sbDrag) return
+  sidebarWidthDraft.value = clampSidebarWidth(sbDrag.startW + (e.clientX - sbDrag.startX))
+}
+
+function onSbResizeEnd() {
+  window.removeEventListener('pointermove', onSbResizeMove)
+  window.removeEventListener('pointerup', onSbResizeEnd)
+  window.removeEventListener('pointercancel', onSbResizeEnd)
+  document.body.classList.remove('sb-resizing')
+  sbResizing.value = false
+  const w = sidebarWidthDraft.value
+  sbDrag = null
+  sidebarWidthDraft.value = null
+  // 松手才落盘一次：宽度没变（原地点击）不产生无谓写盘
+  if (w != null && w !== store.state.config.sidebar_width) {
+    void store.setSidebarWidth(w).catch(() => showToast('侧栏宽度没能保存，请重试'))
+  }
+}
+onBeforeUnmount(() => {
+  window.removeEventListener('pointermove', onSbResizeMove)
+  window.removeEventListener('pointerup', onSbResizeEnd)
+  window.removeEventListener('pointercancel', onSbResizeEnd)
+  document.body.classList.remove('sb-resizing')
+})
 
 // ---- 收起态扩展组的 hover 名称气泡（方案 B，预览 docs/mockups/sidebar-pinned-ext-options.html）----
 // 扩展组改为内部滚动（overflow-y:auto）后，::after 气泡会被滚动容器裁掉（历史坑），
@@ -1365,7 +1425,13 @@ provide('showToast', showToast)
       @chat="toggleChat"
     />
 
-    <div class="app-body" :class="{ collapsed: sidebarCollapsed }">
+    <!-- 侧栏宽度由配置 sidebar_width 驱动（设置 → 外观可调，也可直接拖右侧手柄）：
+         收起态恒 56px；展开态用内联变量覆盖 grid 列宽，不用改 CSS 常量 -->
+    <div
+      class="app-body"
+      :class="{ collapsed: sidebarCollapsed, 'sb-resizing': sbResizing }"
+      :style="{ '--sidebar-w': `${sidebarWidth}px` }"
+    >
       <aside
         class="sidebar"
         :class="{ collapsed: sidebarCollapsed }"
@@ -1485,6 +1551,17 @@ provide('showToast', showToast)
         </button>
         </div>
       </aside>
+
+      <!-- 侧栏右缘拖拽调宽手柄（展开态才渲染）：拖拽期只改本地草稿，松手落一次盘。
+           放 grid 里会让列宽计算变复杂，故绝对定位骑在列边界上 -->
+      <button
+        v-if="!sidebarCollapsed"
+        type="button"
+        class="sb-resizer"
+        aria-label="拖动调整侧栏宽度"
+        title="拖动调整侧栏宽度（也可在设置 → 外观里调）"
+        @pointerdown="onSbResizeStart"
+      ></button>
 
       <!-- 收起态扩展组 hover 名称气泡：fixed 定位浮层（扩展组是滚动容器，::after 会被裁，见 showSbTip） -->
       <div v-if="sbTip" class="sb-ext-tip" :style="{ left: sbTip.x + 'px', top: sbTip.y + 'px' }">{{ sbTip.text }}</div>
@@ -1790,12 +1867,38 @@ provide('showToast', showToast)
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
+  /* 展开态宽度来自配置 --sidebar-w（默认 220，设置 → 外观可调 / 拖手柄调整）；
+     变量缺省时回落 220px，保证任何宿主下都不塌 */
+  grid-template-columns: var(--sidebar-w, 220px) minmax(0, 1fr);
   transition: grid-template-columns 0.18s ease-out;
+  position: relative;
 }
 .app-body.collapsed {
   grid-template-columns: 56px minmax(0, 1fr);
 }
+/* 拖拽调宽期间禁掉过渡：0.18s 缓动会让指针跟手出现滞后感 */
+.app-body.sb-resizing {
+  transition: none;
+}
+/* 侧栏右缘拖拽手柄：4px 命中区骑在列边界上，hover/拖拽时显一条品牌色细线 */
+.sb-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--sidebar-w, 220px) - 2px);
+  width: 4px;
+  cursor: col-resize;
+  z-index: 6;
+  background: transparent;
+  border: none;
+  padding: 0;
+  transition: background 0.15s;
+}
+.sb-resizer:hover,
+.app-body.sb-resizing .sb-resizer {
+  background: color-mix(in srgb, var(--brand-500) 45%, transparent);
+}
+/* 收起态没有拖拽意义（宽度恒 56），手柄不渲染 */
 .sidebar {
   min-width: 0;
   min-height: 0;

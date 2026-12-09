@@ -69,6 +69,22 @@ function onToggleSidebar() {
   void store.setSidebarToggle(!store.state.config.sidebar_toggle)
 }
 
+/** 侧栏展开态宽度：拖动滑块时只改本地值（实时预览），松手（change）才落盘一次，
+ *  避免拖滑块过程中每像素都写 app.json */
+const sidebarWidthLocal = ref<number | null>(null)
+const sidebarWidthShown = computed(() => {
+  const v = sidebarWidthLocal.value ?? store.state.config.sidebar_width ?? 220
+  return Math.min(360, Math.max(200, Math.round(v)))
+})
+function onSidebarWidthInput(e: Event) {
+  sidebarWidthLocal.value = Number((e.target as HTMLInputElement).value)
+}
+function onSidebarWidthCommit() {
+  const v = sidebarWidthLocal.value
+  sidebarWidthLocal.value = null
+  if (v != null) void store.setSidebarWidth(v)
+}
+
 /** 工作台外框圆角（默认开）：与卡片同款 12px，关掉即直角 */
 function onToggleWorkbenchRounded() {
   void store.setWorkbenchRounded(store.state.config.workbench_rounded === false)
@@ -196,6 +212,27 @@ function onAccentInput(e: Event) {
             >
               <span class="toggle-knob"></span>
             </button>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">侧边栏宽度</span>
+              <span class="setting-desc">展开态宽度（收起态恒为 56px）；也可直接拖动侧栏右边缘调整</span>
+            </div>
+            <div class="font-edit">
+              <input
+                class="opacity-slider"
+                type="range"
+                min="200"
+                max="360"
+                step="1"
+                :value="sidebarWidthShown"
+                aria-label="侧边栏宽度"
+                @input="onSidebarWidthInput"
+                @change="onSidebarWidthCommit"
+              />
+              <span class="opacity-value">{{ sidebarWidthShown }}px</span>
+            </div>
           </div>
 
           <div class="setting-row">

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, ref, shallowRef, type ComputedRef, type ComponentPublicInstance, type Ref } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, ref, shallowRef, watch, type ComputedRef, type ComponentPublicInstance, type Ref } from 'vue'
 import {
   AlertTriangle,
   AlignLeft,
@@ -8,6 +8,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ExternalLink,
+  Paperclip,
   Plus,
   Repeat,
   Pin,
@@ -15,8 +17,10 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next'
+import { convertFileSrc } from '@tauri-apps/api/core'
 import { useStore } from '../stores/workbench'
-import type { Todo } from '../api/tauri'
+import { tauriApi } from '../api/tauri'
+import type { Todo, TodoAttachment } from '../api/tauri'
 import {
   compareChildOrder,
   dueBadge,
@@ -75,8 +79,11 @@ const dragId = inject<Ref<number | null>>('todoDragId', ref(null))
 /** 当前视图（卡片提供）：子待办拖拽仅待办视图开放，同顶级行 */
 const view = inject<Ref<'pending' | 'done'>>('todoView', ref('pending'))
 
-const PRIORITY_LABELS = ['普通', '重要', '紧急'] as const
-const PRIORITY_BG = ['var(--todo-pri-default)', 'var(--c-yellow-soft)', 'var(--c-red-soft)'] as const
+// ---- 四象限圆点（v0.9.14，priority 退役）：点即象限，颜色与四象限视图一一对应 ----
+// 用基础 vivid 色而非 soft 淡色（2026-11-29 反馈：壁纸透底下四个 soft 淡色糊成一个颜色），
+// 四相 hue 拉满：红 / 蓝 / 橙 / 灰，亮暗主题通用且透明玻璃上仍可辨
+const QUADRANT_LABELS = ['重要 · 紧急', '重要 · 不紧急', '不重要 · 紧急', '不重要 · 不紧急'] as const
+const QUADRANT_BG = ['var(--c-red)', 'var(--c-blue)', 'var(--c-orange)', 'var(--c-gray)'] as const
 
 // 子待办（仅一层）
 const kids = computed(() => childrenMap.value.get(props.todo.id) ?? [])
@@ -107,6 +114,41 @@ const tagChips = computed(() => {
   return store.state.todoTags.filter((t) => ids.includes(t.id))
 })
 const remindOn = computed(() => !props.todo.done && props.todo.remind_at != null)
+
+// ---- 附件行内轻量展示（B-5 口径）：图片缩略前 3 张 + "+n"，文件回形针 chip 前 2 个 + "+n" ----
+const atts = computed(() => store.state.todoAttachments[props.todo.id] ?? [])
+const attImages = computed(() => atts.value.filter((a) => a.kind === 'image' && a.exists))
+const attFiles = computed(() => atts.value.filter((a) => a.kind === 'file'))
+const attImgUrl = (a: TodoAttachment) => convertFileSrc(a.abs_path)
+const fileChipTitle = (a: TodoAttachment) =>
+  a.exists
+    ? `打开文件：${a.file_name}（引用原路径，不复制副本）`
+    : `原始路径不存在，可能已被移动或删除：${a.src_path}`
+
+/** 图片灯箱（Teleport 到 body；与笔记编辑器灯箱同一交互口径：Esc / 点遮罩 / 关闭钮） */
+const lightboxAtt = ref<TodoAttachment | null>(null)
+function openLightbox(a: TodoAttachment) {
+  lightboxAtt.value = a
+}
+function closeLightbox() {
+  lightboxAtt.value = null
+}
+function onLightboxKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') closeLightbox()
+}
+watch(lightboxAtt, (v) => {
+  if (v) window.addEventListener('keydown', onLightboxKeydown)
+  else window.removeEventListener('keydown', onLightboxKeydown)
+})
+// 行卸载时兜底摘掉 window 监听（灯箱开着时该行被删除/撤销的场景）
+onBeforeUnmount(() => window.removeEventListener('keydown', onLightboxKeydown))
+async function openAttachment(a: TodoAttachment) {
+  try {
+    await tauriApi.openTodoAttachment(a.id)
+  } catch (err) {
+    showToast(`打开失败：${typeof err === 'string' ? err : String(err)}`)
+  }
+}
 
 // ---- 提醒通知方式快捷切换（徽标点击弹菜单；编辑弹层里也能设，同一份 remind_notify_mode）----
 const NOTIFY_MODE_ITEMS: { value: string; label: string }[] = [
@@ -234,8 +276,9 @@ function onKidsCancel() {
   showKidsConfirm.value = false
 }
 
-async function cyclePriority() {
-  await store.updateTodo(props.todo.id, props.todo.title, (props.todo.priority + 1) % 3)
+/** 圆点点击：在四个象限之间循环（1→2→3→4→1），与四象限视图同一写入口 */
+async function cycleQuadrant() {
+  await store.setTodoQuadrant(props.todo.id, (props.todo.quadrant % 4) + 1)
 }
 
 // ---- 子待办拖拽排序 / 跨父改挂 / 升回顶级 ----
@@ -470,7 +513,7 @@ function commitEdit() {
   editing.value = false
   const title = editText.value.trim()
   if (!title || title === props.todo.title) return
-  void store.updateTodo(props.todo.id, title, props.todo.priority)
+  void store.updateTodo(props.todo.id, title)
 }
 
 /** 回车保存（Shift+回车换行，组合键不拦截）；Esc 取消见模板 */
@@ -606,10 +649,10 @@ function hideTip() {
       v-if="!isSub"
       class="todo-priority"
       type="button"
-      :style="{ background: PRIORITY_BG[todo.priority] }"
-      :title="'优先级：' + PRIORITY_LABELS[todo.priority] + '，点击切换'"
-      :aria-label="'优先级：' + PRIORITY_LABELS[todo.priority] + '，点击切换'"
-      @click="cyclePriority"
+      :style="{ background: QUADRANT_BG[todo.quadrant - 1] }"
+      :title="'象限：' + QUADRANT_LABELS[todo.quadrant - 1] + '，点击切换'"
+      :aria-label="'象限：' + QUADRANT_LABELS[todo.quadrant - 1] + '，点击切换'"
+      @click="cycleQuadrant"
     ></button>
 
     <div class="todo-mid">
@@ -686,6 +729,33 @@ function hideTip() {
             <span v-for="tag in tagChips" :key="tag.id" class="todo-tag" :title="tag.name">
               <i class="dot" :style="{ background: tag.color || 'var(--brand-500)' }"></i>{{ tag.name }}
             </span>
+          </span>
+          <!-- 附件行内轻量展示：图片缩略前 3 + "+n"（点击灯箱），文件 chip 前 2 + "+n"（点击系统打开；
+               失效灰态仍保留路径文本可手动找回）。只在徽标行里占位，弹窗内才有完整的增删入口 -->
+          <span v-if="attImages.length || attFiles.length" class="att-row">
+            <button
+              v-for="a in attImages.slice(0, 3)"
+              :key="a.id"
+              class="att-thumb"
+              type="button"
+              :title="'查看图片：' + a.file_name"
+              @click.stop="openLightbox(a)"
+            >
+              <img :src="attImgUrl(a)" :alt="a.file_name" draggable="false" loading="lazy" />
+            </button>
+            <span v-if="attImages.length > 3" class="att-more">+{{ attImages.length - 3 }}</span>
+            <button
+              v-for="a in attFiles.slice(0, 2)"
+              :key="a.id"
+              class="att-file"
+              :class="{ stale: !a.exists }"
+              type="button"
+              :title="fileChipTitle(a)"
+              @click.stop="openAttachment(a)"
+            >
+              <Paperclip :size="10" :stroke-width="2" />{{ a.file_name }}
+            </button>
+            <span v-if="attFiles.length > 2" class="att-more">+{{ attFiles.length - 2 }}</span>
           </span>
           <span
             v-if="showProgress"
@@ -855,6 +925,27 @@ function hideTip() {
     :items="notifyMenuItems"
     @close="notifyMenu = null"
   />
+
+  <!-- 附件图片灯箱：Teleport 到 body + --scrim 遮罩（与笔记编辑器灯箱同一交互口径） -->
+  <Teleport to="body">
+    <div
+      v-if="lightboxAtt"
+      class="todo-att-lightbox"
+      @click.self="closeLightbox"
+      @keydown.esc="closeLightbox"
+    >
+      <img :src="attImgUrl(lightboxAtt)" :alt="lightboxAtt.file_name" />
+      <div class="lb-bar">
+        <span class="lb-name">{{ lightboxAtt.file_name }}</span>
+        <button class="lb-btn" type="button" title="打开原图（系统查看器）" @click="openAttachment(lightboxAtt)">
+          <ExternalLink :size="13" :stroke-width="2" />
+        </button>
+        <button class="lb-btn" type="button" title="关闭（Esc）" @click="closeLightbox">
+          <X :size="14" :stroke-width="2.2" />
+        </button>
+      </div>
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -934,6 +1025,8 @@ function hideTip() {
   padding: 0;
   cursor: pointer;
   transition: transform 0.18s, filter 0.18s;
+  /* 细暗环：vivid 色在亮玻璃/壁纸上仍收住边缘（与四象限 tq-pri 同口径） */
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 12%);
 }
 .todo-priority:hover {
   transform: scale(1.35);
@@ -1463,4 +1556,136 @@ function hideTip() {
   opacity: 0;
   transform: translateY(-4px);
 }
+
+/* ---- 附件行内轻量展示（B-5）：图缩略 22px / 文件回形针 chip；弹窗内才有增删入口 ---- */
+.att-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.att-thumb {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  overflow: hidden;
+  box-shadow: var(--shadow-item);
+  cursor: zoom-in;
+  background: var(--bg-card-soft);
+  transition: transform 0.18s;
+}
+.att-thumb:hover {
+  transform: translateY(-1px);
+}
+.att-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.att-more {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-card-soft);
+  color: var(--text-3);
+  font-size: 0.625em;
+  font-weight: 600;
+  line-height: 14px;
+}
+.att-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: none;
+  border-radius: var(--radius-pill);
+  padding: 1px 8px;
+  font-size: 0.625em;
+  font-weight: 600;
+  line-height: 14px;
+  background: var(--bg-card-soft);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: filter 0.18s, transform 0.18s;
+  font-family: inherit;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.att-file:hover {
+  filter: brightness(0.96);
+  transform: translateY(-1px);
+}
+.att-file:active {
+  transform: scale(0.96);
+}
+.att-file svg {
+  flex-shrink: 0;
+  color: var(--text-3);
+}
+.att-file.stale {
+  color: var(--text-3);
+  text-decoration: line-through;
+  cursor: not-allowed;
+}
+
+/* ---- 附件图片灯箱（Teleport 到 body，scoped 选择器够不到，用 :global）---- */
+:global(.todo-att-lightbox) {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: var(--scrim);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px;
+}
+:global(.todo-att-lightbox img) {
+  max-width: min(92vw, 1200px);
+  max-height: 82vh;
+  object-fit: contain;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-dock);
+}
+:global(.todo-att-lightbox .lb-bar) {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  background: var(--bg-card-solid);
+  box-shadow: var(--shadow-dock);
+}
+:global(.todo-att-lightbox .lb-name) {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-2);
+  padding: 0 4px;
+}
+:global(.todo-att-lightbox .lb-btn) {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+:global(.todo-att-lightbox .lb-btn:hover) {
+  background: var(--bg-card-soft);
+  color: var(--text-1);
+}
+
 </style>

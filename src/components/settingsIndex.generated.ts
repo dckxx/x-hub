@@ -24,6 +24,7 @@ export const SETTINGS_INDEX: SettingsIndexEntry[] = [
   { section: 'credit', title: '使用 x-hub 平台额度' },
   { section: 'credit', title: 'AI 额度（积分）' },
   { section: 'appearance', title: '侧边栏展开功能' },
+  { section: 'appearance', title: '侧边栏宽度' },
   { section: 'appearance', title: '工作台圆角' },
   { section: 'appearance', title: '标题栏小部件边框' },
   { section: 'appearance', title: '主题模式' },

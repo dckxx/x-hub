@@ -150,10 +150,10 @@ const BADGE_ICON: Record<string, unknown> = {
   tmr: CalendarDays,
   date: CalendarDays,
 }
-/** 优先级圆点底色与 TodoRow 同源（default 灰 / yellow-soft 重要 / red-soft 紧急） */
-const PRI_BG = ['var(--todo-pri-default)', 'var(--c-yellow-soft)', 'var(--c-red-soft)']
-function priBg(p: number): string {
-  return PRI_BG[p] ?? PRI_BG[0]
+/** 四象限圆点底色与 TodoRow 同源（QUADRANT_BG 同一套令牌，入参 1..=4） */
+const QUAD_BG = ['var(--c-red)', 'var(--c-blue)', 'var(--c-orange)', 'var(--c-gray)'] // 与 TodoRow.QUADRANT_BG 同源
+function priBg(q: number): string {
+  return QUAD_BG[q - 1] ?? QUAD_BG[3]
 }
 
 // ---- 最近使用：图标可用性（文件被外部删除时回退色块首字母，不留破图）----
@@ -514,7 +514,7 @@ const kind = computed(() => {
           </div>
           <div v-for="t in g.items" :key="t.id" class="todo-row">
             <span class="todo-check"></span>
-            <span class="todo-pri" :style="{ background: priBg(t.priority) }"></span>
+            <span class="todo-pri" :style="{ background: priBg(t.quadrant) }"></span>
             <Pin v-if="t.pinned" class="pb-pin" />
             <span class="todo-label">{{ t.title }}</span>
             <span v-if="t.badge" class="todo-badge" :class="t.badge.kind">

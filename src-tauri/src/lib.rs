@@ -50,6 +50,7 @@ mod sticky_window;
 mod sysmon;
 mod todo_reminder;
 mod todo_recurrence;
+mod todo_attachments;
 mod tray;
 pub mod updater;
 mod webview_focus;
@@ -648,8 +649,13 @@ pub fn run() {
                 Ok(bytes) => tauri::http::Response::builder()
                     .header("Content-Type", mime)
                     .header("Access-Control-Allow-Origin", "*")
-                    // 内容哈希命名 ⇒ 同名即同内容，可长缓存
-                    .header("Cache-Control", "public, max-age=31536000, immutable")
+                    // ⚠️ 不能写 immutable 长缓存：内容哈希命名确实保证「同名即同内容」，
+                    // 但那是在**同一台机器内部**成立的。云同步会在运行期把缺失的图
+                    // 从云端下载落盘（sync::assets::download_asset），而此前的 404
+                    // 已被 WebView 缓存成「打不开」；immutable 会让那次失败缓存永不
+                    // 过期，表现为「同步明明下载了，笔记里还是破图」。
+                    // 短缓存：正常浏览走缓存，下载补齐后一分钟内自愈。
+                    .header("Cache-Control", "public, max-age=60")
                     .body(bytes)
                     .unwrap(),
                 Err(_) => tauri::http::Response::builder()
@@ -714,8 +720,8 @@ pub fn run() {
             // 是**全局单例**，而扩展 iframe 与资产资源同源 ⇒ 放行数据根等于任何扩展都能直接
             // fetch 到用户数据库（xhub.db）、app.json 与日志，从而绕开桥 API 的权限系统。
             // 数据目录可被改到 %APPDATA% 之外（自定义目录 / U 盘便携），故必须动态放行。
-            const ASSET_SCOPE_SUBDIRS: [&str; 4] =
-                ["icons", "wallpapers", "clipboard/images", "captures/pins"];
+            const ASSET_SCOPE_SUBDIRS: [&str; 5] =
+                ["icons", "wallpapers", "clipboard/images", "captures/pins", "todos/attachments"];
             for rel in ASSET_SCOPE_SUBDIRS {
                 let dir = crate::paths::data_root().join(rel);
                 // 目录必须先存在：allow_directory 会额外注册 canonicalize 后的模式变体，
@@ -726,6 +732,13 @@ pub fn run() {
                 if let Err(e) = app.asset_protocol_scope().allow_directory(&dir, true) {
                     log::warn!("资产作用域放行失败 {}: {e}", dir.display());
                 }
+            }
+
+            // 待办附件 .trash 清理（Q18 定案）：删除撤销窗口只活在本进程内，
+            // 启动时 .trash 里的暂存目录已无撤销可能，直接回收
+            let cleared = crate::todo_attachments::clear_trash();
+            if cleared > 0 {
+                log::info!("待办附件 .trash 清理 {} 项", cleared);
             }
 
             // 旧版本（com.workbench.desktop 标识）数据迁移到 x-hub 目录
@@ -1193,6 +1206,7 @@ pub fn run() {
             sync::commands::sync_device_list,
             sync::commands::sync_revoke_device,
             sync::commands::sync_disable,
+            sync::commands::sync_change_passphrase,
             commands::list_resources,
             commands::create_resource,
             commands::update_resource,
@@ -1241,7 +1255,17 @@ pub fn run() {
             commands::create_todo,
             commands::toggle_todo,
             commands::update_todo,
+            commands::set_todo_quadrant,
             commands::delete_todo,
+            commands::list_all_todo_attachments,
+            commands::import_todo_image_file,
+            commands::add_todo_image_data,
+            commands::stage_todo_image,
+            commands::attach_todo_file,
+            commands::remove_todo_attachment,
+            commands::open_todo_attachment,
+            commands::reveal_todo_attachment,
+            commands::restore_todo_attachments,
             commands::schedule_todo,
             commands::set_todo_notify_mode,
             commands::reorder_todo_orders,
@@ -1278,6 +1302,7 @@ pub fn run() {
             commands::unfloat_countdown,
             commands::set_countdown_card_visible,
             commands::list_snippets,
+            commands::list_snippet_tags,
             commands::create_snippet,
             commands::update_snippet,
             commands::delete_snippet,

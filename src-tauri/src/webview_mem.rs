@@ -102,12 +102,11 @@ fn resident_targets() -> Vec<(String, Vec<String>)> {
             crate::clipboard::CLIPBOARD_WINDOW_LABEL.to_string(),
             vec![crate::clipboard::CLIPBOARD_WINDOW_LABEL.to_string()],
         ),
-        // 搜索浮窗：首次按热键时按需建，建好后隐藏常驻复用（绝不销毁）——正是贴图池
-        // 那条理由（按需窗的 on_hidden 快路径只在收起时触发，长期隐藏仍要靠本表纠偏）
-        (
-            crate::search_window::LABEL.to_string(),
-            vec![crate::search_window::LABEL.to_string()],
-        ),
+        // 搜索浮窗**刻意不在此表**（2026-12-05，方案 A）：它是唯一豁免降级的窗口
+        // （见 low_eligible），永不设 Low，自然也不需要轮询纠偏。
+        // 历史教训一并留档：曾把它放进来是因为「按需窗的 on_hidden 快路径只在收起时
+        // 触发，长期隐藏要靠本表纠偏」——但正是那条纠偏路径把它的 renderer 按在 Low 档
+        // 整场会话，导致隔久了再按热键要等内存页从磁盘读回（用户反馈的「搜索变慢」）。
         (
             crate::notify::NOTICE_LABEL.to_string(),
             vec![crate::notify::NOTICE_LABEL.to_string()],
@@ -176,6 +175,11 @@ fn apply(app: &tauri::AppHandle, labels: &[String], low: bool) {
     };
     let map = guard.get_or_insert_with(HashMap::new);
     for label in labels {
+        // 豁免窗口永不降级：在唯一的收敛点上拦一次，快路径 / 轮询纠偏 / 速达槽位
+        // 三条入口都自动生效，不会出现「某条路径漏判又把级别打回 Low」
+        if low && !low_eligible(label) {
+            continue;
+        }
         if map.get(label) == Some(&want) {
             continue;
         }
@@ -191,6 +195,21 @@ fn apply(app: &tauri::AppHandle, labels: &[String], low: bool) {
             }
         }
     }
+}
+
+/// 该 webview 是否允许降到 Low 档。
+///
+/// 搜索浮窗豁免（**唯一豁免项**，2026-12-05）：它是「长期隐藏 + 高频瞬态使用」的
+/// 极端组合——收起后降到 Low 会把可换页内存标记为可换出，Windows 隔一段时间（内存
+/// 压力下更快）真的把这些页换到磁盘；下次按热键要读回，表现为「隔久了再按搜索会卡
+/// 一下」。而它本身是轻量壳（search.html 不加载全量 SPA，实测 renderer 常驻
+/// 只占几十 MB），用这点常驻内存换「按了就出来」是划算的。
+///
+/// 其余窗口不豁免：主窗/对话/剪贴板等要么常态可见（几乎总在 Normal），要么是
+/// 「打开→使用→关闭」的一次性交互，恢复延迟被使用节奏摊薄，不值得为它们长期占内存。
+#[cfg(target_os = "windows")]
+fn low_eligible(label: &str) -> bool {
+    label != crate::search_window::LABEL
 }
 
 #[cfg(target_os = "windows")]
@@ -310,6 +329,27 @@ mod tests {
                 "{win} 的 webview 列表必须包含自身 label"
             );
         }
+    }
+
+    /// 守卫：搜索浮窗是唯一的降级豁免窗口（方案 A，2026-12-05）。
+    /// 它「长期隐藏 + 高频瞬态使用」，降到 Low 会让内存页被换出、下次按热键要读回，
+    /// 表现为「隔久了再按搜索会卡一下」。这条断言防止将来有人把它加回常驻表、
+    /// 或误删 low_eligible 的豁免分支——两条路都会让慢的问题复发。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn search_window_is_exempt_from_low_memory() {
+        use super::{low_eligible, resident_targets};
+        let label = crate::search_window::LABEL;
+        assert!(!low_eligible(label), "搜索浮窗必须豁免 Low 档");
+        // 其它窗口照常可降（抽查两个代表性窗口，防止豁免逻辑写反成「全放行」）
+        assert!(low_eligible("main"), "主窗不该被豁免");
+        assert!(low_eligible(crate::chat_window::LABEL), "对话窗不该被豁免");
+        // 豁免窗口不进常驻表：它永不设 Low，轮询纠偏没有意义
+        let labels: Vec<String> = resident_targets().into_iter().map(|(w, _)| w).collect();
+        assert!(
+            !labels.contains(&label.to_string()),
+            "搜索浮窗不进常驻表（已豁免降级，无需纠偏）"
+        );
     }
 
     /// P3 守卫：Rust 常量与 tauri.conf.json 主窗的 additionalBrowserArgs 必须逐字

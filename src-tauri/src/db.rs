@@ -41,6 +41,21 @@ fn table_exists(conn: &Connection, name: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// 存量待办的四象限一次性回填启发式（设计访谈 Q9-A 定案）：
+/// 重要 = priority ∈ {1(重要), 2(紧急)}；紧急 = 有截止且 ≤3 天或已逾期。
+/// 组合落位：重要×紧急 → 1 / 重要×不紧急 → 2 / 不重要×紧急 → 3 / 不重要×不紧急 → 4。
+/// 只在补列那一刻回填一次，之后永不自动重算，归置只随用户拖拽/圆点点击改写。
+fn backfill_quadrant(priority: i64, due_at: Option<i64>, now_ms: i64) -> i64 {
+    let important = (1..=2).contains(&priority);
+    let urgent = matches!(due_at, Some(d) if d <= now_ms + 3 * 24 * 60 * 60 * 1000);
+    match (important, urgent) {
+        (true, true) => 1,
+        (true, false) => 2,
+        (false, true) => 3,
+        (false, false) => 4,
+    }
+}
+
 fn migrate(conn: &Connection) -> Result<()> {
     // 全新安装：直接建合一的 resources 表（kind 含 app/web/file，不再有分组）
     conn.execute_batch(
@@ -88,6 +103,9 @@ fn migrate(conn: &Connection) -> Result<()> {
           title TEXT NOT NULL,
           done INTEGER NOT NULL DEFAULT 0,
           priority INTEGER NOT NULL DEFAULT 0,
+          -- 四象限归置（1=重要紧急 / 2=重要不紧急 / 3=不重要紧急 / 4=不重要不紧急）。
+          -- v0.9.14 起 priority 退役：UI 只读写 quadrant，priority 列仅为兼容保留
+          quadrant INTEGER NOT NULL DEFAULT 4,
           -- 截止 / 提醒时刻（毫秒时间戳，均可空）；remind_fired 防重复提醒
           due_at INTEGER,
           remind_at INTEGER,
@@ -140,6 +158,26 @@ fn migrate(conn: &Connection) -> Result<()> {
           tag_id INTEGER NOT NULL REFERENCES todo_tags(id) ON DELETE CASCADE,
           PRIMARY KEY (todo_id, tag_id)
         );
+
+        -- 待办附件：image = 已收编复制的图片（stored_name = 桶内内容哈希文件名）；
+        -- file = 原始路径引用（src_path = 原文件绝对路径，不复制副本，失效只标记不删除）。
+        -- 图片文件按待办分桶存 <数据根>/todos/attachments/<todoId>/，删除待办时整目录
+        -- 移入 .trash（撤销可恢复），应用启动时清空 .trash（见 todo_attachments.rs）。
+        -- 一期不参与云同步（文件体走不了 DB 通道）。
+        CREATE TABLE IF NOT EXISTS todo_attachments (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          todo_id INTEGER NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK (kind IN ('image', 'file')),
+          -- image：桶内文件名（<16位hex哈希>.<ext>）；file 为空串
+          stored_name TEXT NOT NULL DEFAULT '',
+          -- file：原始文件绝对路径；image 为空串
+          src_path TEXT NOT NULL DEFAULT '',
+          file_name TEXT NOT NULL,
+          mime TEXT NOT NULL DEFAULT '',
+          size INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_todo_attachments_todo ON todo_attachments(todo_id);
 
         CREATE TABLE IF NOT EXISTS stickies (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -604,6 +642,43 @@ fn migrate(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    // 四象限归置列（v0.9.14，priority 退役）：补列 + 存量一次性回填。
+    // 回填启发式（设计访谈 Q9-A 定案）：重要 = priority ∈ {1,2}；紧急 = 有截止且 ≤3 天或已逾期。
+    // 只在补列这一次回填，之后永不自动重算，归置只随用户拖拽/圆点点击改写。
+    if !todo_cols.iter().any(|c| c == "quadrant") {
+        conn.execute(
+            "ALTER TABLE todos ADD COLUMN quadrant INTEGER NOT NULL DEFAULT 4",
+            [],
+        )?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let rows: Vec<(i64, i64, Option<i64>)> = conn
+            .prepare("SELECT id, priority, due_at FROM todos")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, priority, due_at) in rows {
+            conn.execute(
+                "UPDATE todos SET quadrant = ?1 WHERE id = ?2",
+                rusqlite::params![backfill_quadrant(priority, due_at, now_ms), id],
+            )?;
+        }
+    }
+    // 提示词标签（类型标签）：逗号分隔的标签名串，空串 = 无标签。
+    // 用单列 TEXT 而非关联表：标签是提示词自己的轻量分类（无颜色/无跨实体引用，
+    // 与笔记/待办那两套标签体系无关），量级是几十个自由词，拆表只带来 JOIN 成本。
+    // 与 univer 之类的重字段无关，ALTER TABLE ADD COLUMN 幂等补齐即可。
+    let snippet_cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(snippets)")?
+        .query_map([], |row| row.get(1))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    if !snippet_cols.iter().any(|c| c == "tags") {
+        conn.execute(
+            "ALTER TABLE snippets ADD COLUMN tags TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
     // 便签/浮窗便签表补乐观锁版本号
     let sticky_cols: Vec<String> = conn
         .prepare("PRAGMA table_info(stickies)")?
@@ -755,25 +830,19 @@ fn migrate(conn: &Connection) -> Result<()> {
 ///   再次触发本触发器时条件不成立，自然终止。
 /// - sync_guard 有行 = 引擎正在应用远端数据，触发器全部静默（远端数据不能被当成自己的改动回推）。
 fn migrate_sync(conn: &Connection) -> Result<()> {
-    let todo_cols: Vec<String> = conn
-        .prepare("PRAGMA table_info(todos)")?
-        .query_map([], |row| row.get(1))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    if !todo_cols.iter().any(|c| c == "sync_uid") {
-        conn.execute("ALTER TABLE todos ADD COLUMN sync_uid TEXT", [])?;
-    }
-    if !todo_cols.iter().any(|c| c == "sync_updated_at") {
-        conn.execute("ALTER TABLE todos ADD COLUMN sync_updated_at INTEGER", [])?;
-    }
-    let note_cols: Vec<String> = conn
-        .prepare("PRAGMA table_info(notes)")?
-        .query_map([], |row| row.get(1))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    if !note_cols.iter().any(|c| c == "sync_uid") {
-        conn.execute("ALTER TABLE notes ADD COLUMN sync_uid TEXT", [])?;
-    }
-    if !note_cols.iter().any(|c| c == "sync_updated_at") {
-        conn.execute("ALTER TABLE notes ADD COLUMN sync_updated_at INTEGER", [])?;
+    // 补列用循环而非逐表硬编码：新增同步实体时只需在这里加一个表名，
+    // 不会出现「声明了实体却忘了补列 → outbox 回填 uid 时 SQL 因缺列报错」
+    for table in ["todos", "notes", "snippets", "resources"] {
+        let cols: Vec<String> = conn
+            .prepare(&format!("PRAGMA table_info({table})"))?
+            .query_map([], |row| row.get(1))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        if !cols.iter().any(|c| c == "sync_uid") {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN sync_uid TEXT"), [])?;
+        }
+        if !cols.iter().any(|c| c == "sync_updated_at") {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN sync_updated_at INTEGER"), [])?;
+        }
     }
 
     conn.execute_batch(
@@ -840,21 +909,48 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
             WHERE OLD.sync_uid IS NOT NULL;
         END;
 
-        CREATE TRIGGER IF NOT EXISTS trg_note_sync_ins AFTER INSERT ON notes
-        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
+        /* ---- 笔记（同步实体名 note，业务表 notes）----
+           ⚠️ 只同步 kind='text'：表格笔记的正文是一个 `xhub-sheet` 协议 URL，实体文件在
+           本机 notes/files/ 下，对端既没有那个文件也没有协议处理器（协议 §12/§8.5 明确
+           排除）。不过滤的后果是表格笔记被推上云，手机点开只得到「表格文档读取失败」。
+
+           谓词必须与 sync::row_filter_of 的 note 分支一致（那边是首推标脏用的）。
+
+           DROP + CREATE 而不是单纯的 IF NOT EXISTS：触发器一旦建过，改 SQL 正文对存量
+           库不生效（IF NOT EXISTS 直接跳过）——老安装会一直用旧口径。 */
+        DROP TRIGGER IF EXISTS trg_note_sync_ins;
+        DROP TRIGGER IF EXISTS trg_note_sync_upd;
+        DROP TRIGGER IF EXISTS trg_note_sync_retire;
+        DROP TRIGGER IF EXISTS trg_note_sync_ts;
+        DROP TRIGGER IF EXISTS trg_note_sync_del;
+
+        CREATE TRIGGER trg_note_sync_ins AFTER INSERT ON notes
+        WHEN NEW.kind = 'text' AND NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('note', NEW.id, 'upsert', NULL)
             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
         END;
 
-        CREATE TRIGGER IF NOT EXISTS trg_note_sync_upd AFTER UPDATE ON notes
-        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
+        CREATE TRIGGER trg_note_sync_upd AFTER UPDATE ON notes
+        WHEN NEW.kind = 'text' AND NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('note', NEW.id, 'upsert', NULL)
             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
         END;
 
-        CREATE TRIGGER IF NOT EXISTS trg_note_sync_ts AFTER UPDATE ON notes
+        /* text → sheet：这条笔记退出了同步范围，当成删除发墓碑（已上过云的才需要）。
+           与书签 web → app 同一口径（见 trg_bookmark_sync_retire）。 */
+        CREATE TRIGGER trg_note_sync_retire AFTER UPDATE ON notes
+        WHEN OLD.kind = 'text' AND NEW.kind <> 'text' AND NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('note', OLD.id, 'delete', OLD.sync_uid)
+            ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'delete', uid = excluded.uid;
+          INSERT OR REPLACE INTO sync_tombstones(entity, uid, deleted_at_ms)
+            SELECT 'note', OLD.sync_uid, CAST(strftime('%s','now') AS INTEGER) * 1000
+            WHERE OLD.sync_uid IS NOT NULL;
+        END;
+
+        CREATE TRIGGER trg_note_sync_ts AFTER UPDATE ON notes
         WHEN NEW.sync_updated_at IS OLD.sync_updated_at
            AND NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
@@ -864,15 +960,215 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
            WHERE id = NEW.id;
         END;
 
-        CREATE TRIGGER IF NOT EXISTS trg_note_sync_del AFTER DELETE ON notes
+        CREATE TRIGGER trg_note_sync_del AFTER DELETE ON notes
         WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
-          INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('note', OLD.id, 'delete', OLD.sync_uid)
+          INSERT INTO sync_outbox(entity, rowid_ref, op, uid)
+            SELECT 'note', OLD.id, 'delete', OLD.sync_uid
+            WHERE OLD.kind = 'text'
             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'delete', uid = excluded.uid;
           INSERT OR REPLACE INTO sync_tombstones(entity, uid, deleted_at_ms)
             SELECT 'note', OLD.sync_uid, CAST(strftime('%s','now') AS INTEGER) * 1000
+            WHERE OLD.kind = 'text' AND OLD.sync_uid IS NOT NULL;
+        END;
+
+        /* ---- 提示词（同步实体名 prompt，业务表 snippets）----
+           snippets 没有 deleted_at 列：删除一律是硬删 + 墓碑，与 todos 同口径。
+           record_copy 会频繁 UPDATE（每次复制都改 copy_count），这里如实进 outbox
+           ——不过推送侧在 map::prompt_payload 里会把 copy_count/last_copied_at 排除，
+           所以频繁复制只会造成「重复推送同一条内容」，不会把本机统计广播出去。 */
+        CREATE TRIGGER IF NOT EXISTS trg_prompt_sync_ins AFTER INSERT ON snippets
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('prompt', NEW.id, 'upsert', NULL)
+            ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_prompt_sync_upd AFTER UPDATE ON snippets
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('prompt', NEW.id, 'upsert', NULL)
+            ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_prompt_sync_ts AFTER UPDATE ON snippets
+        WHEN NEW.sync_updated_at IS OLD.sync_updated_at
+           AND NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          UPDATE snippets
+             SET sync_updated_at = MAX(CAST(strftime('%s','now') AS INTEGER) * 1000,
+                                       COALESCE(OLD.sync_updated_at, 0) + 1)
+           WHERE id = NEW.id;
+        END;
+
+        /* 书签同步（实体名 bookmark，业务表 resources 里 kind=web 的行）。
+           只有 web 参与：resources 同时装 app / file，小程序书签只对应网页；
+           非 web 行全程不进 outbox（触发器 WHEN 条件掐掉）。
+           UPDATE 时如果 kind 从 web 改成别的，要当成删除（发墓碑）。 */
+        CREATE TRIGGER IF NOT EXISTS trg_bookmark_sync_ins AFTER INSERT ON resources
+        WHEN NEW.kind = 'web' AND NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('bookmark', NEW.id, 'upsert', NULL)
+            ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
+        END;
+
+        /* UPDATE 分两个触发器，各自的 kind 判定必须写在 WHEN 上。
+           ⚠️ 踩过的坑：曾想用一个触发器 + 语句级 `WHERE NEW.kind='web'`，但那个 WHERE
+           是 ON CONFLICT DO UPDATE 的分支条件——不冲突时 INSERT 照常执行，
+           于是 app/file 的更新也被写进了 bookmark 的 outbox（测试逮到了）。
+           条件放 WHEN 里才是「整个触发器是否触发」。 */
+
+        /* web → web：普通的内容更新 */
+        CREATE TRIGGER IF NOT EXISTS trg_bookmark_sync_upd AFTER UPDATE ON resources
+        WHEN NEW.kind = 'web' AND NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('bookmark', NEW.id, 'upsert', NULL)
+            ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
+        END;
+
+        /* web → 非 web：这个书签没了，发墓碑（已上过云的才需要） */
+        CREATE TRIGGER IF NOT EXISTS trg_bookmark_sync_retire AFTER UPDATE ON resources
+        WHEN OLD.kind = 'web' AND NEW.kind <> 'web' AND NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('bookmark', OLD.id, 'delete', OLD.sync_uid)
+            ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'delete', uid = excluded.uid;
+          INSERT OR REPLACE INTO sync_tombstones(entity, uid, deleted_at_ms)
+            SELECT 'bookmark', OLD.sync_uid, CAST(strftime('%s','now') AS INTEGER) * 1000
             WHERE OLD.sync_uid IS NOT NULL;
         END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_bookmark_sync_ts AFTER UPDATE ON resources
+        WHEN NEW.sync_updated_at IS OLD.sync_updated_at
+           AND NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          UPDATE resources
+             SET sync_updated_at = MAX(CAST(strftime('%s','now') AS INTEGER) * 1000,
+                                       COALESCE(OLD.sync_updated_at, 0) + 1)
+           WHERE id = NEW.id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_bookmark_sync_del AFTER DELETE ON resources
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          INSERT INTO sync_outbox(entity, rowid_ref, op, uid)
+            SELECT 'bookmark', OLD.id, 'delete', OLD.sync_uid
+            WHERE OLD.kind = 'web'
+            ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'delete', uid = excluded.uid;
+          INSERT OR REPLACE INTO sync_tombstones(entity, uid, deleted_at_ms)
+            SELECT 'bookmark', OLD.sync_uid, CAST(strftime('%s','now') AS INTEGER) * 1000
+            WHERE OLD.kind = 'web' AND OLD.sync_uid IS NOT NULL;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_prompt_sync_del AFTER DELETE ON snippets
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('prompt', OLD.id, 'delete', OLD.sync_uid)
+            ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'delete', uid = excluded.uid;
+          INSERT OR REPLACE INTO sync_tombstones(entity, uid, deleted_at_ms)
+            SELECT 'prompt', OLD.sync_uid, CAST(strftime('%s','now') AS INTEGER) * 1000
+            WHERE OLD.sync_uid IS NOT NULL;
+        END;
+
+        /* ---- 标签与文件夹：把「只改附属表」也算成父行的改动 ----
+           todo_tag_links / note_tags / todo_tags / tags / note_folders 都不在 ENTITIES 里
+           （标签是父行载荷里的快照，文件夹在笔记载荷里是一个路径字符串），
+           所以父行不被 UPDATE 时脏追踪触发器根本不触发。
+
+           实测（2026-12-06）：`set_note_tags` / `set_todo_tags` / 改标签名 / 改文件夹名
+           之后 outbox 都是 0 条。待办标签此前「碰巧」能同步，只是因为 TodoEditDialog
+           保存时顺带写了 description / pinned / repeat / 排期，父行被更新才捎上快照
+           —— 光打标签不动别的就丢。
+
+           修法：附属表变更时显式给父行标脏。用 UPDATE 而非直接 INSERT outbox：
+           走父行的 UPDATE 触发器还能顺带把 sync_updated_at 推进一格，让 LWW 拿到
+           新时间戳（否则标签变了但时间戳没变，对端按 updated_at 比较会认为「没变化」）。
+
+           ⚠️ todo_attachments **刻意不在其中**：todo 载荷里没有任何附件字段、
+           附件图片也不走 assets 通道，标脏只会推出一条内容没变的空载荷。
+           真要支持得先给载荷加 x.attachments 并接资产通道，是独立特性。 */
+        DROP TRIGGER IF EXISTS trg_todo_tag_sync_ins;
+        DROP TRIGGER IF EXISTS trg_todo_tag_sync_del;
+        DROP TRIGGER IF EXISTS trg_note_tag_sync_ins;
+        DROP TRIGGER IF EXISTS trg_note_tag_sync_del;
+        DROP TRIGGER IF EXISTS trg_todo_tag_sync_upd;
+        DROP TRIGGER IF EXISTS trg_note_tag_sync_upd;
+        /* 这两条 DROP 是**清理历史残留**：曾经建过附件标脏触发器（后来确认待办载荷
+           里没有附件字段、属于误加，已移除）。老安装的库里它们还在，必须删掉——
+           否则「加一张待办图片」仍会推一条空载荷，白白让对端以为这条待办刚改过。
+           新库上这两条 DROP 是空操作。 */
+        DROP TRIGGER IF EXISTS trg_todo_att_sync_ins;
+        DROP TRIGGER IF EXISTS trg_todo_att_sync_del;
+
+        /* 待办标签关联新增/删除 → 父待办标脏。sync_updated_at 置 NULL 交给
+           trg_todo_sync_ts 重新单调推进（写死值会与 OLD 相等，被那个触发器的 WHEN 挡住）。 */
+        CREATE TRIGGER trg_todo_tag_sync_ins AFTER INSERT ON todo_tag_links
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          UPDATE todos SET sync_updated_at = NULL WHERE id = NEW.todo_id AND sync_uid IS NOT NULL;
+        END;
+
+        CREATE TRIGGER trg_todo_tag_sync_del AFTER DELETE ON todo_tag_links
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          UPDATE todos SET sync_updated_at = NULL WHERE id = OLD.todo_id AND sync_uid IS NOT NULL;
+        END;
+
+        /* 标签**改名/改色**也要重推父行：待办载荷里的标签是 {name,color} 快照，
+           标签表被 UPDATE 时关联表毫无动静，父行不会标脏 —— 对端就永远看到旧名字
+           （实测：改完 outbox 是 0 条）。按关联找出所有挂着它的父行逐个标脏。 */
+        CREATE TRIGGER trg_todo_tag_sync_upd AFTER UPDATE ON todo_tags
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          UPDATE todos SET sync_updated_at = NULL
+           WHERE sync_uid IS NOT NULL
+             AND id IN (SELECT todo_id FROM todo_tag_links WHERE tag_id = NEW.id);
+        END;
+
+        CREATE TRIGGER trg_note_tag_sync_upd AFTER UPDATE ON tags
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          UPDATE notes SET sync_updated_at = NULL
+           WHERE sync_uid IS NOT NULL
+             AND id IN (SELECT note_id FROM note_tags WHERE tag_id = NEW.id);
+        END;
+
+        CREATE TRIGGER trg_note_tag_sync_ins AFTER INSERT ON note_tags
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          UPDATE notes SET sync_updated_at = NULL WHERE id = NEW.note_id AND sync_uid IS NOT NULL;
+        END;
+
+        CREATE TRIGGER trg_note_tag_sync_del AFTER DELETE ON note_tags
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          UPDATE notes SET sync_updated_at = NULL WHERE id = OLD.note_id AND sync_uid IS NOT NULL;
+        END;
+
+        /* 文件夹改名/移动 → 其下所有笔记标脏。
+           笔记载荷里 folder 是一个**路径字符串**（`工作/项目`，由 map::folder_path_of
+           逐级拼出来），所以目录改名等价于「这些笔记的 folder 字段变了」。
+           而 repo::note_folder::rename 只 UPDATE note_folders 一行、不碰 notes，
+           实测改完 outbox 是 0 条：载荷里的路径明明已经变了，对端却永远收不到
+           ——两边文件夹树从此对不上。
+           改名与移动（parent_id 变化）都要标，所以用 UPDATE OF 同时覆盖两列。 */
+        DROP TRIGGER IF EXISTS trg_note_folder_sync_upd;
+        CREATE TRIGGER trg_note_folder_sync_upd AFTER UPDATE OF name, parent_id ON note_folders
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          UPDATE notes SET sync_updated_at = NULL
+           WHERE sync_uid IS NOT NULL
+             AND folder_id = NEW.id
+             AND kind = 'text';
+        END;
+
+        /* ⚠️ 待办附件**不加**标脏触发器。
+           todo_attachments 与 notes 的图片不同：note 的图片写在正文 Markdown 里（随
+           fields.content 走），而 todo 载荷（map.rs::todo_payload）里**没有任何附件字段**，
+           图片也不走 assets 通道（assets.rs 的引用来源只有 notes.content 与保留清单）。
+           所以「加一张待办图片 → 标脏父待办」只会推出一条附件信息完全没变的载荷，
+           纯属浪费流量，还会让对端误以为这条待办「刚改过」。
+           待办附件是协议 §12 明确排除的本机数据；真要支持得先给载荷加 x.attachments
+           并接上资产通道，那是独立特性，不是补个触发器能解决的。 */
         ",
     )?;
 
@@ -890,7 +1186,7 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
         let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
         rows.collect()
     };
-    for table in ["todos", "notes"] {
+    for table in ["todos", "notes", "snippets", "resources"] {
         for id in need_uid(&tx, table)? {
             let uid = ulid::Ulid::new().to_string();
             tx.execute(&format!("UPDATE {table} SET sync_uid = ? WHERE id = ?"), [uid, id.to_string()])?;
@@ -914,6 +1210,8 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
         "
         CREATE UNIQUE INDEX IF NOT EXISTS idx_todos_sync_uid ON todos(sync_uid) WHERE sync_uid IS NOT NULL;
         CREATE UNIQUE INDEX IF NOT EXISTS idx_notes_sync_uid ON notes(sync_uid) WHERE sync_uid IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_snippets_sync_uid ON snippets(sync_uid) WHERE sync_uid IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_resources_sync_uid ON resources(sync_uid) WHERE sync_uid IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_sync_outbox_entity ON sync_outbox(entity, rowid_ref);
         ",
     )?;
@@ -942,6 +1240,35 @@ pub fn format_local_ts_ms(ms: i64) -> String {
 mod tests {
     use super::*;
     use rusqlite::params;
+
+    // ---- 四象限迁移回填启发式（Q9-A 定案口径）----
+
+    #[test]
+    fn backfill_quadrant_maps_priority_and_due() {
+        let now: i64 = 1_800_000_000_000;
+        let day: i64 = 24 * 60 * 60 * 1000;
+        // priority 语义：普通→不重要的灰档；有近期截止才升「不重要紧急」
+        assert_eq!(backfill_quadrant(0, None, now), 4);
+        assert_eq!(backfill_quadrant(0, Some(now + 10 * day), now), 4, "截止还有 10 天不算紧急");
+        assert_eq!(backfill_quadrant(0, Some(now + 3 * day), now), 3, "恰好 3 天算紧急");
+        assert_eq!(backfill_quadrant(0, Some(now - day), now), 3, "已逾期算紧急");
+        // 重要/紧急档都是「重要」侧；紧急且有近期截止 → 重要紧急
+        assert_eq!(backfill_quadrant(1, None, now), 2);
+        assert_eq!(backfill_quadrant(2, Some(now + day), now), 1);
+        assert_eq!(backfill_quadrant(1, Some(now + day), now), 1);
+        // 越界 priority 按「不重要」处理，与 priority_to_quadrant 的兜底口径一致
+        assert_eq!(backfill_quadrant(9, None, now), 4);
+    }
+
+    #[test]
+    fn todos_fresh_schema_has_quadrant_default_4() {
+        let conn = init_in_memory().unwrap();
+        conn.execute("INSERT INTO todos (title) VALUES ('默认象限')", []).unwrap();
+        let q: i64 = conn
+            .query_row("SELECT quadrant FROM todos WHERE title = '默认象限'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(q, 4);
+    }
 
     // ---- 云同步触发器（docs/sync-protocol.md §8.2）----
 

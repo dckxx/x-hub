@@ -23,18 +23,18 @@ let dayTimer: ReturnType<typeof setInterval> | null = null
 const cells = computed(() => calendarGrid(cursor.value, today.value))
 const monthLabel = computed(() => `${cursor.value.getFullYear()} 年 ${cursor.value.getMonth() + 1} 月`)
 
-const topTodos = computed(() => store.state.todos.filter((t) => t.parent_id == null))
-
 /** 未完成且截止日早于今天（红色 chip 与格子红底标记共用的唯一口径） */
 const isOverdue = (t: Todo) => !t.done && dueBadge(t, today.value)?.kind === 'over'
 
 /** 真实条目落格：未完成按 due_at；**已完成也显示**——有截止落原日期，
  *  没截止则落在完成当天（completed_at，UTC 字符串需补 Z 解析），用删除线 + ✓ 淡显。
  *  同一格内未完成排在已完成前面，未完成内部**逾期优先**——MAX_CHIPS 截断时
- *  红色 chip 不会被正常条目挤进「+N」（同天混合逾期与正常时的唯一诚实显示方式）。 */
+ *  红色 chip 不会被正常条目挤进「+N」（同天混合逾期与正常时的唯一诚实显示方式）。
+ *  **含子待办**（Q12 定案）：设了截止的子待办进同一 1-chip 预算与排序，挤不进的进 +N；
+ *  完整清单点卡片进待办视图。无日期子待办维持不显示。 */
 const realByDay = computed(() => {
   const map = new Map<string, Todo[]>()
-  for (const t of topTodos.value) {
+  for (const t of store.state.todos) {
     const at = t.due_at ?? (t.done ? parseServerDate(t.completed_at)?.getTime() ?? null : null)
     if (at == null) continue
     const key = isoKey(new Date(at))

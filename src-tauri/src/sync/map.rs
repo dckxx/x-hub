@@ -10,7 +10,7 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
 use crate::db::{format_local_ts_ms, parse_local_ts_ms};
-use crate::models::{Note, Todo};
+use crate::models::{Note, Resource, Snippet, Todo};
 use crate::sync::repo;
 
 /// 应用远端载荷的结果（引擎据此决定是否延迟重试子待办）
@@ -53,10 +53,49 @@ fn ts_ms(text: &str) -> Value {
     parse_local_ts_ms(text).map(|v| json!(v)).unwrap_or(Value::Null)
 }
 
+/// 载荷里该写哪个 `updated_at`：**以信封口径为准**。
+///
+/// 背景（2026-12-06 实测分叉 659ms）：引擎用 `sync_updated_at` 作为信封时间戳
+/// （LWW 依据 + 进 AEAD 的 AAD），而各 `*_payload` 过去直接写业务列的 `updated_at`。
+/// 这两个值在「只改了本地专有列」时会分叉——例如 `mark_remind_fired` /
+/// `resource::touch` / `record_copy` 只 UPDATE 某一列、不碰 `updated_at`，
+/// 但触发器仍会把 `sync_updated_at` 往前推。
+///
+/// 分叉的后果：对端用 `信封值` 解密（AAD 校验通过），却把 `载荷值` 写进本地
+/// `sync_updated_at`——于是同一份数据在两台设备上的 LWW 时间戳不一致，
+/// 多设备下会来回「谁更新」抖动。
+///
+/// 因此这里统一取 `sync_updated_at`（回退解析 `updated_at` 文本，与 `row_sync_ms`
+/// 同一优先级）。业务展示用的 `updated_at` 列保持原语义、不受影响。
+fn payload_updated_at(conn: &Connection, entity: &str, rowid: i64, fallback_text: &str) -> Value {
+    let Some(table) = super::table_of(entity) else {
+        return ts_ms(fallback_text);
+    };
+    let ms: Option<Option<i64>> = conn
+        .query_row(
+            &format!("SELECT sync_updated_at FROM {table} WHERE id = ?1"),
+            params![rowid],
+            |r| r.get(0),
+        )
+        .ok();
+    match ms {
+        // 有 envelope 值就用它
+        Some(Some(v)) => json!(v),
+        // 行存在但还没被触发过：回退解析业务列
+        Some(None) => ts_ms(fallback_text),
+        // 行读不到（不应发生）：回退业务列，绝不写 Null（接收侧要求它是 i64）
+        None => ts_ms(fallback_text),
+    }
+}
+
 // ---------------- Todo ----------------
 
 /// 待办标签快照：桌面 todo_tags/todo_tag_links ↔ [{name,color}]
-/// 读失败（DB 异常）返回空数组：标签是附属信息，不能因此让整条同步记录应用失败
+///
+/// 读失败（DB 异常）返回 **Null**（= 载荷里省略这个键），而不是空数组：
+/// 接收侧把「空数组」解释为「这条待办现在没有标签」，会先清空再重建——
+/// 读失败时发一份空数组，等于让对端把用户已有的标签删光。
+/// Null 语义是「我不知道」，接收侧据此跳过标签处理。
 fn todo_tags_read(conn: &Connection, todo_id: i64) -> Value {
     let mut stmt = match conn.prepare(
         "SELECT t.name, t.color FROM todo_tags t
@@ -64,12 +103,32 @@ fn todo_tags_read(conn: &Connection, todo_id: i64) -> Value {
           WHERE l.todo_id = ? ORDER BY t.name",
     ) {
         Ok(s) => s,
-        Err(_) => return Value::Array(vec![]),
+        Err(e) => {
+            log::warn!("[云同步] 读待办标签失败（载荷将省略 tags 键）: {e}");
+            return Value::Null;
+        }
     };
-    let tags: Vec<Value> = stmt
-        .query_map(params![todo_id], |r| Ok(json!({ "name": r.get::<_, String>(0)?, "color": r.get::<_, String>(1)? })))
-        .map(|rows| rows.filter_map(|r| r.ok()).collect())
-        .unwrap_or_default();
+    // 逐行读错同样返回 Null（整份标签不可信），不返回「读到几行算几行」的半截清单
+    let mut tags: Vec<Value> = Vec::new();
+    match stmt.query_map(params![todo_id], |r| {
+        Ok(json!({ "name": r.get::<_, String>(0)?, "color": r.get::<_, String>(1)? }))
+    }) {
+        Ok(rows) => {
+            for r in rows {
+                match r {
+                    Ok(v) => tags.push(v),
+                    Err(e) => {
+                        log::warn!("[云同步] 读待办标签行失败（载荷将省略 tags 键）: {e}");
+                        return Value::Null;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            log::warn!("[云同步] 查待办标签失败（载荷将省略 tags 键）: {e}");
+            return Value::Null;
+        }
+    }
     Value::Array(tags)
 }
 
@@ -152,8 +211,10 @@ pub fn todo_payload(conn: &Connection, t: &Todo) -> String {
         "title": t.title,
         "done": t.done,
         "priority": t.priority,
+        // 四象限归置（v0.9.14）：随待办同步；老版本客户端按未知字段忽略
+        "quadrant": t.quadrant,
         "created_at": ts_ms(&t.created_at),
-        "updated_at": ts_ms(&t.updated_at),
+        "updated_at": payload_updated_at(conn, "todo", t.id, &t.updated_at),
         "completed_at": t.completed_at.as_deref().map(ts_ms).unwrap_or(Value::Null),
         "due_at": t.due_at.map(|v| json!(v)).unwrap_or(Value::Null),
         "remind_at": t.remind_at.map(|v| json!(v)).unwrap_or(Value::Null),
@@ -219,13 +280,25 @@ pub fn apply_todo(conn: &Connection, payload: &Value) -> Result<ApplyOutcome, St
     let repeat_last = ts_text(val("repeat_last_done_at"));
 
     if let Some(id) = existing {
+        // ⚠️ quadrant 必须按「载荷有没有这个键」分别处理，不能统一 unwrap_or(4)：
+        // 小程序端没有四象限概念（它用 x.important 表达「重要」维度），它推上来的载荷
+        // 里根本没有 quadrant 键。旧实现用 unwrap_or(4) 兜底，等于「手机碰一次待办，
+        // 桌面辛苦拖出来的四象限归置被重置成不重要·不紧急」——这是静默数据丢失。
+        // 现在的口径：键存在 → 采用；键缺失 → 该列原样不动。
+        let quadrant_patch = match val("quadrant").as_i64() {
+            Some(q) => format!("quadrant={q}, "),
+            None => String::new(),
+        };
         conn.execute(
-            "UPDATE todos SET title=?1, done=?2, priority=?3, created_at=?4, updated_at=?5, completed_at=?6,
-               due_at=?7, remind_at=?8, parent_id=?9, sort_order=?10, description=?11, pinned=?12,
-               repeat_mode=?13, repeat_every=?14, repeat_unit=?15, repeat_weekdays=?16, repeat_month_day=?17,
-               repeat_month_nth=?18, repeat_end_mode=?19, repeat_end_at=?20, repeat_count=?21,
-               repeat_done_count=?22, repeat_last_done_at=?23, sync_updated_at=?24
-             WHERE id=?25",
+            &format!(
+                "UPDATE todos SET title=?1, done=?2, priority=?3, {quadrant_patch}created_at=?4,
+                   updated_at=?5, completed_at=?6, due_at=?7, remind_at=?8, parent_id=?9,
+                   sort_order=?10, description=?11, pinned=?12, repeat_mode=?13, repeat_every=?14,
+                   repeat_unit=?15, repeat_weekdays=?16, repeat_month_day=?17, repeat_month_nth=?18,
+                   repeat_end_mode=?19, repeat_end_at=?20, repeat_count=?21, repeat_done_count=?22,
+                   repeat_last_done_at=?23, sync_updated_at=?24
+                 WHERE id=?25"
+            ),
             params![
                 val("title").as_str().unwrap_or(""),
                 val("done").as_bool().unwrap_or(false) as i64,
@@ -255,21 +328,29 @@ pub fn apply_todo(conn: &Connection, payload: &Value) -> Result<ApplyOutcome, St
             ],
         )
         .map_err(|e| e.to_string())?;
-        todo_tags_write(conn, id, &val("tags"));
+        // ⚠️ 只在载荷**带 tags 键**时才写标签（与 note_tags_write 同口径）。
+        // todo_tags_write 的第一步是 `DELETE ... WHERE todo_id = ?`，无条件调用时
+        // 「载荷缺这个键」会被当成「这条待办现在没有标签」——手机端只要没给某条待办
+        // 打过标签（空数组）或字段缺失，就会把桌面上已有的标签清空。
+        // 这是静默数据丢失，且与 quadrant 那个 bug 同源（缺键 ≠ 清空）。
+        if let Some(tags) = fields.get("tags") {
+            todo_tags_write(conn, id, tags);
+        }
         if let Some(x) = payload.get("x") { x_put(conn, "todo", uid, x); }
         return Ok(ApplyOutcome::Updated);
     }
 
     conn.execute(
-        "INSERT INTO todos (title, done, priority, created_at, updated_at, completed_at, due_at, remind_at,
+        "INSERT INTO todos (title, done, priority, quadrant, created_at, updated_at, completed_at, due_at, remind_at,
            parent_id, sort_order, description, pinned, repeat_mode, repeat_every, repeat_unit, repeat_weekdays,
            repeat_month_day, repeat_month_nth, repeat_end_mode, repeat_end_at, repeat_count, repeat_done_count,
            repeat_last_done_at, sync_uid, sync_updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
         params![
             val("title").as_str().unwrap_or(""),
             val("done").as_bool().unwrap_or(false) as i64,
             val("priority").as_i64().unwrap_or(0),
+            val("quadrant").as_i64().unwrap_or(4),
             created_text,
             updated_text,
             ts_text(val("completed_at")),
@@ -296,7 +377,10 @@ pub fn apply_todo(conn: &Connection, payload: &Value) -> Result<ApplyOutcome, St
     )
     .map_err(|e| e.to_string())?;
     let id = conn.last_insert_rowid();
-    todo_tags_write(conn, id, &val("tags"));
+    // 插入路径同样只看「载荷有没有这个键」：没有就不建关联（新行本来也无标签可保）
+    if let Some(tags) = fields.get("tags") {
+        todo_tags_write(conn, id, tags);
+    }
     if let Some(x) = payload.get("x") { x_put(conn, "todo", uid, x); }
     Ok(ApplyOutcome::Inserted)
 }
@@ -365,6 +449,20 @@ pub fn note_payload(conn: &Connection, n: &Note) -> String {
             Err(_) => Vec::new(),
         }
     };
+    // x 透传缓存 + 本端算出的图片资产清单。
+    // 资产清单每次按当前正文重算（不写回 sync_x）：它必须永远与 content 一致，
+    // 缓存反而会出现「图片删了清单还留着」的脏数据。
+    let mut x = x_get(conn, "note", &uid);
+    if let Value::Object(map) = &mut x {
+        match super::assets::assets_x_value(&n.content) {
+            Value::Null => {
+                map.remove(super::assets::ASSETS_X_KEY);
+            }
+            ids => {
+                map.insert(super::assets::ASSETS_X_KEY.to_string(), ids);
+            }
+        }
+    }
     let payload = json!({
         "v": 1,
         "kind": "note",
@@ -373,7 +471,7 @@ pub fn note_payload(conn: &Connection, n: &Note) -> String {
             "title": n.title,
             "content": n.content,
             "created_at": ts_ms(&n.created_at),
-            "updated_at": ts_ms(&n.updated_at),
+            "updated_at": payload_updated_at(conn, "note", n.id, &n.updated_at),
             "deleted_at": deleted_ms,
             "folder": folder_path_of(conn, n.folder_id),
             "tags": tags,
@@ -384,7 +482,7 @@ pub fn note_payload(conn: &Connection, n: &Note) -> String {
             // 表格笔记会在对端退化成「正文只有 xhub-sheet: 协议 URL」的文本笔记
             "kind": n.kind,
         },
-        "x": x_get(conn, "note", &uid),
+        "x": x,
     });
     payload.to_string()
 }
@@ -471,6 +569,377 @@ pub fn apply_note(conn: &Connection, payload: &Value) -> Result<ApplyOutcome, St
 }
 
 
+// ---------------- Bookmark（书签；业务表 resources 的 kind='web' 行） ----------------
+
+/// 本地书签 → 明文载荷。
+///
+/// **不同步的字段（重要）**：
+/// - `remark`：DPAPI 加密的敏感备注（可能存网页账号密码）。云同步是端到端加密的，
+///   但把敏感凭据异机同步等于扩大了泄露面，且小程序端没有"备注"的展示与加密语义。
+///   桌面侧保留本机，不随书签走。
+/// - `icon`：速达图标是本机提取的 PNG 文件名，小程序的图标是按域名首字母生成的色块，
+///   两边形态不同；传过去只会是个打不开的文件名。
+/// - `last_launched_at` / `sort_order` / `zone_id` / `args`：分别是本机使用记录、
+///   本机排序位、本机分区、启动参数，都与「收藏了这个网址」无关。
+pub fn bookmark_payload(conn: &Connection, r: &Resource) -> String {
+    let uid: Option<String> = conn
+        .query_row("SELECT sync_uid FROM resources WHERE id = ?1", params![r.id], |row| row.get(0))
+        .ok();
+    let uid = uid.unwrap_or_default();
+    json!({
+        "v": 1,
+        "kind": "bookmark",
+        "uid": uid,
+        "fields": {
+            "name": r.name,
+            "url": r.target,
+            // 小类名（resources.category = 小类名；NULL = 未归类）
+            "category": r.category,
+            "description": r.description,
+            "created_at": ts_ms(&r.created_at),
+            "updated_at": payload_updated_at(conn, "bookmark", r.id, &r.updated_at),
+        },
+        "x": x_get(conn, "bookmark", &uid),
+    })
+    .to_string()
+}
+
+/// 远端书签载荷 → 本地 resources 行（kind 恒为 web）。
+///
+/// 去重口径：sync_uid 优先；找不到时按「同 name + 同 target」认领存量行——
+/// 与提示词一致，避免首次同步时桌面已有的网页和手机端已有的书签变成两条重复。
+pub fn apply_bookmark(conn: &Connection, payload: &Value) -> Result<ApplyOutcome, String> {
+    let uid = payload["uid"].as_str().ok_or("载荷缺 uid")?;
+    let fields = &payload["fields"];
+    let remote_ms = fields.get("updated_at").and_then(Value::as_i64).ok_or("载荷缺 updated_at")?;
+    let deleted_ms = fields.get("deleted_at").and_then(Value::as_i64);
+    let updated_text = format_local_ts_ms(remote_ms);
+    let val = |k: &str| fields.get(k).cloned().unwrap_or(Value::Null);
+
+    if deleted_ms.is_some() {
+        conn.execute("DELETE FROM resources WHERE sync_uid = ?1 AND kind = 'web'", params![uid])
+            .map_err(|e| e.to_string())?;
+        repo::tombstone_add(conn, "bookmark", uid, deleted_ms.unwrap_or(remote_ms))
+            .map_err(|e| e.to_string())?;
+        return Ok(ApplyOutcome::Tombstoned);
+    }
+
+    let name = val("name").as_str().unwrap_or("").to_string();
+    let url = val("url").as_str().unwrap_or("").to_string();
+    // 空网址的书签没有意义，且会让小程序页面点不动——直接拒收而不是写脏数据
+    if url.trim().is_empty() || name.trim().is_empty() {
+        return Err("书签载荷缺 name 或 url".into());
+    }
+    // 区分「缺键」与「显式 null」：
+    //   · 缺键 = 对端不掌握这个字段（旧载荷 / 精简载荷）→ 保留本地值
+    //   · 显式 null = 用户把分类/说明清空了 → 写 NULL
+    // 旧实现 `val(...).as_str().map(...)` 对两者都得到 None，一律写 NULL，
+    // 「手机改个名字」就把桌面的分类和说明抹掉了（与 todo tags 同源的静默数据丢失）。
+    let category: Option<Option<String>> = match fields.get("category") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => Some(v.as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned)),
+    };
+    let description: Option<Option<String>> = match fields.get("description") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => Some(v.as_str().map(str::to_owned)),
+    };
+    let created_text = ts_text(val("created_at")).unwrap_or_else(|| updated_text.clone());
+
+    // 手机端带来的分类名在本端的小类表里可能还不存在：补建一行。
+    // 不补建的话资源挂着表里没有的小类名，速达页的小类 chip 是按
+    // resource_subcategories 渲染的（Suda.vue 的 subTabs），这条书签在任何 chip
+    // 下都筛不出来，用户会以为「同步丢了」。
+    if let Some(Some(cat)) = &category {
+        ensure_web_subcategory(conn, cat);
+    }
+
+    let existing: Option<i64> = conn
+        .query_row("SELECT id FROM resources WHERE sync_uid = ?1", params![uid], |r| r.get(0))
+        .ok();
+
+    if let Some(id) = existing {
+        conn.execute(
+            // ?3 / ?5 是「缺键」哨兵：绑 1 = 这条载荷根本没提这个字段 → 保留原列值；
+            // 绑 0 = 载荷给了值（可能是 null = 用户清空）→ 用 ?4 / ?6 覆盖。
+            // ⚠️ 不能用 `CASE WHEN ?3 IS NULL`——绑的是 0/1 不是 NULL，那个条件永假。
+            "UPDATE resources SET name=?1, target=?2,
+               category=CASE WHEN ?3 = 1 THEN category ELSE ?4 END,
+               description=CASE WHEN ?5 = 1 THEN description ELSE ?6 END,
+               created_at=?7, updated_at=?8, sync_updated_at=?9
+             WHERE id=?10",
+            params![
+                name,
+                url,
+                category.is_none() as i64,     // ?3
+                category.clone().flatten(),    // ?4（NULL = 清空）
+                description.is_none() as i64,  // ?5
+                description.clone().flatten(), // ?6（NULL = 清空）
+                created_text,
+                updated_text,
+                remote_ms,
+                id,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(x) = payload.get("x") {
+            x_put(conn, "bookmark", uid, x);
+        }
+        return Ok(ApplyOutcome::Updated);
+    }
+
+    // 存量认领：同名字同网址且还没有 uid 的 web 资源
+    let twin: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM resources
+              WHERE sync_uid IS NULL AND kind = 'web' AND name = ?1 AND target = ?2
+              ORDER BY id LIMIT 1",
+            params![name, url],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(id) = twin {
+        conn.execute(
+            // 哨兵语义同上：?2 / ?4 绑 1 = 缺键保留原值，绑 0 = 用 ?3 / ?5 覆盖
+            "UPDATE resources SET sync_uid=?1,
+               category=CASE WHEN ?2 = 1 THEN category ELSE ?3 END,
+               description=CASE WHEN ?4 = 1 THEN description ELSE ?5 END,
+               created_at=?6, updated_at=?7, sync_updated_at=?8
+             WHERE id=?9",
+            params![
+                uid,
+                category.is_none() as i64,
+                category.clone().flatten(),
+                description.is_none() as i64,
+                description.clone().flatten(),
+                created_text,
+                updated_text,
+                remote_ms,
+                id,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(x) = payload.get("x") {
+            x_put(conn, "bookmark", uid, x);
+        }
+        return Ok(ApplyOutcome::Updated);
+    }
+
+    conn.execute(
+        "INSERT INTO resources (kind, name, target, category, description, created_at, updated_at, sync_uid, sync_updated_at)
+         VALUES ('web', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            name,
+            url,
+            category.clone().flatten(),
+            description.clone().flatten(),
+            created_text,
+            updated_text,
+            uid,
+            remote_ms,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(x) = payload.get("x") {
+        x_put(conn, "bookmark", uid, x);
+    }
+    Ok(ApplyOutcome::Inserted)
+}
+
+/// 确保「网页」大类下存在该名字的小类（同名字幂等；建表失败只落日志，不让整条同步失败）。
+///
+/// 只补 web 大类：书签只对应网页，app/file 不参与同步。
+/// 排序位排在末尾（create 内部取 MAX+1），不改动用户已有的默认小类。
+fn ensure_web_subcategory(conn: &Connection, name: &str) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM resource_subcategories WHERE kind = 'web' AND name = ?1",
+            params![name],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if exists {
+        return;
+    }
+    if let Err(e) = crate::repo::subcategory::create(conn, "web", name) {
+        // DUP = 并发/列表过期导致同名已存在，无害；其它错误也只是少一个 chip，不该中断同步
+        log::warn!("[云同步] 补建书签小类「{name}」失败: {e}");
+    }
+}
+
+// ---------------- Prompt（提示词；业务表 snippets） ----------------
+
+/// 本地提示词 → 明文载荷。
+///
+/// **不发 copy_count / last_copied_at**：这两个是每台设备自己的使用统计，
+/// 同步会把一台机器的复制次数强加给另一台（同 remind_fired 的口径）。
+/// 载荷里也没有它们，接收侧自然就不会覆盖——不需要额外的「忽略字段」逻辑。
+pub fn prompt_payload(conn: &Connection, p: &Snippet) -> String {
+    let uid: Option<String> = conn
+        .query_row("SELECT sync_uid FROM snippets WHERE id = ?1", params![p.id], |r| r.get(0))
+        .ok();
+    let uid = uid.unwrap_or_default();
+    let payload = json!({
+        "v": 1,
+        "kind": "prompt",
+        "uid": uid,
+        "fields": {
+            "title": p.title,
+            "content": p.content,
+            "tags": p.tags,
+            "is_pinned": p.is_pinned,
+            "created_at": ts_ms(&p.created_at),
+            "updated_at": payload_updated_at(conn, "prompt", p.id, &p.updated_at),
+        },
+        "x": x_get(conn, "prompt", &uid),
+    });
+    payload.to_string()
+}
+
+/// 远端提示词载荷 → 本地行。
+///
+/// 去重口径：按 sync_uid 找行；找不到时再看「同标题 + 同内容」——手机和桌面各自
+/// 建过同名同内容的提示词（比如首次同步前的存量）不该变成两条重复条目。
+/// 命中存量行时补上 sync_uid 并更新，而不是新插一条。
+pub fn apply_prompt(conn: &Connection, payload: &Value) -> Result<ApplyOutcome, String> {
+    let uid = payload["uid"].as_str().ok_or("载荷缺 uid")?;
+    let fields = &payload["fields"];
+    let remote_ms = fields.get("updated_at").and_then(Value::as_i64).ok_or("载荷缺 updated_at")?;
+    let deleted_ms = fields.get("deleted_at").and_then(Value::as_i64);
+    let updated_text = format_local_ts_ms(remote_ms);
+    let val = |k: &str| fields.get(k).cloned().unwrap_or(Value::Null);
+
+    if deleted_ms.is_some() {
+        conn.execute("DELETE FROM snippets WHERE sync_uid = ?1", params![uid])
+            .map_err(|e| e.to_string())?;
+        repo::tombstone_add(conn, "prompt", uid, deleted_ms.unwrap_or(remote_ms))
+            .map_err(|e| e.to_string())?;
+        return Ok(ApplyOutcome::Tombstoned);
+    }
+
+    let title = val("title").as_str().unwrap_or("").to_string();
+    let content = val("content").as_str().unwrap_or("").to_string();
+    // 标签在载荷里是字符串数组；手机端若传逗号分隔串也认（容错，不强制）
+    //
+    // ⚠️ 这里必须区分「载荷没这个键」和「载荷给了空数组」：
+    //   · 缺键 = 对端不掌握这个字段（旧版客户端 / 精简载荷）→ 保留本地值
+    //   · 空数组 = 用户真的把标签全删了 → 清空
+    // 旧实现统一 `_ => Vec::new()`，缺键时也把本地标签清空 —— 与 todo 的 tags /
+    // quadrant 那个 bug 同源的静默数据丢失（手机上改个标题，桌面辛苦打的标签就没了）。
+    let tags: Option<Vec<String>> = match fields.get("tags") {
+        Some(Value::Array(arr)) => Some(
+            arr.iter()
+                .filter_map(|t| {
+                    t.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| t.get("name").and_then(Value::as_str).map(str::to_owned))
+                })
+                .collect(),
+        ),
+        Some(Value::String(s)) => Some(
+            s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+        ),
+        _ => None,
+    };
+    // 缺键时沿用本地已存的标签串（等价于「这条 UPDATE 不动 tags 列」）
+    let tags_encoded: Option<String> = match &tags {
+        Some(v) => Some(v.join(",")),
+        None => None,
+    };
+    // is_pinned 同理：缺键 ≠ 取消置顶
+    let is_pinned: Option<i64> = fields.get("is_pinned").and_then(Value::as_bool).map(|b| b as i64);
+    let created_text = ts_text(val("created_at")).unwrap_or_else(|| updated_text.clone());
+
+    let existing: Option<i64> = conn
+        .query_row("SELECT id FROM snippets WHERE sync_uid = ?1", params![uid], |r| r.get(0))
+        .ok();
+
+    if let Some(id) = existing {
+        // COALESCE 让缺键的列保持原值：参数传 NULL 就等价于「不写这一列」。
+        // （tags / is_pinned 是 NOT NULL DEFAULT，COALESCE(NULL, 原值) 即可）
+        conn.execute(
+            "UPDATE snippets SET title=?1, content=?2,
+               tags=COALESCE(?3, tags), is_pinned=COALESCE(?4, is_pinned),
+               created_at=?5, updated_at=?6, sync_updated_at=?7
+             WHERE id=?8",
+            params![
+                title,
+                content,
+                tags_encoded,
+                is_pinned,
+                created_text,
+                updated_text,
+                remote_ms,
+                id,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(x) = payload.get("x") {
+            x_put(conn, "prompt", uid, x);
+        }
+        return Ok(ApplyOutcome::Updated);
+    }
+
+    // 存量去重：同标题同内容且尚未拿到 uid 的行视为同一条（首次同步前后各建过一份的场景）。
+    // 只认 sync_uid IS NULL 的行——已有 uid 的是另一条独立记录，不能吞并。
+    let twin: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM snippets
+              WHERE sync_uid IS NULL AND title = ?1 AND content = ?2
+              ORDER BY id LIMIT 1",
+            params![title, content],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(id) = twin {
+        conn.execute(
+            "UPDATE snippets SET sync_uid=?1, tags=COALESCE(?2, tags), is_pinned=COALESCE(?3, is_pinned),
+               created_at=?4, updated_at=?5, sync_updated_at=?6
+             WHERE id=?7",
+            params![
+                uid,
+                tags_encoded,
+                is_pinned,
+                created_text,
+                updated_text,
+                remote_ms,
+                id,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(x) = payload.get("x") {
+            x_put(conn, "prompt", uid, x);
+        }
+        return Ok(ApplyOutcome::Updated);
+    }
+
+    // 新建行没有「本地原值」可保留，缺键时落空标签 / 未置顶（这是唯一允许兜底的场景）
+    conn.execute(
+        "INSERT INTO snippets (title, content, tags, is_pinned, created_at, updated_at, sync_uid, sync_updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            title,
+            content,
+            tags_encoded.unwrap_or_default(),
+            is_pinned.unwrap_or(0),
+            created_text,
+            updated_text,
+            uid,
+            remote_ms,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(x) = payload.get("x") {
+        x_put(conn, "prompt", uid, x);
+    }
+    Ok(ApplyOutcome::Inserted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,9 +968,53 @@ mod tests {
         assert_eq!(round.title, "给花浇水 🌱");
         assert_eq!(round.repeat_mode, "once");
         assert_eq!(round.priority, todo.priority);
-        assert_eq!(crate::db::parse_local_ts_ms(&round.updated_at), crate::db::parse_local_ts_ms(&todo.updated_at));
+        // 载荷里的 updated_at 取的是**信封口径**（sync_updated_at），不是业务列
+        // updated_at —— 见 payload_updated_at 的注释。对端落库后两边都该是信封值。
+        let sent_ms = v["fields"]["updated_at"].as_i64().expect("载荷必须带 updated_at");
+        assert_eq!(
+            crate::db::parse_local_ts_ms(&round.updated_at),
+            Some(sent_ms),
+            "对端落库的 updated_at 必须等于载荷里的（信封）时间戳"
+        );
+        let local_env: i64 = conn
+            .query_row("SELECT sync_updated_at FROM todos WHERE id = ?1", params![todo.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sent_ms, local_env, "载荷时间戳必须与本地信封时间戳一致（不能分叉）");
         // 触发器被 guard 静默：应用远端不产生新的本地 outbox
         assert_eq!(repo::outbox_list(&fresh, 10).unwrap().len(), 0);
+    }
+
+    /// 回归：载荷的 updated_at 必须取信封值，而不是业务列 updated_at。
+    ///
+    /// 背景（2026-12-06 实测分叉 659ms）：只改本地专有列时（`mark_remind_fired`、
+    /// `resource::touch`），业务列 `updated_at` 不变但触发器推进了 `sync_updated_at`。
+    /// 旧实现让两者分叉：对端用信封值解密、却把载荷值当作新的 LWW 时间戳写库，
+    /// 同一份数据在两台设备上的时间戳从此不一致，多设备下会反复「谁更新」抖动。
+    #[test]
+    fn payload_timestamp_follows_envelope_not_business_column() {
+        let conn = db::init_in_memory().unwrap();
+        let r = crate::repo::resource::create(
+            &conn,
+            crate::models::ResourceKind::Web,
+            "站点",
+            "https://a.example",
+            None, None, None, None, None, None, None,
+        )
+        .unwrap();
+        // touch 只写 last_launched_at，不碰 updated_at；触发器会把 sync_updated_at 推进
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        crate::repo::resource::touch(&conn, r.id).unwrap();
+
+        let row = crate::repo::resource::get(&conn, r.id).unwrap();
+        let payload: Value = serde_json::from_str(&bookmark_payload(&conn, &row)).unwrap();
+        let payload_ms = payload["fields"]["updated_at"].as_i64().unwrap();
+        let envelope_ms: i64 = conn
+            .query_row("SELECT sync_updated_at FROM resources WHERE id = ?1", params![r.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            payload_ms, envelope_ms,
+            "载荷时间戳必须跟随信封（sync_updated_at），否则两端 LWW 判定会分叉"
+        );
     }
 
     #[test]
@@ -619,6 +1132,527 @@ mod tests {
         repo::apply_end(&fresh).unwrap();
         let count: i64 = fresh.query_row("SELECT COUNT(*) FROM note_tags", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 2, "更新路径要按载荷重写标签");
+    }
+
+    /// 守卫：不含 quadrant 键的载荷**不得**改动本地四象限归置。
+    /// 小程序端没有这个字段（它用 x.important），手机碰一次待办就 reset 是静默数据丢失。
+    #[test]
+    fn apply_todo_without_quadrant_keeps_local_value() {
+        let conn = db::init_in_memory().unwrap();
+        crate::repo::todo::create(&conn, "重要紧急的事", None, None).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let todo = crate::repo::todo::list(&conn).unwrap().remove(0);
+        // 本地设为「重要 · 紧急」
+        conn.execute("UPDATE todos SET quadrant = 1 WHERE id = ?1", params![todo.id]).unwrap();
+
+        let payload: Value = serde_json::from_str(&todo_payload(&conn, &todo)).unwrap();
+        // 模拟小程序载荷：删掉 quadrant 键，更新时间推进
+        let mut from_phone = payload.clone();
+        from_phone["fields"].as_object_mut().unwrap().remove("quadrant");
+        from_phone["fields"]["title"] = json!("手机改过标题");
+        from_phone["fields"]["updated_at"] = json!(payload["fields"]["updated_at"].as_i64().unwrap() + 1000);
+
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_todo(&conn, &from_phone).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+
+        let after = crate::repo::todo::get(&conn, todo.id).unwrap();
+        assert_eq!(after.title, "手机改过标题", "其它字段照常更新");
+        assert_eq!(after.quadrant, 1, "缺 quadrant 键时四象限必须原样保留，不能被重置成 4");
+    }
+
+    /// 反向守卫：载荷带 quadrant 时必须采纳（否则桌面之间的改动同步不了）
+    #[test]
+    fn apply_todo_with_quadrant_adopts_it() {
+        let conn = db::init_in_memory().unwrap();
+        crate::repo::todo::create(&conn, "任务", None, None).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let todo = crate::repo::todo::list(&conn).unwrap().remove(0);
+        let payload: Value = serde_json::from_str(&todo_payload(&conn, &todo)).unwrap();
+        let mut from_desktop = payload.clone();
+        from_desktop["fields"]["quadrant"] = json!(3);
+        from_desktop["fields"]["updated_at"] = json!(payload["fields"]["updated_at"].as_i64().unwrap() + 1000);
+
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_todo(&conn, &from_desktop).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+        assert_eq!(crate::repo::todo::get(&conn, todo.id).unwrap().quadrant, 3);
+    }
+
+    /// 提示词往返：标签/置顶跟着走，复制统计**不得**跟着走
+    #[test]
+    fn prompt_payload_apply_roundtrip() {
+        let conn = db::init_in_memory().unwrap();
+        let created = crate::repo::snippet::create(
+            &conn,
+            "翻译助手",
+            "把下面内容翻译成英文",
+            &["写作".to_string(), "翻译".to_string()],
+        )
+        .unwrap();
+        crate::repo::snippet::toggle_pin(&conn, created.id).unwrap();
+        crate::repo::snippet::record_copy(&conn, created.id).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let prompt = crate::repo::snippet::get(&conn, created.id).unwrap();
+
+        let payload: Value = serde_json::from_str(&prompt_payload(&conn, &prompt)).unwrap();
+        assert_eq!(payload["kind"], "prompt");
+        assert_eq!(payload["fields"]["title"], "翻译助手");
+        assert_eq!(payload["fields"]["tags"][1], "翻译");
+        assert_eq!(payload["fields"]["is_pinned"], true);
+        // 本机使用统计不进载荷（否则会把一台机器的复制次数广播出去）
+        assert!(payload["fields"].get("copy_count").is_none(), "复制次数不得同步");
+        assert!(payload["fields"].get("last_copied_at").is_none(), "最后复制时间不得同步");
+
+        // 对端应用
+        let fresh = db::init_in_memory().unwrap();
+        repo::apply_begin(&fresh).unwrap();
+        assert_eq!(apply_prompt(&fresh, &payload).unwrap(), ApplyOutcome::Inserted);
+        repo::apply_end(&fresh).unwrap();
+        let got = crate::repo::snippet::list(&fresh).unwrap().remove(0);
+        assert_eq!(got.title, "翻译助手");
+        assert_eq!(got.tags, vec!["写作".to_string(), "翻译".to_string()]);
+        assert!(got.is_pinned);
+        assert_eq!(got.copy_count, 0, "对端复制次数从 0 起算，不继承来源设备");
+
+        // 远端墓碑
+        let mut tomb = payload.clone();
+        tomb["fields"]["deleted_at"] = json!(1_730_000_999_999i64);
+        repo::apply_begin(&fresh).unwrap();
+        assert_eq!(apply_prompt(&fresh, &tomb).unwrap(), ApplyOutcome::Tombstoned);
+        repo::apply_end(&fresh).unwrap();
+        assert!(crate::repo::snippet::list(&fresh).unwrap().is_empty(), "墓碑必须删除提示词");
+    }
+
+    /// 守卫：载荷**不带 tags / is_pinned 键**时不得改动本地值（缺键 ≠ 清空）。
+    ///
+    /// 回归背景（2026-12-06）：`apply_prompt` 旧实现用 `unwrap_or(false)` / 空数组兜底，
+    /// 手机推一条精简载荷上来（只带 title/content/updated_at）就把桌面辛苦打的标签、
+    /// 置顶状态全抹掉。与 todo 的 quadrant / tags 那个 bug 同源。
+    #[test]
+    fn apply_prompt_without_tags_or_pinned_keys_keeps_local() {
+        let conn = db::init_in_memory().unwrap();
+        let made = crate::repo::snippet::create(&conn, "提示词", "原文", &["工作".to_string()]).unwrap();
+        crate::repo::snippet::toggle_pin(&conn, made.id).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let uid: String = conn
+            .query_row("SELECT sync_uid FROM snippets WHERE id = ?1", params![made.id], |r| r.get(0))
+            .unwrap();
+
+        // 精简载荷：没有 tags、没有 is_pinned
+        let payload = json!({
+            "v": 1, "kind": "prompt", "uid": uid,
+            "fields": {
+                "title": "提示词",
+                "content": "手机改过的正文",
+                "updated_at": 2_000_000_000_000i64,
+            },
+            "x": {},
+        });
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_prompt(&conn, &payload).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+
+        let got = crate::repo::snippet::get(&conn, made.id).unwrap();
+        assert_eq!(got.content, "手机改过的正文", "正文照常更新");
+        assert_eq!(got.tags, vec!["工作".to_string()], "缺 tags 键不得清空本地标签");
+        assert!(got.is_pinned, "缺 is_pinned 键不得取消本地置顶");
+    }
+
+    /// 反向守卫：显式给空数组 / false 时必须生效（用户真的清空了）
+    #[test]
+    fn apply_prompt_with_explicit_empty_values_clears_local() {
+        let conn = db::init_in_memory().unwrap();
+        let made = crate::repo::snippet::create(&conn, "提示词", "原文", &["工作".to_string()]).unwrap();
+        crate::repo::snippet::toggle_pin(&conn, made.id).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let uid: String = conn
+            .query_row("SELECT sync_uid FROM snippets WHERE id = ?1", params![made.id], |r| r.get(0))
+            .unwrap();
+
+        let payload = json!({
+            "v": 1, "kind": "prompt", "uid": uid,
+            "fields": {
+                "title": "提示词",
+                "content": "原文",
+                "tags": [],
+                "is_pinned": false,
+                "updated_at": 2_000_000_000_000i64,
+            },
+            "x": {},
+        });
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_prompt(&conn, &payload).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+
+        let got = crate::repo::snippet::get(&conn, made.id).unwrap();
+        assert!(got.tags.is_empty(), "显式空数组必须清空标签");
+        assert!(!got.is_pinned, "显式 false 必须取消置顶");
+    }
+
+    /// 守卫：书签载荷缺 category / description 键时不得抹掉本地值。
+    /// 手机端只改书签名字时推上来的就是这种精简载荷。
+    #[test]
+    fn apply_bookmark_without_category_or_description_keeps_local() {
+        let conn = db::init_in_memory().unwrap();
+        let r = crate::repo::resource::create(
+            &conn, crate::models::ResourceKind::Web, "GitHub", "https://github.com",
+            Some("开发"), None, None, None, None, None, None,
+        )
+        .unwrap();
+        // 说明字段走 SQL 补（create 的 description 参数位在上面已给 None）
+        conn.execute("UPDATE resources SET description = '代码托管' WHERE id = ?1", params![r.id]).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let uid: String = conn
+            .query_row("SELECT sync_uid FROM resources WHERE id = ?1", params![r.id], |r| r.get(0))
+            .unwrap();
+
+        let payload = json!({
+            "v": 1, "kind": "bookmark", "uid": uid,
+            "fields": { "name": "GitHub 改名", "url": "https://github.com",
+                        "updated_at": 2_000_000_000_000i64 },
+            "x": {},
+        });
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_bookmark(&conn, &payload).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+
+        let got = crate::repo::resource::get(&conn, r.id).unwrap();
+        assert_eq!(got.name, "GitHub 改名", "名字照常更新");
+        assert_eq!(got.category.as_deref(), Some("开发"), "缺 category 键不得抹掉分类");
+        assert_eq!(got.description.as_deref(), Some("代码托管"), "缺 description 键不得抹掉说明");
+    }
+
+    /// 反向守卫：显式 null 表示「清空」，必须落地
+    #[test]
+    fn apply_bookmark_with_explicit_null_clears_category() {
+        let conn = db::init_in_memory().unwrap();
+        let r = crate::repo::resource::create(
+            &conn, crate::models::ResourceKind::Web, "站点", "https://a.example",
+            Some("开发"), None, None, None, None, None, None,
+        )
+        .unwrap();
+        conn.execute("UPDATE resources SET description = '说明' WHERE id = ?1", params![r.id]).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let uid: String = conn
+            .query_row("SELECT sync_uid FROM resources WHERE id = ?1", params![r.id], |r| r.get(0))
+            .unwrap();
+
+        let payload = json!({
+            "v": 1, "kind": "bookmark", "uid": uid,
+            "fields": { "name": "站点", "url": "https://a.example", "category": null,
+                        "description": null, "updated_at": 2_000_000_000_000i64 },
+            "x": {},
+        });
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_bookmark(&conn, &payload).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+
+        let got = crate::repo::resource::get(&conn, r.id).unwrap();
+        assert_eq!(got.category, None, "显式 null 必须清空分类");
+        assert_eq!(got.description, None, "显式 null 必须清空说明");
+    }
+
+    /// 入站书签的小类必须在 resource_subcategories 里补建一行，
+    /// 否则速达页的小类 chip 里筛不到它（chip 是按这张表渲染的）。
+    #[test]
+    fn apply_bookmark_creates_missing_web_subcategory() {
+        let conn = db::init_in_memory().unwrap();
+        let before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM resource_subcategories WHERE kind = 'web'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, 0, "前置条件：网页大类一开始没有小类");
+
+        let payload = json!({
+            "v": 1, "kind": "bookmark", "uid": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "fields": { "name": "MDN", "url": "https://developer.mozilla.org",
+                        "category": "前端文档", "updated_at": 2_000_000_000_000i64 },
+            "x": {},
+        });
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_bookmark(&conn, &payload).unwrap(), ApplyOutcome::Inserted);
+        repo::apply_end(&conn).unwrap();
+
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM resource_subcategories WHERE kind = 'web' AND name = '前端文档'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1, "入站书签的分类必须补建到小类表，否则 chip 里筛不出来");
+
+        // 重复应用同一条不该产生重复小类
+        let mut again = payload.clone();
+        again["fields"]["updated_at"] = json!(2_000_000_001_000i64);
+        repo::apply_begin(&conn).unwrap();
+        let _ = apply_bookmark(&conn, &again);
+        repo::apply_end(&conn).unwrap();
+        let dup: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM resource_subcategories WHERE kind = 'web' AND name = '前端文档'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dup, 1, "补建必须幂等");
+    }
+
+    /// 存量去重：手机与桌面各建过同标题同内容的提示词，同步后不该变成两条
+    #[test]
+    fn apply_prompt_dedupes_existing_twin_without_uid() {
+        let conn = db::init_in_memory().unwrap();
+        let made = crate::repo::snippet::create(&conn, "同一条", "同样的内容", &[]).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let payload: Value = serde_json::from_str(&prompt_payload(&conn, &crate::repo::snippet::get(&conn, made.id).unwrap())).unwrap();
+
+        let fresh = db::init_in_memory().unwrap();
+        // 对端先有一条同标题同内容的本地行（还没有 sync_uid）
+        let twin = crate::repo::snippet::create(&fresh, "同一条", "同样的内容", &[]).unwrap();
+        repo::apply_begin(&fresh).unwrap();
+        assert_eq!(apply_prompt(&fresh, &payload).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&fresh).unwrap();
+
+        let all = crate::repo::snippet::list(&fresh).unwrap();
+        assert_eq!(all.len(), 1, "同标题同内容应合并成一条，而不是新增重复项");
+        assert_eq!(all[0].id, twin.id, "沿用本地那一条");
+        let uid: Option<String> = fresh
+            .query_row("SELECT sync_uid FROM snippets WHERE id = ?1", params![twin.id], |r| r.get(0))
+            .unwrap();
+        assert!(uid.is_some(), "存量行被补上 uid 后应视为已同步");
+    }
+
+    /// 去重的**边界**：已有 sync_uid 的本地行不得被同标题同内容的远端载荷吞并。
+    ///
+    /// 这条是刻意保留的保守语义，不是遗漏：
+    /// - 合并只在「本地这行还没拿到 uid」的窄窗口内发生（用户刚建完、还没推送，
+    ///   此刻对端推来同内容的行——大概率是同一条数据的两份出身）。
+    /// - 一旦本地行已有 uid，它就是一条**独立登记过的记录**。此时按标题+内容合并
+    ///   会静默吞掉用户故意建的两条同名提示词（例如「翻译」这条模板针对不同场景
+    ///   建了两份、内容恰好一样），那是新的数据丢失。
+    /// 代价是：两台机器在同步开启前各建过一份同内容提示词，首次同步后会各留一条。
+    /// 这是权衡后的接受值——用户能看见两条重复并手动删一条，但看不见被吞掉的那条。
+    #[test]
+    fn apply_prompt_does_not_merge_rows_that_already_have_uid() {
+        let conn = db::init_in_memory().unwrap();
+        let made = crate::repo::snippet::create(&conn, "同一条", "同样的内容", &[]).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let payload: Value =
+            serde_json::from_str(&prompt_payload(&conn, &crate::repo::snippet::get(&conn, made.id).unwrap()))
+                .unwrap();
+
+        let fresh = db::init_in_memory().unwrap();
+        // 对端有一条同标题同内容的行，但**已经有 uid**（= 已独立登记过的记录）
+        crate::repo::snippet::create(&fresh, "同一条", "同样的内容", &[]).unwrap();
+        repo::ensure_uids(&fresh).unwrap();
+        repo::apply_begin(&fresh).unwrap();
+        assert_eq!(apply_prompt(&fresh, &payload).unwrap(), ApplyOutcome::Inserted);
+        repo::apply_end(&fresh).unwrap();
+
+        assert_eq!(
+            crate::repo::snippet::list(&fresh).unwrap().len(),
+            2,
+            "已有 uid 的行是独立记录，不得被同标题同内容的远端载荷吞并"
+        );
+    }
+
+    /// 书签往返：只带 name/url/category/description + 时间；
+    /// **敏感备注（remark）与图标绝不上云**
+    #[test]
+    fn bookmark_payload_roundtrip_and_excludes_remark() {
+        let conn = db::init_in_memory().unwrap();
+        let r = crate::repo::resource::create(
+            &conn,
+            crate::models::ResourceKind::Web,
+            "GitHub",
+            "https://github.com",
+            Some("开发"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        // 写入敏感备注（DPAPI 加密落盘），确认它不会出现在载荷里
+        conn.execute(
+            "UPDATE resources SET remark = 'dp1:encrypted_secret', description = '代码托管' WHERE id = ?1",
+            params![r.id],
+        )
+        .unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let row = crate::repo::resource::list_all(&conn).unwrap().remove(0);
+
+        let payload: Value = serde_json::from_str(&bookmark_payload(&conn, &row)).unwrap();
+        assert_eq!(payload["kind"], "bookmark");
+        assert_eq!(payload["fields"]["name"], "GitHub");
+        assert_eq!(payload["fields"]["url"], "https://github.com");
+        assert_eq!(payload["fields"]["category"], "开发");
+        assert_eq!(payload["fields"]["description"], "代码托管");
+        // 敏感 / 本机字段一律不出现
+        for k in ["remark", "icon", "args", "sort_order", "zone_id", "last_launched_at"] {
+            assert!(
+                payload["fields"].get(k).is_none(),
+                "书签载荷不得包含 {k}（本机字段或敏感备注）"
+            );
+        }
+
+        // 对端应用
+        let fresh = db::init_in_memory().unwrap();
+        repo::apply_begin(&fresh).unwrap();
+        assert_eq!(apply_bookmark(&fresh, &payload).unwrap(), ApplyOutcome::Inserted);
+        repo::apply_end(&fresh).unwrap();
+        let got = crate::repo::resource::list_all(&fresh).unwrap().remove(0);
+        assert_eq!(got.name, "GitHub");
+        assert_eq!(got.target, "https://github.com");
+        assert!(matches!(got.kind, crate::models::ResourceKind::Web));
+        assert_eq!(got.category.as_deref(), Some("开发"));
+    }
+
+    /// 空网址载荷必须被拒（否则小程序会出现点不动的书签）
+    #[test]
+    fn apply_bookmark_rejects_empty_url() {
+        let conn = db::init_in_memory().unwrap();
+        let payload = json!({
+            "v": 1, "kind": "bookmark", "uid": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "fields": { "name": "坏数据", "url": "", "updated_at": 1730000000000i64 },
+            "x": {},
+        });
+        assert!(apply_bookmark(&conn, &payload).is_err(), "空 url 必须拒收");
+    }
+
+    /// 只有 kind=web 的行产生 bookmark 同步事件；app/file 不参与
+    #[test]
+    fn only_web_resources_enter_sync_outbox() {
+        let conn = db::init_in_memory().unwrap();
+        for (kind, name, target) in [
+            (crate::models::ResourceKind::Web, "网页", "https://example.com"),
+            (crate::models::ResourceKind::App, "程序", "C:/app.exe"),
+            (crate::models::ResourceKind::File, "文件", "C:/doc.txt"),
+        ] {
+            crate::repo::resource::create(
+                &conn, kind, name, target, None, None, None, None, None, None, None,
+            )
+            .unwrap();
+        }
+
+        let entities: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT entity, op FROM sync_outbox ORDER BY rowid_ref")
+                .unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        assert_eq!(entities.len(), 1, "只有网页资源该进 outbox，实际: {entities:?}");
+        assert_eq!(entities[0].0, "bookmark");
+        assert_eq!(entities[0].1, "upsert");
+    }
+
+    /// 网页改成程序（web → app）要发墓碑：语义上这个书签没了
+    #[test]
+    fn converting_web_to_app_emits_tombstone() {
+        let conn = db::init_in_memory().unwrap();
+        let r = crate::repo::resource::create(
+            &conn,
+            crate::models::ResourceKind::Web,
+            "先当书签",
+            "https://example.com",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        conn.execute("DELETE FROM sync_outbox", []).unwrap();
+
+        conn.execute("UPDATE resources SET kind = 'app' WHERE id = ?1", params![r.id]).unwrap();
+
+        let ops: Vec<(String, Option<String>)> = {
+            let mut stmt = conn
+                .prepare("SELECT op, uid FROM sync_outbox WHERE entity = 'bookmark'")
+                .unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        assert_eq!(ops.len(), 1, "web→app 必须产生一条 sync_outbox 记录");
+        assert_eq!(ops[0].0, "delete", "必须是墓碑而不是 upsert");
+        assert!(ops[0].1.is_some(), "墓碑要带 uid（否则推不出去）");
+    }
+
+    /// 守卫：载荷**不带 tags 键**时不得改动本地待办标签。
+    /// 场景：手机端某条待办没有标签 → 推上来 fields 里没有 tags（或为空）→
+    /// 旧实现无条件 DELETE 再重建，把桌面上已有标签清空。这是静默数据丢失。
+    #[test]
+    fn apply_todo_without_tags_key_keeps_local_tags() {
+        let conn = db::init_in_memory().unwrap();
+        crate::repo::todo::create(&conn, "有标签的待办", None, None).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let todo = crate::repo::todo::list(&conn).unwrap().remove(0);
+        // 桌面打两个标签
+        let work = crate::repo::todo_tag::create(&conn, "工作", "#5b5cf3").unwrap();
+        let life = crate::repo::todo_tag::create(&conn, "生活", "#f6b515").unwrap();
+        crate::repo::todo_tag::set_todo_tags(&conn, todo.id, &[work.id, life.id]).unwrap();
+        let before = todo_tag_names(&conn, todo.id);
+        assert_eq!(before.len(), 2, "前置条件：桌面已有 2 个标签");
+
+        // 模拟手机端载荷：整条都在，就是没有 tags 键
+        let payload: Value = serde_json::from_str(&todo_payload(&conn, &todo)).unwrap();
+        let mut from_phone = payload.clone();
+        from_phone["fields"].as_object_mut().unwrap().remove("tags");
+        from_phone["fields"]["title"] = json!("手机改过标题");
+        from_phone["fields"]["updated_at"] =
+            json!(payload["fields"]["updated_at"].as_i64().unwrap() + 1000);
+
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_todo(&conn, &from_phone).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+
+        let after = todo_tag_names(&conn, todo.id);
+        assert_eq!(after.len(), 2, "缺 tags 键时本地标签必须原样保留，实际: {after:?}");
+        assert_eq!(crate::repo::todo::get(&conn, todo.id).unwrap().title, "手机改过标题");
+    }
+
+    /// 反向守卫：载荷显式带空标签数组时**必须**清空（用户真的把标签删了）
+    #[test]
+    fn apply_todo_with_explicit_empty_tags_clears_local_tags() {
+        let conn = db::init_in_memory().unwrap();
+        crate::repo::todo::create(&conn, "待办", None, None).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let todo = crate::repo::todo::list(&conn).unwrap().remove(0);
+        let tag = crate::repo::todo_tag::create(&conn, "旧标签", "#999999").unwrap();
+        crate::repo::todo_tag::set_todo_tags(&conn, todo.id, &[tag.id]).unwrap();
+
+        let payload: Value = serde_json::from_str(&todo_payload(&conn, &todo)).unwrap();
+        let mut from_phone = payload.clone();
+        from_phone["fields"]["tags"] = json!([]); // 显式空数组 = 用户清空了标签
+        from_phone["fields"]["updated_at"] =
+            json!(payload["fields"]["updated_at"].as_i64().unwrap() + 1000);
+
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_todo(&conn, &from_phone).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+        assert!(
+            todo_tag_names(&conn, todo.id).is_empty(),
+            "显式空数组必须清空标签（与「缺键」区分开）"
+        );
+    }
+
+    /// 某条待办当前挂的标签名（按名排序，便于断言）
+    fn todo_tag_names(conn: &Connection, todo_id: i64) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.name FROM todo_tags t
+                   JOIN todo_tag_links l ON l.tag_id = t.id
+                  WHERE l.todo_id = ?1 ORDER BY t.name",
+            )
+            .unwrap();
+        let rows = stmt.query_map(params![todo_id], |r| r.get::<_, String>(0)).unwrap();
+        rows.filter_map(|r| r.ok()).collect()
     }
 
     fn note_updated_ms(payload: &Value) -> i64 {

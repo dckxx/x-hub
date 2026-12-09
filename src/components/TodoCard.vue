@@ -6,7 +6,7 @@ import type { Todo } from '../api/tauri'
 import { parseTodoItems } from '../utils/todoParse'
 import { useTodoChildren } from '../composables/useTodoChildren'
 import { useTodoDrag } from '../composables/useTodoDrag'
-import { useTodoRestore } from '../composables/useTodoRestore'
+import { useTodoRestore, todoAttachmentSnapshot } from '../composables/useTodoRestore'
 import TodoRow from './TodoRow.vue'
 import ConfirmDialog from './ConfirmDialog.vue'
 import AppSelect from './AppSelect.vue'
@@ -137,14 +137,16 @@ const restoreTodo = useTodoRestore()
 
 async function removeTodo(t: Todo) {
   const kids = store.state.todos.filter((x) => x.parent_id === t.id)
-  // 标签关联是 ON DELETE CASCADE，删除后查不回来 → 删前先抓快照
+  // 标签关联是 ON DELETE CASCADE，删除后查不回来 → 删前先抓快照；
+  // 附件目录同样会随删除移入 .trash，快照一并删前抓（Q18 定案的撤销恢复口径）
   const tagIds = store.todoTagIds(t.id)
+  const attachmentSnap = todoAttachmentSnapshot(store, [t.id, ...kids.map((k) => k.id)])
   await store.deleteTodo(t.id)
   showToast(
     kids.length ? `已删除「${t.title}」及 ${kids.length} 条子待办` : `已删除「${t.title}」`,
     {
       label: '撤销',
-      onClick: () => void restoreTodo(t, kids, tagIds).catch(() => showToast('恢复失败，请重试')),
+      onClick: () => void restoreTodo(t, kids, tagIds, attachmentSnap).catch(() => showToast('恢复失败，请重试')),
     },
   )
 }
@@ -436,7 +438,7 @@ watch(
         aria-label="添加待办"
         @keydown.enter="onAddKeydown"
       ></textarea>
-      <p class="todo-input-hint">回车：新建待办　·　粘贴序号列表（1. 2. 3.）可拆成多条</p>
+      <p class="todo-input-hint">回车：新建待办　·　粘贴序号列表（1. 2. 3.）可拆成多条　·　双击已有待办可编辑</p>
     </div>
 
     <!-- 标签筛选行：与待办视图同语言（chips + 未完成计数），点标签即查待办。

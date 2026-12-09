@@ -106,6 +106,10 @@ pub struct AppConfig {
     pub workbench_rounded: bool,
     /// 侧边栏展开/收缩功能开关（默认关闭）
     pub sidebar_toggle: bool,
+    /// 侧边栏展开态宽度（px，200–360，默认 220）。
+    /// 只影响展开态；收起态恒为 56px。前端写 saveConfig，Rust 只存不解释
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f64,
     pub window: WindowState,
     pub global_shortcut: String,
     /// 主页面「中上区块」显示内容：
@@ -498,6 +502,11 @@ fn default_wallpaper_veil() -> f64 {
     0.3
 }
 
+/// 侧边栏展开态默认宽度（px）：与旧版硬编码的 220px 一致，老配置升级后观感不变
+fn default_sidebar_width() -> f64 {
+    220.0
+}
+
 fn default_quote_source() -> String {
     "online".to_string()
 }
@@ -583,6 +592,7 @@ impl Default for AppConfig {
             glass_opacity: 1.0,
             workbench_rounded: true,
             sidebar_toggle: false,
+            sidebar_width: default_sidebar_width(),
             window: WindowState::default(),
             global_shortcut: crate::shortcut::DEFAULT_TOGGLE_SHORTCUT.to_string(),
             dashboard_mid_content: "countdown".to_string(),
@@ -898,6 +908,8 @@ mod tests {
         assert_eq!(c.theme_preset, "indigo");
         assert!(c.accent_color.is_none());
         assert!(!c.sidebar_toggle);
+        // 侧栏宽度默认 220（与旧版硬编码一致，升级后观感不变）
+        assert_eq!(c.sidebar_width, 220.0);
         assert_eq!(c.window.width, 1400.0);
         assert!(!c.window.always_on_top);
         assert_eq!(c.global_shortcut, crate::shortcut::DEFAULT_TOGGLE_SHORTCUT);
@@ -935,6 +947,7 @@ mod tests {
         config.theme_preset = "midnight".to_string();
         config.accent_color = Some("#8b8bff".to_string());
         config.sidebar_toggle = true;
+        config.sidebar_width = 288.0;
         config.window.width = 1280.0;
         config.window.x = Some(100.0);
         config.window.always_on_top = true;
@@ -948,6 +961,7 @@ mod tests {
         assert_eq!(loaded.theme_preset, "midnight");
         assert_eq!(loaded.accent_color.as_deref(), Some("#8b8bff"));
         assert!(loaded.sidebar_toggle);
+        assert_eq!(loaded.sidebar_width, 288.0);
         assert_eq!(loaded.window.width, 1280.0);
         assert_eq!(loaded.window.x, Some(100.0));
         assert!(loaded.window.always_on_top);
@@ -969,6 +983,23 @@ mod tests {
         let path = dir.path().join("nonexistent.json");
         let loaded = load_from(&path);
         assert_eq!(loaded.theme_mode, "light");
+    }
+
+    #[test]
+    fn old_config_without_sidebar_width_falls_back_to_220() {
+        // 老 app.json 没有 sidebar_width 字段：必须靠 serde 字段级 default 回落到 220，
+        // 而不是 0（0 会让展开态侧栏宽 0、内容区错位）
+        let old_json = serde_json::json!({
+            "theme_mode": "light",
+            "sidebar_toggle": true,
+            "window": { "width": 1400.0, "height": 900.0, "x": null, "y": null, "always_on_top": false }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.json");
+        std::fs::write(&path, old_json.to_string()).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.sidebar_width, 220.0);
+        assert!(loaded.sidebar_toggle);
     }
 
     #[test]

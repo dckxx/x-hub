@@ -132,16 +132,24 @@ async function syncNow() {
       )
     } else if (rejected > 0) {
       // 服务端按条拒收（多半是单条数据超过上限）：其余条目照常同步成功，
-      // 但要让用户知道有几条没上去，而不是看着「同步完成」以为全都好了
+      // 但要让用户知道有几条没上去，而不是看着「同步完成」以为全都好了。
+      // ⚠️ 这些条目已被清出 outbox，**不会自动重试**——对用户而言等同于永久丢失，
+      // 所以措辞必须说清后果与补救方式，不能只报个数字。
       showToast(
-        `已同步，但有 ${rejected} 条被服务端拒收（多为单条内容过大）` +
-          `——收到 ${r.applied} 条，推送 ${r.pushed} 条`,
+        `已同步，但 ${rejected} 条太大未能上传（不会自动重试，其它设备看不到它们）` +
+          `——请拆分或精简这些内容后重新编辑保存，即可再次同步`,
       )
     } else {
+      // 图片张数只在真有时才提，避免「同步完成：收到 0 条，推送 0 条（图片 0 张）」的噪音
+      const dl = r.assetsDownloaded ?? 0;
+      const ul = r.assets ?? 0;
+      const imgNote = dl + ul > 0 ? `（图片 ↓${dl} ↑${ul}）` : '';
       showToast(
         r.applied + r.pushed > 0
-          ? `同步完成：收到 ${r.applied} 条，推送 ${r.pushed} 条`
-          : '已是最新',
+          ? `同步完成：收到 ${r.applied} 条，推送 ${r.pushed} 条${imgNote}`
+          : dl + ul > 0
+            ? `图片已同步：下载 ${dl} 张，上传 ${ul} 张`
+            : '已是最新',
       )
     }
     await loadStatus();
@@ -149,6 +157,46 @@ async function syncNow() {
     showToast(`同步失败：${String(e)}`);
   } finally {
     syncing.value = false;
+  }
+}
+
+// ---- 换口令（全量重加密轮换）----
+const rotateOpen = ref(false)
+const rotating = ref(false)
+const newPassphrase = ref('')
+const newPassphrase2 = ref('')
+
+function cancelRotate() {
+  rotateOpen.value = false
+  newPassphrase.value = ''
+  newPassphrase2.value = ''
+}
+
+async function changePassphrase() {
+  if (rotating.value) return
+  const pw = newPassphrase.value.trim()
+  if (pw.length < 8) {
+    showToast('新口令至少 8 位')
+    return
+  }
+  if (newPassphrase.value !== newPassphrase2.value) {
+    showToast('两次输入的新口令不一致')
+    return
+  }
+  rotating.value = true
+  try {
+    const r = await tauriApi.syncChangePassphrase(newPassphrase.value)
+    showToast(
+      `口令已更换（密钥版本 ${r.keyVersion}，重加密 ${r.reencrypted} 条）——` +
+        '其它设备需要重新输入新口令才能继续同步',
+    )
+    cancelRotate()
+    await loadStatus()
+  } catch (e) {
+    // 失败时后端保证「空间未被改动」，把这点明确告诉用户，避免恐慌
+    showToast(`换口令失败：${String(e)}`)
+  } finally {
+    rotating.value = false
   }
 }
 
@@ -463,9 +511,62 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <!-- 换口令：默认收起，避免误触。展开后是「新口令 + 确认」两栏，
+           与首次设置口令同一套校验（≥8 位、两次一致）。 -->
+      <div class="sync-rotate">
+        <button
+          v-if="!rotateOpen"
+          class="sync-link-btn"
+          type="button"
+          :disabled="rotating"
+          @click="rotateOpen = true"
+        >
+          更换同步口令
+        </button>
+        <div v-else class="sync-enable">
+          <p class="sync-hint warn">
+            换口令会把云端全部密文用新口令重新加密重传（数据量越大越慢）。
+            中途失败不会改动任何数据；成功后其它设备需要重新输入新口令才能继续同步。
+          </p>
+          <div class="sync-field">
+            <input
+              v-model="newPassphrase"
+              class="sync-input"
+              type="password"
+              autocomplete="new-password"
+              placeholder="新同步口令（至少 8 位）"
+              :disabled="rotating"
+            />
+          </div>
+          <div class="sync-field">
+            <input
+              v-model="newPassphrase2"
+              class="sync-input"
+              type="password"
+              autocomplete="new-password"
+              placeholder="再输一次确认"
+              :disabled="rotating"
+            />
+          </div>
+          <div class="sync-actions">
+            <button
+              class="btn btn-primary"
+              type="button"
+              :disabled="rotating || newPassphrase.trim().length < 8 || newPassphrase !== newPassphrase2"
+              @click="changePassphrase"
+            >
+              {{ rotating ? '正在重加密…' : '确认更换' }}
+            </button>
+            <button class="btn" type="button" :disabled="rotating" @click="cancelRotate">
+              取消
+            </button>
+          </div>
+        </div>
+      </div>
+
       <p class="settings-foot sync-foot">
         <Lock :size="12" :stroke-width="2" class="settings-lock" aria-hidden="true" />
-        端到端加密：口令与密钥只存在于你的设备上；换口令需全量重加密重传（当前版本暂不支持更换）
+        端到端加密：口令与密钥只存在于你的设备上，服务端只存密文
       </p>
     </template>
   </section>

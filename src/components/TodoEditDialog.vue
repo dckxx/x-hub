@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { computed, inject, ref, toRef, watch } from 'vue'
-import { Plus, Trash2, X } from 'lucide-vue-next'
+import { computed, inject, onBeforeUnmount, ref, toRef, watch } from 'vue'
+import { ExternalLink, ImagePlus, Link2, Paperclip, Plus, Trash2, X } from 'lucide-vue-next'
+import { open } from '@tauri-apps/plugin-dialog'
+import { convertFileSrc } from '@tauri-apps/api/core'
 import { useStore } from '../stores/workbench'
 import { useFocusTrap } from '../composables/useFocusTrap'
-import type { RepeatEndMode, RepeatMode, RepeatUnit, Todo } from '../api/tauri'
+import { tauriApi } from '../api/tauri'
+import type { RepeatEndMode, RepeatMode, RepeatUnit, Todo, TodoAttachment } from '../api/tauri'
 import { addDays, nextMonday, repeatEndLabel, repeatLabel } from '../utils/todoSchedule'
 import TodoDateTimeField from './TodoDateTimeField.vue'
 import AppSelect, { type AppSelectOption } from './AppSelect.vue'
@@ -188,6 +191,7 @@ watch(
     notifyMode.value = normalizeNotifyMode(t?.remind_notify_mode)
     duePresets.value = buildDuePresets()
     newTagName.value = ''
+    resetPending()
   },
 )
 
@@ -274,24 +278,53 @@ async function save() {
       const created = await store.createTodo(name)
       id = created.id
     } else {
-      await store.updateTodo(id, name, props.todo?.priority ?? 0)
+      await store.updateTodo(id, name)
     }
     await store.setTodoDescription(id, description.value)
     await store.setTodoPinned(id, pinned.value)
     await store.setTodoTags(id, [...tagIds.value])
-    await store.setTodoRepeat(id, {
-      mode: repeatMode.value,
-      every: repeatMode.value === 'custom' ? repeatEvery.value : null,
-      unit: repeatMode.value === 'custom' ? repeatUnit.value : null,
-      weekdays: weekdaysForSave(),
-      month_day: repeatMode.value === 'monthly' && monthNthMode.value === 'day' ? monthDay.value : null,
-      month_nth: repeatMode.value === 'monthly' && monthNthMode.value === 'nth' ? monthNth.value : null,
-      end_mode: endMode.value === 'never' ? null : endMode.value,
-      end_at: endMode.value === 'until' ? endAtMs.value : null,
-      count: endMode.value === 'count' ? repeatCount.value : null,
-    })
+    // 子待办不写周期且**顺手清残留**：周期展开管线 parent_id IS NULL 直接忽略，界面也隐藏了
+    // 周期区块（Q13 定案）；历史版本可能给子待办留过 repeat 字段，落一次 once 抹掉纯卫生
+    if (isSub.value) {
+      await store.setTodoRepeat(id, {
+        mode: 'once',
+        every: null,
+        unit: null,
+        weekdays: null,
+        month_day: null,
+        month_nth: null,
+        end_mode: null,
+        end_at: null,
+        count: null,
+      })
+    } else {
+      await store.setTodoRepeat(id, {
+        mode: repeatMode.value,
+        every: repeatMode.value === 'custom' ? repeatEvery.value : null,
+        unit: repeatMode.value === 'custom' ? repeatUnit.value : null,
+        weekdays: weekdaysForSave(),
+        month_day: repeatMode.value === 'monthly' && monthNthMode.value === 'day' ? monthDay.value : null,
+        month_nth: repeatMode.value === 'monthly' && monthNthMode.value === 'nth' ? monthNth.value : null,
+        end_mode: endMode.value === 'never' ? null : endMode.value,
+        end_at: endMode.value === 'until' ? endAtMs.value : null,
+        count: endMode.value === 'count' ? repeatCount.value : null,
+      })
+    }
     await store.scheduleTodo(id, due, remind)
     if (remind != null) await store.setTodoNotifyMode(id, notifyMode.value)
+    // 新建模式攒的暂存附件：条目已存在，统一收编落库。失败**必须照常关弹窗**——
+    // 此时待办已建好，留在弹窗里再点保存会重复建一条；丢附件可重新编辑补，重复待办难收拾
+    if (pendingAtts.value.length) {
+      try {
+        for (const p of pendingAtts.value) {
+          if (p.kind === 'image') await store.addTodoImageData(id, p.dataB64 ?? '', p.ext ?? 'png')
+          else await store.attachTodoFile(id, p.path ?? '')
+        }
+      } catch {
+        showToast('待办已保存，但部分附件没能附上，请重新编辑添加')
+      }
+      resetPending()
+    }
     emit('saved')
     emit('close')
   } catch {
@@ -313,6 +346,171 @@ async function remove() {
     showToast('删除失败，请重试')
   }
 }
+
+// ---- 附件（图片收编 / 文件引用；主/子待办都可用。行内轻量展示在 TodoRow）----
+// 新建待办（props.todo == null）拿不到 todo_id：先攒在 pendingAtts（图片已读成 base64、
+// 文件只记路径），save() 建条目后统一落库；取消关闭即丢弃，无任何落盘残留
+const isSub = computed(() => props.todo?.parent_id != null)
+const atts = computed(() => (props.todo ? store.state.todoAttachments[props.todo.id] ?? [] : []))
+interface PendingAtt {
+  key: number
+  kind: 'image' | 'file'
+  /** image：stage/粘贴得到的 base64 与归一化扩展名 */
+  dataB64?: string
+  ext?: string
+  /** file：原始路径引用 */
+  path?: string
+  fileName: string
+  mime: string
+}
+let pendingSeq = 0
+const pendingAtts = ref<PendingAtt[]>([])
+function resetPending() {
+  pendingAtts.value = []
+}
+function removePending(p: PendingAtt) {
+  pendingAtts.value = pendingAtts.value.filter((x) => x.key !== p.key)
+}
+const pendingImgSrc = (p: PendingAtt) => `data:image/${p.ext === 'jpg' ? 'jpeg' : p.ext};base64,${p.dataB64 ?? ''}`
+function fileBaseName(path: string): string {
+  return path.split(/[\/]/).pop() ?? path
+}
+
+function attTitle(a: TodoAttachment): string {
+  if (a.kind === 'image') return `查看图片：${a.file_name}`
+  return a.exists
+    ? `打开文件：${a.file_name}（引用原路径，不复制副本）`
+    : `原始路径不存在，可能已被移动或删除：${a.src_path}`
+}
+
+const IMAGE_FILTERS = [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'] }]
+
+async function pickImage() {
+  try {
+    const sel = await open({ multiple: false, filters: IMAGE_FILTERS })
+    if (typeof sel !== 'string') return
+    if (props.todo) {
+      await store.importTodoImageFile(props.todo.id, sel)
+      return
+    }
+    // 新建模式：读图暂存（不落盘），保存后统一收编
+    const staged = await tauriApi.stageTodoImage(sel)
+    pendingAtts.value.push({
+      key: ++pendingSeq,
+      kind: 'image',
+      dataB64: staged.data_b64,
+      ext: staged.ext,
+      fileName: staged.file_name,
+      mime: staged.mime,
+    })
+  } catch (e) {
+    showToast(`图片导入失败：${String(e)}`)
+  }
+}
+
+async function pickFile() {
+  try {
+    const sel = await open({ multiple: false })
+    if (typeof sel !== 'string') return
+    if (props.todo) {
+      await store.attachTodoFile(props.todo.id, sel)
+      return
+    }
+    pendingAtts.value.push({
+      key: ++pendingSeq,
+      kind: 'file',
+      path: sel,
+      fileName: fileBaseName(sel),
+      mime: '',
+    })
+  } catch (e) {
+    showToast(`文件附加失败：${String(e)}`)
+  }
+}
+
+async function removeAtt(a: TodoAttachment) {
+  try {
+    await store.removeTodoAttachment(a.id)
+  } catch (e) {
+    showToast(`移除失败：${String(e)}`)
+  }
+}
+
+async function openAtt(a: TodoAttachment) {
+  try {
+    await tauriApi.openTodoAttachment(a.id)
+  } catch (e) {
+    showToast(`打开失败：${String(e)}`)
+  }
+}
+
+// ---- 弹窗内图片灯箱：已收编图片（convertFileSrc）与新建暂存图片（base64 data URL）统一预览；
+// Esc / 点遮罩 / 关闭钮三种出口，与 TodoRow 灯箱同一交互口径。存档图额外给「打开原图」----
+const lightbox = ref<{ src: string; name: string; attId: number | null } | null>(null)
+function openPreview(src: string, name: string, attId: number | null = null) {
+  lightbox.value = { src, name, attId }
+}
+function closePreview() {
+  lightbox.value = null
+}
+async function openLightboxOriginal() {
+  const lb = lightbox.value
+  if (!lb?.attId) return
+  try {
+    await tauriApi.openTodoAttachment(lb.attId)
+  } catch (e) {
+    showToast(`打开失败：${String(e)}`)
+  }
+}
+function onPreviewKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') closePreview()
+}
+watch(lightbox, (v) => {
+  if (v) window.addEventListener('keydown', onPreviewKeydown)
+  else window.removeEventListener('keydown', onPreviewKeydown)
+})
+onBeforeUnmount(() => window.removeEventListener('keydown', onPreviewKeydown))
+
+/** Ctrl+V 粘贴图片直附：仅弹窗可见期间挂 window paste 监听（卸载/关弹窗即移除）。
+ *  只拦 image 项，文本粘贴不受影响 */
+function onPaste(e: ClipboardEvent) {
+  const item = Array.from(e.clipboardData?.items ?? []).find((i) => i.type.startsWith('image/'))
+  if (!item) return
+  const file = item.getAsFile()
+  if (!file) return
+  e.preventDefault()
+  const ext = (file.type.split('/')[1] || 'png').toLowerCase().replace('jpeg', 'jpg')
+  const reader = new FileReader()
+  reader.onload = async () => {
+    try {
+      const b64 = String(reader.result).split(',')[1] ?? ''
+      if (props.todo) {
+        await store.addTodoImageData(props.todo.id, b64, ext)
+        return
+      }
+      pendingAtts.value.push({
+        key: ++pendingSeq,
+        kind: 'image',
+        dataB64: b64,
+        ext,
+        fileName: file.name || `clipboard.${ext}`,
+        mime: file.type,
+      })
+    } catch (err) {
+      showToast(`图片导入失败：${String(err)}`)
+    }
+  }
+  reader.readAsDataURL(file)
+}
+watch(
+  () => props.visible,
+  (v) => {
+    if (v) window.addEventListener('paste', onPaste)
+    else window.removeEventListener('paste', onPaste)
+  },
+)
+// 视图卸载兜底（弹窗开着时切走待办视图）：paste 监听是 window 级，必须手动摘
+onBeforeUnmount(() => window.removeEventListener('paste', onPaste))
 </script>
 
 <template>
@@ -381,7 +579,75 @@ async function remove() {
           <span>置顶（与日期无关，固定在列表最顶部「置顶」区）</span>
         </label>
 
+        <!-- 附件：主/子待办都可用；新建时先攒暂存（图已读入内存/文件记路径），保存后落库 -->
         <div class="te-field">
+          <span class="te-lab">附件 <i class="te-opt">图片复制保存 · 文件仅记录原路径引用</i></span>
+          <div v-if="atts.length || pendingAtts.length" class="te-atts">
+            <!-- 暂存条目（仅新建模式）：图用 base64 预览、文件只显示名；点开无效，保存后即真附件 -->
+            <span
+              v-for="p in pendingAtts"
+              :key="p.key"
+              class="te-att"
+              :title="p.kind === 'image' ? `保存待办后附加：${p.fileName}` : `保存待办后引用：${p.path}`"
+            >
+              <img
+                v-if="p.kind === 'image'"
+                class="te-att-img"
+                :src="pendingImgSrc(p)"
+                :alt="p.fileName"
+                draggable="false"
+                title="点击预览"
+                @click="openPreview(pendingImgSrc(p), p.fileName)"
+              />
+              <span v-else class="te-att-file te-att-file-static">
+                <Paperclip :size="11" :stroke-width="2" />
+                <span class="te-att-name">{{ p.fileName }}</span>
+              </span>
+              <button class="te-att-del" type="button" title="移除" @click="removePending(p)">
+                <Trash2 :size="11" :stroke-width="2" />
+              </button>
+            </span>
+            <span v-for="a in atts" :key="a.id" class="te-att" :class="{ stale: !a.exists }" :title="attTitle(a)">
+              <img
+                v-if="a.kind === 'image'"
+                class="te-att-img"
+                :src="convertFileSrc(a.abs_path)"
+                :alt="a.file_name"
+                draggable="false"
+                title="点击预览"
+                @click="openPreview(convertFileSrc(a.abs_path), a.file_name, a.id)"
+              />
+              <button v-else type="button" class="te-att-file" @click="openAtt(a)">
+                <Paperclip :size="11" :stroke-width="2" />
+                <span class="te-att-name">{{ a.file_name }}</span>
+              </button>
+              <button
+                class="te-att-del"
+                type="button"
+                :title="a.kind === 'image' ? '移除图片' : '移除引用'"
+                @click="removeAtt(a)"
+              >
+                <Trash2 :size="11" :stroke-width="2" />
+              </button>
+            </span>
+          </div>
+          <div class="te-chips">
+            <button type="button" class="te-chip" @click="pickImage">
+              <ImagePlus :size="12" :stroke-width="2" />添加图片
+            </button>
+            <button type="button" class="te-chip" @click="pickFile">
+              <Link2 :size="12" :stroke-width="2" />引用文件
+            </button>
+            <i class="te-opt">Ctrl+V 可直接粘贴图片</i>
+          </div>
+          <i class="te-att-note">
+            {{ props.todo
+              ? '图片已复制保存到 x-hub 数据目录；文件仅记录原始路径引用，不复制副本，源文件移动或删除后会标记失效。'
+              : '新建待办：先暂存在这里，保存后图片复制进数据目录、文件记录原始路径引用。' }}
+          </i>
+        </div>
+
+        <div v-if="!isSub" class="te-field">
           <span class="te-lab">周期 <i class="te-opt">完成即滚到下一轮，不逐次留历史</i></span>
           <div class="te-chips">
             <button
@@ -516,6 +782,27 @@ async function remove() {
             保存
           </button>
         </div>
+      </div>
+    </div>
+  </Teleport>
+  <!-- 附件图片灯箱：预览已收编图（asset 协议）与新建暂存图（data URL） -->
+  <Teleport to="body">
+    <div v-if="lightbox" class="te-lightbox" @click.self="closePreview">
+      <img :src="lightbox.src" :alt="lightbox.name" />
+      <div class="te-lb-bar">
+        <span class="te-lb-name">{{ lightbox.name }}</span>
+        <button
+          v-if="lightbox.attId != null"
+          class="te-lb-btn"
+          type="button"
+          title="打开原图（系统查看器）"
+          @click="openLightboxOriginal"
+        >
+          <ExternalLink :size="13" :stroke-width="2" />
+        </button>
+        <button class="te-lb-btn" type="button" title="关闭（Esc）" @click="closePreview">
+          <X :size="14" :stroke-width="2.2" />
+        </button>
       </div>
     </div>
   </Teleport>
@@ -747,5 +1034,156 @@ async function remove() {
 .te-btn--danger {
   color: var(--c-red-ink);
   border-color: var(--c-red-soft);
+}
+
+/* ---- 附件区：图片方图 + 引用文件 chip + 失效态（引用提示常驻在 te-att-note）---- */
+.te-atts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.te-att {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.te-att:hover .te-att-del {
+  opacity: 1;
+}
+.te-att-img {
+  width: 56px;
+  height: 56px;
+  object-fit: cover;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-item);
+  cursor: zoom-in;
+  display: block;
+}
+.te-att.stale .te-att-img {
+  opacity: 0.35;
+  filter: grayscale(1);
+}
+.te-att-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  border-radius: var(--radius-pill);
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--bg-card-soft);
+  color: var(--text-2);
+  cursor: pointer;
+  max-width: 200px;
+  font-family: inherit;
+}
+.te-att-file:hover {
+  filter: brightness(0.96);
+}
+.te-att-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.te-att.stale .te-att-file {
+  color: var(--text-3);
+  text-decoration: line-through;
+}
+.te-att-del {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 50%;
+  background: var(--bg-card-solid);
+  color: var(--text-3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  box-shadow: var(--shadow-item);
+  transition: opacity 0.15s;
+}
+.te-att-del:hover {
+  color: var(--c-red-ink);
+}
+.te-att-note {
+  display: block;
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-3);
+  font-style: normal;
+}
+
+
+/* 暂存附件的文件 chip 不可点（保存后才成为真引用）：去按钮态 */
+.te-att-file-static {
+  cursor: default;
+  max-width: 200px;
+}
+
+
+
+/* ---- 附件图片灯箱（Teleport 到 body，scoped 选择器够不到，用 :global）----
+   与 TodoRow 灯箱同一观感：scrim + 模糊、右上角名称条 + 打开原图/关闭 */
+:global(.te-lightbox) {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: var(--scrim);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px;
+}
+:global(.te-lightbox img) {
+  max-width: min(92vw, 1200px);
+  max-height: 82vh;
+  object-fit: contain;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-dock);
+}
+:global(.te-lightbox .te-lb-bar) {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  background: var(--bg-card-solid);
+  box-shadow: var(--shadow-dock);
+}
+:global(.te-lightbox .te-lb-name) {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-2);
+  padding: 0 4px;
+}
+:global(.te-lightbox .te-lb-btn) {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+:global(.te-lightbox .te-lb-btn:hover) {
+  background: var(--bg-card-soft);
+  color: var(--text-1);
 }
 </style>

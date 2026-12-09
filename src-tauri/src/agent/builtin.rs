@@ -36,6 +36,14 @@ const TIME_MS_MAX: i64 = 4_102_444_800_000;
 /// 倒计时时长/间隔的分钟上限（10 年）：防 `minutes * 60_000` 溢出
 const MAX_COUNTDOWN_MINUTES: i64 = 5_259_600;
 
+/// 工具参数里的 tags 数组（缺省/非数组 → 空）
+fn tags_arg(args: &Value) -> Vec<String> {
+    args.get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).map(|s| s.to_string()).collect())
+        .unwrap_or_default()
+}
+
 fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty())
 }
@@ -673,8 +681,10 @@ impl AgentTool for CreateTodo {
             }
         }
         if let Some(p) = arg_i64(args, "priority").filter(|p| (0..=2).contains(p)) {
-            if p != t.priority {
-                t = match repo::todo::update_with_version(ctx.conn, t.id, title, p, None) { Ok(t) => t, Err(e) => return ToolOutcome::err(e, String::new()) };
+            // priority 已退役（v0.9.14）：映射为四象限写库（与迁移回填同一映射）
+            let q = repo::todo::priority_to_quadrant(p);
+            if q != t.quadrant {
+                t = match repo::todo::update_with_version(ctx.conn, t.id, title, q, None) { Ok(t) => t, Err(e) => return ToolOutcome::err(e, String::new()) };
             }
         }
         if let Some(rep) = args.get("repeat").filter(|v| !v.is_null()) {
@@ -768,12 +778,17 @@ impl AgentTool for UpdateTodo {
         let mut t = t0;
         let mut changes: Vec<&str> = Vec::new();
         if let Some(title) = arg_str(args, "title") {
-            let p = arg_i64(args, "priority").unwrap_or(t.priority).clamp(0, 2);
-            t = match repo::todo::update_with_version(ctx.conn, id, title, p, None) { Ok(t) => t, Err(e) => return ToolOutcome::err(e, String::new()) };
+            // priority 已退役（v0.9.14）：显式给了 priority 才映射改象限，只改名时保持原象限
+            let q = match arg_i64(args, "priority") {
+                Some(p) if (0..=2).contains(&p) => repo::todo::priority_to_quadrant(p),
+                _ => t.quadrant,
+            };
+            t = match repo::todo::update_with_version(ctx.conn, id, title, q, None) { Ok(t) => t, Err(e) => return ToolOutcome::err(e, String::new()) };
             changes.push("标题");
         } else if let Some(p) = arg_i64(args, "priority").filter(|p| (0..=2).contains(p)) {
-            t = match repo::todo::update_with_version(ctx.conn, id, &t.title, p, None) { Ok(t) => t, Err(e) => return ToolOutcome::err(e, String::new()) };
-            changes.push("优先级");
+            let q = repo::todo::priority_to_quadrant(p);
+            t = match repo::todo::update_with_version(ctx.conn, id, &t.title, q, None) { Ok(t) => t, Err(e) => return ToolOutcome::err(e, String::new()) };
+            changes.push("象限");
         }
         let due = match arg_time_opt(args, "due_at") { Ok(v) => v, Err(m) => return ToolOutcome::err(m, String::new()) };
         let remind = match arg_time_opt(args, "remind_at") { Ok(v) => v, Err(m) => return ToolOutcome::err(m, String::new()) };
@@ -984,11 +999,12 @@ impl AgentTool for AddSnippet {
     fn name(&self) -> &'static str { "add_snippet" }
     fn description(&self) -> &'static str { "保存一条提示词/常用片段到提示词百宝箱。" }
     fn level(&self) -> Level { Level::Write }
-    fn parameters(&self) -> Value { json!({"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"}},"required":["title","content"]}) }
+    fn parameters(&self) -> Value { json!({"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"description":"类型标签（可选），如 [\"写作\",\"翻译\"]"}},"required":["title","content"]}) }
     fn execute(&self, args: &Value, ctx: ToolCtx) -> ToolOutcome {
         let Some(title) = arg_str(args, "title") else { return ToolOutcome::err("缺少 title 参数", String::new()) };
         let Some(content) = arg_str(args, "content") else { return ToolOutcome::err("缺少 content 参数", String::new()) };
-        let s = match repo::snippet::create(ctx.conn, title, content) { Ok(s) => s, Err(e) => return db_err(e) };
+        let tags = tags_arg(args);
+        let s = match repo::snippet::create(ctx.conn, title, content, &tags) { Ok(s) => s, Err(e) => return db_err(e) };
         ToolOutcome::ok(format!("已保存「{}」", s.title), format!("已保存提示词 [{}] {}", s.id, s.title))
     }
 }
@@ -1012,8 +1028,14 @@ impl AgentTool for UpdateSnippet {
         let id = s.id;
         let title = arg_str(args, "title").unwrap_or(&s.title);
         let content = arg_str(args, "content").unwrap_or(&s.content);
-        if arg_str(args, "title").is_some() || arg_str(args, "content").is_some() {
-            let _ = match repo::snippet::update(ctx.conn, id, title, content) { Ok(s) => s, Err(e) => return db_err(e) };
+        // 标签：显式传 tags 才覆盖，缺省沿用原标签（update 的落库语义是整份覆盖，
+        // 直接传空数组会把已有标签冲掉——AI 只改标题时不该动分类）
+        let tags = match args.get("tags") {
+            Some(_) => tags_arg(args),
+            None => s.tags.clone(),
+        };
+        if arg_str(args, "title").is_some() || arg_str(args, "content").is_some() || args.get("tags").is_some() {
+            let _ = match repo::snippet::update(ctx.conn, id, title, content, &tags) { Ok(s) => s, Err(e) => return db_err(e) };
         }
         let mut pinned_note = "";
         if let Some(want) = args.get("pinned").and_then(|v| v.as_bool()) {
@@ -1563,7 +1585,7 @@ mod tests {
     #[test]
     fn get_snippet_returns_content_and_errors_on_missing() {
         let conn = crate::db::init_in_memory().unwrap();
-        let s = repo::snippet::create(&conn, "写作润色", "请把下面的文字改写得更简洁：").unwrap();
+        let s = repo::snippet::create(&conn, "写作润色", "请把下面的文字改写得更简洁：", &[]).unwrap();
         let out = GetSnippet.execute(&json!({ "snippet_id": s.id }), ToolCtx::new(&conn));
         assert!(out.ok, "{}", out.summary);
         assert!(out.detail.contains("请把下面的文字改写得更简洁"), "正文要完整返回：{}", out.detail);
@@ -1636,7 +1658,7 @@ mod tests {
         let t = todos.iter().find(|t| t.title == "写周报").unwrap();
         assert_eq!(t.due_at, Some(due));
         assert_eq!(t.repeat_mode, "daily");
-        assert_eq!(t.priority, 2);
+        assert_eq!(t.quadrant, 1); // priority 已退役：映射为象限 1（重要紧急）
     }
 
     #[test]
@@ -1833,7 +1855,7 @@ mod tests {
         let out = DeleteTodo.execute(&json!({"todo_id": 2026}), ToolCtx::new(&conn));
         assert!(out.ok, "{}", out.summary);
         // 提示词「404」：读/改兜底
-        let s = repo::snippet::create(&conn, "404", "页面不存在").unwrap();
+        let s = repo::snippet::create(&conn, "404", "页面不存在", &[]).unwrap();
         let out = GetSnippet.execute(&json!({"snippet_id": 404}), ToolCtx::new(&conn));
         assert!(out.ok, "{}", out.summary);
         assert!(out.detail.contains("页面不存在"));

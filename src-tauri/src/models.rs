@@ -186,7 +186,12 @@ pub struct Todo {
     pub id: i64,
     pub title: String,
     pub done: bool,
+    /// 旧三态优先级（0 普通 / 1 重要 / 2 紧急）。v0.9.14 已退役：UI 只读写 quadrant，
+    /// 字段仅为载荷兼容保留，不再被任何界面修改
     pub priority: i64,
+    /// 四象限归置：1=重要紧急 / 2=重要不紧急 / 3=不重要紧急 / 4=不重要不紧急
+    #[serde(default = "default_quadrant")]
+    pub quadrant: i64,
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
@@ -257,6 +262,10 @@ fn default_repeat_mode() -> String {
     "once".to_string()
 }
 
+fn default_quadrant() -> i64 {
+    4
+}
+
 /// 待办标签（定义表；与笔记标签 tags 无关，两套独立定义）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TodoTag {
@@ -281,6 +290,48 @@ pub struct TodoOccurrence {
 pub struct TodoTagLink {
     pub todo_id: i64,
     pub tag_id: i64,
+}
+
+/// 待办附件：image = 已收编复制的图片（stored_name = 桶内哈希文件名，正文在
+/// `<数据根>/todos/attachments/<todoId>/`）；file = 原始路径引用（src_path，不复制副本）。
+/// exists 为列表现查的「源文件是否还在」（引用文件被移动/删除后 false = 失效态）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TodoAttachment {
+    pub id: i64,
+    pub todo_id: i64,
+    /// 'image' | 'file'
+    pub kind: String,
+    #[serde(default)]
+    pub stored_name: String,
+    #[serde(default)]
+    pub src_path: String,
+    pub file_name: String,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub exists: bool,
+    /// 供前端 convertFileSrc 渲染的绝对路径：image = 桶内文件；file = 原路径（同 src_path）
+    #[serde(default)]
+    pub abs_path: String,
+}
+
+/// 删除撤销恢复用的附件快照输入（不含 id / exists，由恢复侧重建）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TodoAttachmentInput {
+    pub kind: String,
+    #[serde(default)]
+    pub stored_name: String,
+    #[serde(default)]
+    pub src_path: String,
+    pub file_name: String,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    pub size: i64,
 }
 
 /// 周期规则（`repeat_mode = once` 之外才有效）。
@@ -470,6 +521,10 @@ pub struct Snippet {
     pub id: i64,
     pub title: String,
     pub content: String,
+    /// 类型标签名列表（轻量自由词，与笔记/待办那两套标签体系无关）。
+    /// 落库为逗号分隔串，这里拆成数组给前端直接用
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub is_pinned: bool,
     pub copy_count: i64,
     pub last_copied_at: String,

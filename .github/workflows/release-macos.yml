@@ -1,0 +1,126 @@
+name: Release (macOS)
+
+# macOS 构建，与 Windows 发版（release.yml）彻底分开的两条通道：
+#
+# 为什么分开：
+#   1. macOS runner 在 GitHub 上排队紧张，和 tag 自动触发的 Windows 发版串在一起时，
+#      mac 的排队/失败会把整次发版拖红，Windows 包也跟着进不了 Release；
+#   2. 两个平台的产物形态不同（Windows 是裸 exe 打 zip，macOS 是 .app 目录 + dmg），
+#      打包步骤没有可复用的部分。
+#
+# 为什么默认只手动触发：
+#   - 分支（如 feat/macos）也要能出 mac 包，但 tag 是全局唯一的，分支上打 vX.Y.Z
+#     会和主线的同名 tag 冲突，所以入口必须是 workflow_dispatch 而不是 push tags；
+#   - 手动触发 = 你只在方便的时候占用 mac runner。
+#
+# 用法：
+#   Actions → Release (macOS) → Run workflow → 选分支（如 feat/macos）→ Run
+#   产物在 run 页面底部的 Artifacts 里下载。
+#   想把产物再挂到某个已存在的 draft Release 上，填 release_tag（如 v0.10.1）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '要构建的分支/提交（留空 = 触发时选中的分支）'
+        required: false
+        default: ''
+      release_tag:
+        description: '可选：把产物挂到该 tag 的 GitHub Release（如 v0.10.1，留空则只留 Artifact）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write # 仅 release_tag 非空时用到（向已有 Release 追加资产）
+
+# 同一分支不并发跑：两个 mac 构建同时排队只会互相拖慢，且会翻倍占用额度
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # 钉死 macos-14（Apple Silicon / arm64）而不是 macos-latest：
+    # latest 会随 GitHub 调整漂移，构建产物的架构会跟着变。
+    # 需要 Intel 版（x64）时改成 macos-13，同时把下面产物名里的 mac-arm64 换成 mac-x64。
+    runs-on: macos-14
+    # 不写默认能用满 6 小时：排队/卡住时会长期占着 runner
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # 留空时构建触发时选中的分支（分支上跑就编分支代码，不会误编 master）
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          # 与 ci.yml / release.yml 对齐
+          node-version: 24
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          # 与 Windows 的缓存显式分开，避免跨平台串用
+          key: macos-arm64
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri app (app + dmg)
+        # tauri.conf.json 的 bundle.targets 已是 ["app","dmg"]，这里显式写一遍便于排查
+        run: npm run tauri:build -- --bundles app,dmg
+
+      - name: Package artifacts
+        id: package
+        run: |
+          set -euo pipefail
+          VER=$(node -p "require('./package.json').version")
+          APP_DIR="src-tauri/target/release/bundle/macos"
+          DMG_DIR="src-tauri/target/release/bundle/dmg"
+
+          if [ ! -d "$APP_DIR/x-hub.app" ]; then
+            echo "::error::未找到 $APP_DIR/x-hub.app"
+            exit 1
+          fi
+
+          # .app 是目录，GitHub Release 资产必须是文件 ⇒ 用 ditto 保留包内权限/符号链接
+          ditto -c -k --sequesterRsrc --keepParent "$APP_DIR/x-hub.app" "x-hub-${VER}-mac-arm64.app.zip"
+
+          DMG=$(ls "$DMG_DIR"/*.dmg 2>/dev/null | head -n1 || true)
+          if [ -n "$DMG" ]; then
+            cp "$DMG" "x-hub-${VER}-mac-arm64.dmg"
+          else
+            echo "::warning::未生成 dmg，仅上传 .app.zip"
+          fi
+
+          ls -lh x-hub-* || true
+          echo "app_zip=x-hub-${VER}-mac-arm64.app.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: x-hub-macos-arm64
+          path: |
+            x-hub-*-mac-arm64.app.zip
+            x-hub-*-mac-arm64.dmg
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Append to release (optional)
+        if: ${{ inputs.release_tag != '' }}
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          files: |
+            x-hub-*-mac-arm64.app.zip
+            x-hub-*-mac-arm64.dmg
+          # 不覆盖 Win 侧写入的正文，只追加资产
+          fail_on_unmatched_files: false

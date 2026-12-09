@@ -8,6 +8,7 @@ import { useFocusTrap } from '../composables/useFocusTrap'
 import { tauriApi } from '../api/tauri'
 import type { RepeatEndMode, RepeatMode, RepeatUnit, Todo, TodoAttachment } from '../api/tauri'
 import { addDays, nextMonday, repeatEndLabel, repeatLabel } from '../utils/todoSchedule'
+import { IS_MAC } from '../utils/platform'
 import TodoDateTimeField from './TodoDateTimeField.vue'
 import AppSelect, { type AppSelectOption } from './AppSelect.vue'
 
@@ -372,9 +373,14 @@ function removePending(p: PendingAtt) {
   pendingAtts.value = pendingAtts.value.filter((x) => x.key !== p.key)
 }
 const pendingImgSrc = (p: PendingAtt) => `data:image/${p.ext === 'jpg' ? 'jpeg' : p.ext};base64,${p.dataB64 ?? ''}`
+/** 从原始路径取文件名：mac 用 `/`、Windows 用 `\`，跨平台同步来的另一侧路径
+ *  也常出现（用户从 Windows 机器同步的待办），两种分隔符都算 */
 function fileBaseName(path: string): string {
-  return path.split(/[\/]/).pop() ?? path
+  return path.split(/[\\/]/).pop() ?? path
 }
+
+/** 粘贴快捷键显示名：mac 是 Cmd+V，Windows 是 Ctrl+V */
+const pasteKeyLabel = IS_MAC ? 'Cmd+V' : 'Ctrl+V'
 
 function attTitle(a: TodoAttachment): string {
   if (a.kind === 'image') return `查看图片：${a.file_name}`
@@ -471,7 +477,7 @@ watch(lightbox, (v) => {
 })
 onBeforeUnmount(() => window.removeEventListener('keydown', onPreviewKeydown))
 
-/** Ctrl+V 粘贴图片直附：仅弹窗可见期间挂 window paste 监听（卸载/关弹窗即移除）。
+/** 粘贴图片直附（mac 为 Cmd+V）：仅弹窗可见期间挂 window paste 监听（卸载/关弹窗即移除）。
  *  只拦 image 项，文本粘贴不受影响 */
 function onPaste(e: ClipboardEvent) {
   const item = Array.from(e.clipboardData?.items ?? []).find((i) => i.type.startsWith('image/'))
@@ -638,7 +644,7 @@ onBeforeUnmount(() => window.removeEventListener('paste', onPaste))
             <button type="button" class="te-chip" @click="pickFile">
               <Link2 :size="12" :stroke-width="2" />引用文件
             </button>
-            <i class="te-opt">Ctrl+V 可直接粘贴图片</i>
+            <i class="te-opt">{{ pasteKeyLabel }} 可直接粘贴图片</i>
           </div>
           <i class="te-att-note">
             {{ props.todo

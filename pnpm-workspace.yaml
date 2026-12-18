@@ -1,0 +1,3 @@
+# protobufjs 的 postinstall 只是版本方案告警、不产任何文件（@univerjs/protocol → grpc 的间接依赖），明确不执行
+allowBuilds:
+  protobufjs: false

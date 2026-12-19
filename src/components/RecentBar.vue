@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
-import { Flame, Globe } from 'lucide-vue-next'
+import { Flame, Globe, RotateCcw } from '@lucide/vue'
 import { useStore } from '../stores/workbench'
 import type { Resource } from '../api/tauri'
 import { iconSrc, accentOf, useResourceIcon } from '../composables/useResourceIcon'
+import { useSudaDrag } from '../composables/useSudaDrag'
+import { sortRecent } from '../utils/recentOrder'
 import { isTargetMissingError } from '../utils/launchError'
 
 // 标题可由工作台自定义布局覆盖：title = 自定义文案，hideTitle = 关闭标题行
@@ -53,15 +55,42 @@ onBeforeUnmount(() => {
   resizeObserver = null
 })
 
-const recent = computed<Resource[]>(() =>
-  [...store.state.resources]
-    .filter((r) => r.last_launched_at)
-    .sort(
-      (a, b) =>
-        new Date(b.last_launched_at!).getTime() - new Date(a.last_launched_at!).getTime(),
-    )
-    .slice(0, visibleCount.value),
+/** 完整有序列表（口径唯一实现在 utils/recentOrder.ts，缩印预览共用）：
+ *  未拖过 = 按启动时间倒序；拖过 = 手动序固定，之后新启动的插到最前 */
+const recentAll = computed<Resource[]>(() =>
+  sortRecent(
+    store.state.resources,
+    store.state.config.recent_manual_order,
+    store.state.config.recent_manual_at,
+  ),
 )
+const recent = computed<Resource[]>(() => recentAll.value.slice(0, visibleCount.value))
+/** 拖过之后才显示「恢复自动排序」入口 */
+const manualSorted = computed(() => store.state.config.recent_manual_order.length > 0)
+
+// ---- 拖拽排序（复用速达页的 useSudaDrag 指针实现；2026-12-16）----
+// items 传的是当前可见的 recent：拖拽只能调整看得见的那几个，reorder 收到的也是可见项新顺序
+const { draggingId, dragOffset, dragOrigin, dropBeforeId, dropAtEnd, onCardPointerDown, swallowClick } =
+  useSudaDrag({
+    gridRef: bodyRef,
+    items: recent,
+    enabled: () => recent.value.length > 1,
+    reorder: (ids) => void store.setRecentManualOrder(ids),
+    cardSelector: '.rb-card',
+  })
+
+/** 被拖卡片跟手飞行的位移：拖拽中卡片 absolute，先平移回原位再叠加指针位移 */
+function dragStyleOf(r: Resource) {
+  if (draggingId.value !== r.id) return {}
+  const x = dragOrigin.value.x + dragOffset.value.x
+  const y = dragOrigin.value.y + dragOffset.value.y
+  return { translate: `${x}px ${y}px` }
+}
+
+async function onResetOrder() {
+  await store.resetRecentManualOrder()
+  showToast('已恢复按最近使用排序')
+}
 
 // ---- 图标渲染（与 Suda 共用 useResourceIcon，保证一致） ----
 const { onIconError, showImageIcon, showWebFallbackIcon, iconText, fileIconOf, accentFor } =
@@ -78,57 +107,85 @@ async function onOpen(r: Resource) {
     showToast(`无法启动「${r.name}」：${String(e)}`)
   }
 }
+
+function onCardClick(r: Resource) {
+  // 拎起过的那次 click 要吞掉，否则「想拖动排序，结果打开了程序」
+  if (swallowClick()) return
+  void onOpen(r)
+}
 </script>
 
 <template>
   <section class="card recent-bar" :aria-label="title ?? '最近使用'">
-    <header v-if="!hideTitle" class="rb-header">
-      <h3 class="rb-title">
+    <!-- 关闭标题且从未拖过时整条不渲染：hd-float 自带 padding + 实心底 + 阴影，空 header 悬浮在
+         右上角，hover 会显形一枚空白胶囊；拖过之后才需要它承载「恢复自动排序」按钮 -->
+    <header v-if="!hideTitle || manualSorted" class="rb-header" :class="{ 'hd-float': hideTitle }">
+      <h3 v-if="!hideTitle" class="rb-title">
         <Flame :size="14" :stroke-width="2" aria-hidden="true" />
         <span>{{ title ?? '最近使用' }}</span>
       </h3>
+      <button
+        v-if="manualSorted"
+        class="rb-reset"
+        type="button"
+        title="恢复按最近使用排序"
+        aria-label="恢复按最近使用排序"
+        @click="onResetOrder"
+      >
+        <RotateCcw :size="13" :stroke-width="2" aria-hidden="true" />
+      </button>
     </header>
 
     <div v-if="recent.length" ref="bodyRef" class="rb-body">
-      <div
-        v-for="r in recent"
-        :key="r.id"
-        class="rb-card"
-        role="button"
-        tabindex="0"
-        :title="`启动「${r.name}」`"
-        @click="onOpen(r)"
-        @keydown.enter="onOpen(r)"
-        @keydown.space.prevent="onOpen(r)"
-      >
-        <span
-          class="rb-icon"
-          :style="showImageIcon(r) ? {} : { background: accentFor(r).soft }"
+      <template v-for="r in recent" :key="r.id">
+        <div v-if="dropBeforeId === r.id" class="rb-drop-slot" aria-hidden="true" />
+        <!-- 卡片是 div[role=button]（useSudaDrag 不在 <button> 上起拖）；图标 <img> 禁拖，
+             防原生拖拽被 Tauri 拦截（与速达页同款） -->
+        <div
+          class="rb-card"
+          :class="{ 'is-dragging': draggingId === r.id }"
+          :data-id="r.id"
+          role="button"
+          tabindex="0"
+          :title="`启动「${r.name}」`"
+          :style="dragStyleOf(r)"
+          @click="onCardClick(r)"
+          @pointerdown="onCardPointerDown(r, $event)"
+          @dragstart.prevent
+          @keydown.enter="onOpen(r)"
+          @keydown.space.prevent="onOpen(r)"
         >
-          <img
-            v-if="showImageIcon(r)"
-            class="rb-img"
-            :src="iconSrc(r.icon!)"
-            alt=""
-            @error="onIconError(r)"
-          />
-          <Globe
-            v-else-if="showWebFallbackIcon(r)"
-            :size="24"
-            :stroke-width="1.7"
-            :style="{ color: 'var(--c-green-ink)' }"
-          />
-          <component
-            v-else-if="r.kind === 'file'"
-            :is="fileIconOf(r)"
-            :size="24"
-            :stroke-width="1.7"
-            :style="{ color: accentFor(r).strong }"
-          />
-          <span v-else :style="{ color: accentOf(r.name).text }">{{ iconText(r) }}</span>
-        </span>
-        <span class="rb-name">{{ r.name }}</span>
-      </div>
+          <span
+            class="rb-icon"
+            :style="showImageIcon(r) ? {} : { background: accentFor(r).soft }"
+          >
+            <img
+              v-if="showImageIcon(r)"
+              class="rb-img"
+              :src="iconSrc(r.icon!)"
+              alt=""
+              draggable="false"
+              @error="onIconError(r)"
+            />
+            <Globe
+              v-else-if="showWebFallbackIcon(r)"
+              :size="24"
+              :stroke-width="1.7"
+              :style="{ color: 'var(--c-green-ink)' }"
+            />
+            <component
+              v-else-if="r.kind === 'file'"
+              :is="fileIconOf(r)"
+              :size="24"
+              :stroke-width="1.7"
+              :style="{ color: accentFor(r).strong }"
+            />
+            <span v-else :style="{ color: accentOf(r.name).text }">{{ iconText(r) }}</span>
+          </span>
+          <span class="rb-name">{{ r.name }}</span>
+        </div>
+      </template>
+      <div v-if="dropAtEnd" class="rb-drop-slot" aria-hidden="true" />
     </div>
 
     <div v-else class="rb-empty">
@@ -148,7 +205,16 @@ async function onOpen(r: Resource) {
   min-height: 0;
 }
 .rb-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 26px;
   margin-bottom: 8px;
+}
+/* 关闭标题：表头整条不占位，「恢复自动排序」按钮由全局 .hd-float 悬浮在卡片右上角（见 style.css） */
+.rb-header.hd-float {
+  margin-bottom: 0;
 }
 .rb-title {
   display: flex;
@@ -159,8 +225,27 @@ async function onOpen(r: Resource) {
   color: var(--text-1);
   letter-spacing: -0.01em;
   margin: 0;
+  min-width: 0;
 }
 .rb-title :deep(svg) {
+  color: var(--brand-500);
+}
+.rb-reset {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  transition: background 0.18s, color 0.18s;
+}
+.rb-reset:hover {
+  background: var(--bg-card-soft);
   color: var(--brand-500);
 }
 .rb-body {
@@ -176,6 +261,8 @@ async function onOpen(r: Resource) {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding-bottom: 2px;
+  /* 被拖卡片拖拽期间 position:absolute，这里当它的定位上下文 */
+  position: relative;
 }
 .rb-card {
   min-width: 0;
@@ -191,6 +278,29 @@ async function onOpen(r: Resource) {
 .rb-card:hover {
   background: var(--bg-card-soft);
   transform: translateY(-1px);
+}
+/* 拖拽排序（与速达页 .suda-card.is-dragging 同款）：脱离文档流跟手飞行，腾出的格子由
+   .rb-drop-slot 补上、网格项数恒为 N；浮起放大与阴影走短过渡，位移走独立 translate 属性即时跟手 */
+.rb-card.is-dragging {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transition: scale 0.12s ease-out, box-shadow 0.12s ease-out;
+  scale: 1.04;
+  z-index: 60;
+  cursor: grabbing;
+  /* 飞行时给实心底：卡片常态透明，叠在别的卡片上会糊成一片 */
+  background: var(--bg-card-solid);
+  box-shadow: var(--shadow-dock);
+}
+.rb-card.is-dragging:hover {
+  /* 拖拽中不再叠加 hover 的上浮位移，位置完全由指针决定 */
+  transform: none;
+}
+.rb-drop-slot {
+  border: 2px dashed var(--brand-500);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--brand-500) 6%, transparent);
 }
 .rb-icon {
   width: 42px;

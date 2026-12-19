@@ -8,7 +8,7 @@ import {
   Save,
   SlidersHorizontal,
   X,
-} from 'lucide-vue-next'
+} from '@lucide/vue'
 import {
   DASH_COLS,
   MIN_SIZE,

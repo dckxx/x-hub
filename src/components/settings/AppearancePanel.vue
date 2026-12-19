@@ -6,7 +6,7 @@
 import { computed, inject, onMounted, ref } from 'vue';
 import { open } from '@tauri-apps/plugin-dialog';
 import { convertFileSrc } from '@tauri-apps/api/core';
-import { ChevronDown } from 'lucide-vue-next';
+import { ChevronDown } from '@lucide/vue';
 import { isTauri, tauriApi, type ExtensionEntry } from '../../api/tauri';
 import { useStore } from '../../stores/workbench';
 import AppSelect from '../AppSelect.vue';

@@ -20,7 +20,7 @@ import {
   Trash2,
   Undo2,
   X,
-} from 'lucide-vue-next'
+} from '@lucide/vue'
 import type { Note, NoteFolder, Tag } from '../api/tauri'
 import { useStore } from '../stores/workbench'
 import ContextMenu, { type ContextMenuItem } from './ContextMenu.vue'

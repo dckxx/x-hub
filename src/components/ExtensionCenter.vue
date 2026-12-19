@@ -21,7 +21,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Trash2,
-} from 'lucide-vue-next'
+} from '@lucide/vue'
 import {
   isTauri,
   tauriApi,
@@ -1123,7 +1123,12 @@ function onMore(e: ExtensionEntry) {
           </div>
 
           <div class="ec-mcard-foot">
-            <span class="ec-mcard-author" :title="e.author || '未知作者'">{{ e.author || '未知作者' }}</span>
+            <!-- 官方扩展不显示作者署名（与市场卡片同口径；判定与右上角徽标同走 installedIsOfficial）；
+                 隐藏后按钮组靠 .ec-scroll .ec-mcard-btns 的 margin-left:auto 保持贴右。
+                 已安装 / 可升级两页共用这张卡片，一处改动两页生效 -->
+            <span v-if="!installedIsOfficial(e)" class="ec-mcard-author" :title="e.author || '未知作者'">{{
+              e.author || '未知作者'
+            }}</span>
             <div class="ec-mcard-btns">
               <button
                 v-if="updateFor(e)"
@@ -1377,7 +1382,11 @@ function onMore(e: ExtensionEntry) {
             <p class="ec-mcard-desc" :title="m.description || m.id">{{ m.description || m.id }}</p>
             <p v-if="m.changelog" class="ec-mcard-changelog" :title="m.changelog">更新：{{ m.changelog }}</p>
             <div class="ec-mcard-foot">
-              <span class="ec-mcard-author" :title="m.author || '未知作者'">{{ m.author || '未知作者' }}</span>
+              <!-- 官方扩展不显示作者署名（平台官方自营，署名没有信息量）；隐藏后安装次数靠
+                   .ec-mcard-installs 的 margin-left:auto 继续贴右，按钮位置不变 -->
+              <span v-if="!isOfficialExt(m)" class="ec-mcard-author" :title="m.author || '未知作者'">{{
+                m.author || '未知作者'
+              }}</span>
               <span class="ec-mcard-installs" :title="`安装 ${m.installCount ?? 0} 次（按设备去重）`">
                 {{ installCountText(m.installCount) }}
               </span>
@@ -2065,6 +2074,13 @@ function onMore(e: ExtensionEntry) {
   padding: 3px 10px;
   font-size: 0.72rem;
 }
+/* 已安装 / 可升级卡片的按钮组贴右：官方扩展隐藏作者后底栏只剩按钮组，没有作者的 flex:1 兜底，
+   靠 auto margin 保持原位（作者在场时它吃光剩余空间，此条不产生任何变化）。
+   ⚠️ 只能挂在 .ec-scroll 下：全局 .ec-mcard-btns 还被市场卡片共用，那里官方卡的安装次数
+   已带 margin-left:auto，两边都加会把剩余空间一分为二、在安装次数与按钮之间挤出空隙 */
+.ec-scroll .ec-mcard-btns {
+  margin-left: auto;
+}
 /* 分页脚注：右下角常驻；口径与分类 chips 一致（pill 描边钮 + 弱化说明文字） */
 .ec-pager {
   flex-shrink: 0;
@@ -2174,9 +2190,12 @@ function onMore(e: ExtensionEntry) {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* 安装次数：作者右侧的弱化数字，市场卡片与详情共用口径（extensionMeta.installCountText） */
+/* 安装次数：作者右侧的弱化数字，市场卡片与详情共用口径（extensionMeta.installCountText）。
+   margin-left:auto：官方扩展隐藏作者后仍把安装次数推到右侧贴着按钮（作者在场时它 flex:1
+   吃光剩余空间，auto margin 分不到东西，布局零变化） */
 .ec-mcard-installs {
   flex-shrink: 0;
+  margin-left: auto;
   font-size: 0.72rem;
   color: var(--text-4, var(--text-3));
   white-space: nowrap;

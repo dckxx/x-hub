@@ -1,6 +1,6 @@
 import { ref } from 'vue'
 import { convertFileSrc } from '@tauri-apps/api/core'
-import { Archive, File, FileText, Film, Folder, Image, Music } from 'lucide-vue-next'
+import { Archive, File, FileText, Film, Folder, Image, Music } from '@lucide/vue'
 import { isTauri, type Resource } from '../api/tauri'
 
 export const CATEGORY_ICONS = {

@@ -12,7 +12,7 @@ import {
   Reply,
   UserX,
   X,
-} from 'lucide-vue-next'
+} from '@lucide/vue'
 import {
   isTauri,
   tauriApi,

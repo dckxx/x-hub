@@ -6,7 +6,13 @@ mod browsers;
 mod app_icon;
 mod chat;
 mod chat_window;
+#[cfg(target_os = "windows")]
 mod clipboard;
+#[cfg(not(target_os = "windows"))]
+#[path = "clipboard_mac.rs"]
+mod clipboard;
+// 缩略图平台无关（只认「快照文件 → PNG 小图」），两个平台的 clipboard 实现与命令层共用
+mod clipboard_thumb;
 mod commands;
 mod config;
 mod credentials;
@@ -82,15 +88,21 @@ use tauri::{Listener, Manager};
 /// （如 chat.rs 的平台 400 自愈路径触发 `chat-models-changed`）。
 pub static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 
-/// 屏蔽 WebView2 的浏览器相关功能（右键默认菜单、浏览器加速键 Ctrl+R/F5/F12 等、
-/// DevTools），只保留应用自身的交互。这些属于 WebView2 Settings 层的能力，前端 JS
-/// 拦不到（事件不进页面）。**只接截图/录屏的两个窗口**（recorder.rs）：全屏透明选区层
-/// 上 F5 刷新页面 / 右键菜单是纯干扰；主窗与既有浮窗刻意不接，保留 DevTools 开发能力。
+/// 屏蔽 WebView2 的浏览器相关功能（右键默认菜单、DevTools），只保留应用自身的
+/// 交互。这些属于 WebView2 Settings 层的能力，前端 JS 拦不到（事件不进页面）。
+/// 接入的是截图/录屏的三个窗口（recorder.rs：选区层、录制控制条、贴图窗）与全局
+/// 搜索窗（search_window.rs）：全屏透明选区层上右键菜单是纯干扰；主窗与既有浮窗
+/// 刻意不接，保留 DevTools 开发能力。
+///
+/// 浏览器加速键（Ctrl+R / Ctrl+Shift+R / F5 / Ctrl+Shift+I / Ctrl+P 等）**不在这里关**：
+/// 2026-12-18 随 tauri 2.13 改为建窗时的官方开关
+/// `WebviewWindowBuilder::browser_accelerator_keys(false)`——wry 在 WebView2 初始化时
+/// 调的是同一个 `SetAreBrowserAcceleratorKeysEnabled`，但比建窗后再 `with_webview`
+/// 补一刀更早生效，也不必自己 cast `ICoreWebView2Settings3`（少一处与 webview2-com
+/// 版本的耦合）。右键菜单与 DevTools 两项 tauri 没有对应开关，仍走 COM。
 #[cfg(target_os = "windows")]
 pub fn lockdown_webview(win: &tauri::WebviewWindow) {
     use tauri::webview::PlatformWebview;
-    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
-    use windows_core::Interface;
 
     let _ = win.with_webview(|platform: PlatformWebview| {
         unsafe {
@@ -101,10 +113,6 @@ pub fn lockdown_webview(win: &tauri::WebviewWindow) {
                     let _ = settings.SetAreDefaultContextMenusEnabled(false);
                     // 关闭 F12 等 DevTools
                     let _ = settings.SetAreDevToolsEnabled(false);
-                    // 关闭浏览器加速键（Ctrl+R / Ctrl+Shift+R / F5 / Ctrl+Shift+I / Ctrl+P 等）
-                    if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
-                        let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
-                    }
                 }
             }
         }
@@ -343,11 +351,12 @@ fn schedule_geometry_save(app_handle: &tauri::AppHandle) {
 }
 
 /// 主窗句柄统一入口（ADR 0011 起必须走这里）：
-/// 主窗自「速达应用内打开网页」起内嵌了子 webview（suda-panel），tauri 的
-/// `get_webview_window` 内部校验 is_webview_window（窗口上所有 webview 的 label
-/// 必须都等于窗口 label），多 webview 窗口一律返回 None——按它找主窗会让托盘/
-/// 快捷键/悬浮球/关闭拦截/几何保存/浮窗定位全部静默失效（实测踩过）。
-/// `get_window` 按窗口注册表查 label，不受窗口上有几个 webview 影响。
+/// 主窗自「速达应用内打开网页」起会内嵌子 webview（suda-panel，2026-12-18 起仅在面板
+/// 打开期间存在），tauri 的 `get_webview_window` 内部校验 is_webview_window（窗口上所有
+/// webview 的 label 必须都等于窗口 label），多 webview 窗口一律返回 None——按它找主窗会
+/// 让托盘/快捷键/悬浮球/关闭拦截/几何保存/浮窗定位在面板打开期间全部静默失效（实测踩过）；
+/// 面板按需创建后主窗在单 / 多 webview 之间来回切换，`get_webview_window("main")` 的结果
+/// 时有时无，更不能依赖。`get_window` 按窗口注册表查 label，不受窗口上有几个 webview 影响。
 pub fn main_window(app: &tauri::AppHandle) -> Option<tauri::Window<tauri::Wry>> {
     app.get_window("main")
 }
@@ -852,6 +861,71 @@ pub fn run() {
                     0
                 });
             app.manage(proxy::ProxyState::new(proxy_port));
+            // macOS：扩展内容经该本地 HTTP 服务器承载（/xext/ 路由），入口 URL 需要
+            // 端口才能拼出 http://e-<hash>.localhost:<port>——见 ext_protocol::origin 注释
+            ext_protocol::set_http_port(proxy_port);
+
+            // ===== 扩展 iframe 加载诊断探针（排障用，XHUB_EXT_DIAG=<扩展 id> 时启用）=====
+            // 背景：macOS 上扩展页白屏，但「裸 WKWebView + 真实服务器」整链验证全通，
+            // 需要拿真实 app 内 webview 的行为证据。做法：启动 10 秒（等主窗 SPA 就绪）
+            // 后向主窗 eval 注入探针脚本，动态创建 iframe 加载该扩展真实入口；全部事件
+            // （onload / 桥消息 / 文档状态）经 Image() 回传到内容服务器——host/路径与扩展
+            // 身份不符 → 403，由 proxy.rs 的 [扩展内容] 日志完整记录，无需 GUI 操作。
+            if let Ok(diag_env) = std::env::var("XHUB_EXT_DIAG") {
+                let diag_id = diag_env.trim().to_string();
+                if !diag_id.is_empty() {
+                    let app_handle = app.handle().clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(10));
+                        use tauri::Manager;
+                        let origin = ext_protocol::origin(&diag_id);
+                        let entry = format!("{}/{}/view/index.html", origin, diag_id);
+                        // 双通道回传：事件既写 document.title（Rust 侧轮询读回，不依赖
+                        // 网络层），也经 Image() 打内容服务器（host/路径不匹配扩展身份
+                        // → 403 → [扩展内容] 日志）。两条通道互为备份。
+                        // 导航模式与 useExtensionFrame.load() 修复后完全一致：
+                        // src='about:blank'（销毁旧页）→ 30ms 后设真实入口（错开 WebKit
+                        // 的同周期导航丢弃竞态，见该文件的修复注释）。
+                        let script = format!(
+                            r#"(function(){{var E=[];var O='{origin}';function rep(){{try{{document.title='XHUBDIAG:'+JSON.stringify(E).slice(0,900)}}catch(e){{}}}}function send(m){{E.push(String(m));rep();try{{var i=new Image();i.src=O+'/xdiag/'+encodeURIComponent(String(m));}}catch(e){{}}}}var f=document.createElement('iframe');f.id='xhub-diag-frame';f.style.cssText='position:fixed;top:10px;left:10px;width:420px;height:320px;z-index:2147483647;background:#fff';f.onload=function(){{send('iframe-onload')}};f.onerror=function(){{send('iframe-onerror')}};window.addEventListener('message',function(e){{if(e.source===f.contentWindow){{send('MSG origin='+e.origin+' data='+JSON.stringify(e.data).slice(0,200))}}}});send('probe-start parent-origin='+window.location.origin);document.body.appendChild(f);f.src='about:blank';send('blank-set');setTimeout(function(){{if(!f.isConnected){{return}}f.src='{entry}';send('url-set')}},30);setTimeout(function(){{send('t3s')}},3000);setTimeout(function(){{send('t8s-final')}},8000);}})();"#
+                        );
+                        let eval_ok = match app_handle.get_webview_window("main") {
+                            Some(win) => {
+                                let _ = win.eval(&script);
+                                true
+                            }
+                            None => match app_handle.get_webview("main") {
+                                // 主窗是「Window + 子 webview」多 webview 结构时，
+                                // WebviewWindow 表查不到，走 webview 表（同 setup 里铺底色的写法）
+                                Some(wv) => {
+                                    let _ = wv.eval(&script);
+                                    true
+                                }
+                                None => {
+                                    log::warn!("[探针] 主窗 webview 不可用");
+                                    false
+                                }
+                            },
+                        };
+                        if eval_ok {
+                            log::info!("[探针] 已注入主窗，入口: {entry}");
+                            // 轮询 title 回读事件（12 次 × 1.2s，覆盖探针全部事件）
+                            let mut last = String::new();
+                            for _ in 0..12 {
+                                std::thread::sleep(std::time::Duration::from_millis(1200));
+                                if let Some(win) = crate::main_window(&app_handle) {
+                                    if let Ok(t) = win.title() {
+                                        if t.starts_with("XHUBDIAG:") && t != last {
+                                            last = t.clone();
+                                            log::info!("[探针] 事件: {t}");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
 
             tray::setup(app)?;
             shortcut::setup(app)?;
@@ -875,17 +949,18 @@ pub fn run() {
             // 若 show 早于首帧绘制，也只会闪主题色而非纯白
             // 主题三态：dark，或 system 且系统偏好深色 → 暗色底色；light / 系统浅色 → 亮色
             let config = config::load();
-            // 开机自启动自愈：用户开了自启动、但 Run 键因换目录/被清理工具删除/路径变更而失效时，
-            // 按当前 exe 重写。放在主窗显示前，静默修复，不阻断启动。
+            // 开机自启动已按用户要求移除（2026-10-31，macOS 移植版）：设置页不再提供
+            // 该开关。这里静默清理历史残留——配置开关置回 false、删除可能存在的
+            // LaunchAgent，防止出现「无 UI 可关」的僵尸自启动。
             if config.run_at_startup {
-                match autostart::ensure_registered() {
-                    // 自愈详情已由 ensure_registered 内部记录（键缺失/路径不符两种），
-                    // 这里不再重复写一条
-                    Ok(true) => {}
-                    Ok(false) => {}
-                    Err(e) => log::warn!("开机自启动自愈失败: {e}"),
+                let _guard = config::lock();
+                let mut c = config::load();
+                c.run_at_startup = false;
+                if config::save(&c).is_ok() {
+                    log::info!("[自启动] 功能已移除：配置开关已清理");
                 }
             }
+            let _ = autostart::apply(false);
             let mut dark = config.theme_mode == "dark";
             if config.theme_mode == "system" {
                 dark = matches!(
@@ -976,16 +1051,20 @@ pub fn run() {
             // 预创建通知窗（隐藏常驻）：右下角自绘通知，跨 Win10/11 一致（详见 notify.rs）
             notify::init(app.handle());
 
-            // 预创建导出渲染窗（隐藏常驻）：速记导出 PDF 的静默渲染表面，
-            // 挂轻量 export.html（不加载主 SPA），运行期只 navigate/COM（详见 export_render.rs）
+            // 导出渲染窗只登记页面加载等待状态，**不预创建窗口**（2026-11 内存优化）：
+            // 速记导出 PDF 的静默渲染表面挂轻量 export.html（不加载主 SPA），首次导出时
+            // 按需建、建好后隐藏常驻复用，运行期只 navigate/COM（详见 export_render.rs）
             export_render::init(app.handle());
 
-            // AI 对话独立窗口（无条件预创建隐藏常驻，运行期绝不建窗，详见 chat_window.rs）
+            // AI 对话独立窗口只同步模式位，**不预创建窗口**（2026-11 内存优化）：隐藏
+            // renderer 实测 100MB+，首次唤起时后台线程现场建、建好后隐藏常驻复用
+            // （详见 chat_window.rs）
             chat_window::init(app.handle());
 
-            // 速达「应用内打开网页」：主窗内嵌面板 webview + 独立浏览器窗口池×1
-            // （全部页面收进 tab；无条件预创建隐藏常驻，运行期只 show/hide/navigate/set_bounds，见 suda_browser.rs）
-            suda_browser::init(app.handle());
+            // 速达「应用内打开网页」：启动**零预创建**。主窗内嵌面板（suda-panel）首次打开时
+            // 按需建、关闭即销毁；独立浏览器窗口池×1 首次「在独立窗口打开」时才建（建好后
+            // 常驻复用，全部页面收进 tab）。见 suda_browser.rs
+            suda_browser::init();
 
             // 截图 / GIF 录屏：选区覆盖层 + 录制控制条（无条件预创建隐藏常驻，
             // 运行期只重定位 + 显隐，绝不建窗——快捷键触发必须即时弹出，见 recorder.rs）
@@ -1383,6 +1462,8 @@ pub fn run() {
             commands::set_suda_web_open_mode,
             commands::get_app_info,
             commands::clipboard_list,
+            commands::clipboard_get,
+            commands::clipboard_thumb,
             commands::clipboard_copy,
             commands::clipboard_paste,
             commands::clipboard_toggle_pin,

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { inject, nextTick, ref, watch } from 'vue'
-import { NotebookPen } from 'lucide-vue-next'
+import { NotebookPen } from '@lucide/vue'
 import { useStore } from '../stores/workbench'
 
 const props = defineProps<{ title?: string; hideTitle?: boolean }>()

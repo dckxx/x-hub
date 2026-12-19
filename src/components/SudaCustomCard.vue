@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, inject } from 'vue'
-import { Boxes, File as FileIcon, Globe, Settings2 } from 'lucide-vue-next'
+import { computed, inject, ref } from 'vue'
+import { Boxes, File as FileIcon, Globe, Settings2 } from '@lucide/vue'
 import { useStore } from '../stores/workbench'
 import {
   accentFor,
@@ -8,6 +8,7 @@ import {
   iconSrc,
   useResourceIcon,
 } from '../composables/useResourceIcon'
+import { useSudaDrag } from '../composables/useSudaDrag'
 import {
   sudaCustomConfigured,
   sudaCustomItems,
@@ -20,6 +21,10 @@ import type { Resource } from '../api/tauri'
  * 一格可点击的快捷启动网格——内容来源在配置弹窗里选（手动挑选 / 整个大类 / 指定小类），
  * 点击条目走 store.launchResource（与速达页同一链路：最近使用、网页打开方式分流全生效）。
  * 内容过滤/排序唯一实现在 utils/sudaCustom.ts，与编辑器缩印共用（口径铁律）。
+ *
+ * 卡片支持长按 / 按住拖拽排序（2026-12-16，复用速达页的 useSudaDrag 指针实现）：
+ * 落盘按来源分流——手动挑选 = 改配置里的 resource_ids；大类 / 小类 / 分区 = 全局 sort_order
+ * 的子序列（与速达页同口径：这里拖一下，速达页对应筛选里的顺序同步变化，子集外的资源不动）。
  */
 const props = defineProps<{
   slotId: string
@@ -42,6 +47,47 @@ const configured = computed(() => sudaCustomConfigured(cfg.value))
 
 const { showImageIcon, showWebFallbackIcon, iconText, onIconError } =
   useResourceIcon()
+
+// ---- 拖拽排序（两个及以上条目才有意义）----
+const gridRef = ref<HTMLElement | null>(null)
+const { draggingId, dragOffset, dragOrigin, dropBeforeId, dropAtEnd, onCardPointerDown, swallowClick } =
+  useSudaDrag({
+    gridRef,
+    items,
+    enabled: () => items.value.length > 1,
+    reorder: (ids) => void onReorder(ids),
+    cardSelector: '.sc-item',
+  })
+
+async function onReorder(ids: number[]) {
+  const c = cfg.value
+  if (!c) return
+  if (c.source === 'pinned') {
+    // 手动挑选：展示顺序就是配置里的 resource_ids，拖拽直接改写（已删除的 id 顺手清掉）
+    await store.saveSudaCustomModule({ ...c, resource_ids: ids })
+  } else {
+    await store.reorderResourcesVisible(ids)
+  }
+}
+
+/** 被拖卡片跟手飞行的位移：拖拽中卡片 absolute，先平移回原位再叠加指针位移；
+ *  用独立 translate 属性而非 transform——跟手必须即时，不进 transition 列表 */
+function dragStyleOf(r: Resource) {
+  if (draggingId.value !== r.id) return {}
+  const x = dragOrigin.value.x + dragOffset.value.x
+  const y = dragOrigin.value.y + dragOffset.value.y
+  return { translate: `${x}px ${y}px` }
+}
+
+function onCardClick(r: Resource) {
+  // 拎起过的那次 click 要吞掉，否则「想拖动排序，结果打开了程序」
+  if (swallowClick()) return
+  void onOpen(r)
+}
+
+function onKeyActivate(r: Resource) {
+  void onOpen(r)
+}
 
 function itemStyle(r: Resource) {
   const a = accentFor(r)
@@ -105,46 +151,57 @@ async function onDelete(r: Resource) {
       </button>
     </header>
 
-    <div v-if="configured && items.length" class="sc-grid">
-      <button
-        v-for="r in items"
-        :key="r.id"
-        class="sc-item"
-        type="button"
-        :title="`${r.name}\n${r.target}`"
-        :style="itemStyle(r)"
-        @click="onOpen(r)"
-      >
-        <span class="sc-icon" :class="{ 'has-img': showImageIcon(r) }">
-          <img
-            v-if="showImageIcon(r)"
-            class="sc-img"
-            :src="iconSrc(r.icon!)"
-            alt=""
-            draggable="false"
-            @error="onIconError(r)"
-          />
-          <Globe
-            v-else-if="showWebFallbackIcon(r)"
-            :size="18"
-            :stroke-width="1.7"
-            :style="{ color: 'var(--c-green-ink)' }"
-            aria-hidden="true"
-          />
-          <component
-            v-else-if="r.kind === 'file'"
-            :is="CATEGORY_ICONS[(r.category ?? '其他') as keyof typeof CATEGORY_ICONS] ?? FileIcon"
-            :size="18"
-            :stroke-width="1.7"
-            :style="{ color: 'var(--sc-accent)' }"
-            aria-hidden="true"
-          />
-          <span v-else class="sc-letter" :style="{ color: 'var(--sc-accent-ink)' }">{{
-            iconText(r)
-          }}</span>
-        </span>
-        <span class="sc-name">{{ r.name }}</span>
-      </button>
+    <div v-if="configured && items.length" ref="gridRef" class="sc-grid">
+      <template v-for="r in items" :key="r.id">
+        <div v-if="dropBeforeId === r.id" class="sc-drop-slot" aria-hidden="true" />
+        <!-- 卡片是 div[role=button] 而非 <button>：useSudaDrag 把按钮上的按下当作控件点击、
+             不进入拖拽（速达页 .suda-card 同款）。图标 <img> 禁拖，防原生拖拽被 Tauri 拦截 -->
+        <div
+          class="sc-item"
+          :class="{ 'is-dragging': draggingId === r.id }"
+          :data-id="r.id"
+          role="button"
+          tabindex="0"
+          :title="`${r.name}\n${r.target}`"
+          :style="[itemStyle(r), dragStyleOf(r)]"
+          @click="onCardClick(r)"
+          @pointerdown="onCardPointerDown(r, $event)"
+          @dragstart.prevent
+          @keydown.enter="onKeyActivate(r)"
+          @keydown.space.prevent="onKeyActivate(r)"
+        >
+          <span class="sc-icon" :class="{ 'has-img': showImageIcon(r) }">
+            <img
+              v-if="showImageIcon(r)"
+              class="sc-img"
+              :src="iconSrc(r.icon!)"
+              alt=""
+              draggable="false"
+              @error="onIconError(r)"
+            />
+            <Globe
+              v-else-if="showWebFallbackIcon(r)"
+              :size="18"
+              :stroke-width="1.7"
+              :style="{ color: 'var(--c-green-ink)' }"
+              aria-hidden="true"
+            />
+            <component
+              v-else-if="r.kind === 'file'"
+              :is="CATEGORY_ICONS[(r.category ?? '其他') as keyof typeof CATEGORY_ICONS] ?? FileIcon"
+              :size="18"
+              :stroke-width="1.7"
+              :style="{ color: 'var(--sc-accent)' }"
+              aria-hidden="true"
+            />
+            <span v-else class="sc-letter" :style="{ color: 'var(--sc-accent-ink)' }">{{
+              iconText(r)
+            }}</span>
+          </span>
+          <span class="sc-name">{{ r.name }}</span>
+        </div>
+      </template>
+      <div v-if="dropAtEnd" class="sc-drop-slot" aria-hidden="true" />
     </div>
 
     <div v-else-if="configured" class="sc-empty">
@@ -227,6 +284,8 @@ async function onDelete(r: Resource) {
   /* 滚动条（12px，透明轨道）叠在 6px 内缩上，不挤占网格列宽（同 CountdownCard 口径） */
   padding-right: 6px;
   margin-right: -6px;
+  /* 被拖卡片拖拽期间 position:absolute，这里当它的定位上下文 */
+  position: relative;
 }
 .sc-item {
   display: flex;
@@ -246,6 +305,32 @@ async function onDelete(r: Resource) {
 }
 .sc-item:active {
   transform: scale(0.94);
+}
+/* 拖拽排序（与速达页 .suda-card.is-dragging 同款）：脱离文档流跟手飞行，腾出的格子由
+   .sc-drop-slot 补上、网格项数恒为 N（否则插槽多占一格把整片网格挤到下一行）；
+   浮起放大与阴影走短过渡，位移走独立 translate 属性即时跟手 */
+.sc-item.is-dragging {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transition: scale 0.12s ease-out, box-shadow 0.12s ease-out;
+  scale: 1.04;
+  z-index: 60;
+  cursor: grabbing;
+  /* 飞行时给实心底：卡片常态透明，叠在别的卡片上会糊成一片 */
+  background: var(--bg-card-solid);
+  box-shadow: var(--shadow-dock);
+}
+.sc-item.is-dragging:active {
+  /* 按住的 :active 缩放与拖拽的浮起放大叠加会抖，拖拽中位置完全由指针决定 */
+  transform: none;
+}
+.sc-drop-slot {
+  align-self: stretch;
+  min-height: 64px;
+  border: 2px dashed var(--brand-500);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--brand-500) 6%, transparent);
 }
 .sc-icon {
   width: 34px;

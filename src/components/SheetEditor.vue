@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { LoaderCircle, Sheet, Trash2, TriangleAlert } from 'lucide-vue-next'
+import { LoaderCircle, Sheet, Trash2, TriangleAlert } from '@lucide/vue'
 import type { Note } from '../api/tauri'
 import { isTauri, tauriApi } from '../api/tauri'
 import { sheetStoredNameFromContent } from '../utils/noteSheetRef'

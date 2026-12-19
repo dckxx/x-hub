@@ -21,11 +21,12 @@ import {
   Trash2,
   Wrench,
   X,
-} from 'lucide-vue-next'
+} from '@lucide/vue'
 import { isTauri, tauriApi, type InstalledBrowser, type Resource, type ResourceZone } from '../api/tauri'
 import { categorize } from '../utils/categories'
 import { useStore } from '../stores/workbench'
 import { reportClientError } from '../utils/error-report'
+import { IS_MAC } from '../utils/platform'
 import { accentOf, fileAccentOf, iconSrc, useResourceIcon } from '../composables/useResourceIcon'
 import { useAdaptivePolling } from '../composables/useAdaptivePolling'
 import { useSudaDrag } from '../composables/useSudaDrag'
@@ -384,7 +385,7 @@ const { draggingId, dragOffset, dragOrigin, dropBeforeId, dropAtEnd, onCardPoint
     gridRef,
     items: visibleResources,
     enabled: () => activeFilter.value !== '常用' && !zoneMode.value,
-    reorder: (ids) => void onReorderVisible(ids),
+    reorder: (ids) => void store.reorderResourcesVisible(ids),
   })
 
 // ---- 速达分区（「全部」tab 自定义成组陈列，独立于小类）----
@@ -759,22 +760,6 @@ function openZoneMoveMenu(anchor: { clientX: number; clientY: number }, r: Resou
   openMenu({ clientX: anchor.clientX, clientY: anchor.clientY } as MouseEvent, items)
 }
 
-/** 可见项新顺序 → 全表顺序：可见项占住它在全表里的原有槽位，其余项不动 */
-function onReorderVisible(visibleIds: number[]) {
-  const all = store.state.resources
-  const pos = new Set(visibleIds)
-  const slots: number[] = []
-  all.forEach((r, i) => {
-    if (pos.has(r.id)) slots.push(i)
-  })
-  const result = all.map((r) => r.id)
-  visibleIds.forEach((id, k) => {
-    const slot = slots[k]
-    if (slot != null) result[slot] = id
-  })
-  void store.reorderResources(result)
-}
-
 /** 被拖卡片跟手飞行的位移；非拖拽态不给 inline 样式，让位给 hover 位移。
  *  卡片拖拽时是 absolute（脱离流，见 .suda-card.is-dragging），所以要先平移到原位再叠加位移。
  *  这里刻意用独立的 `translate` 属性而不是 `transform`：位移必须即时跟手（不能进过渡列表），
@@ -983,12 +968,14 @@ async function onResourceContext(e: MouseEvent, r: Resource) {
   if (batchMode.value) return
   const items: ContextMenuItem[] = [{ label: '打开', onClick: () => onOpen(r) }]
   const isApp = r.kind === 'app'
-  if (isApp) {
+  // UAC 提权是 Windows 专属（PowerShell Start-Process -Verb RunAs）；macOS 无对应语义，不显示
+  if (isApp && !IS_MAC) {
     items.push({ label: '以管理员身份运行', onClick: () => void onOpenAsAdmin(r) })
   }
   // 「打开文件所在位置」只对本地路径型资源有意义（程序/文件），网页没有所在目录
   if (r.kind !== 'web') {
-    items.push({ label: '打开文件所在位置', onClick: () => void onRevealInExplorer(r) })
+    // 平台用语：Windows 是资源管理器的「打开文件所在位置」，macOS 是访达的「在访达中显示」
+    items.push({ label: IS_MAC ? '在访达中显示' : '打开文件所在位置', onClick: () => void onRevealInExplorer(r) })
   }
   // smb/ftp 等远程协议只有系统能打开：内嵌面板/独立窗口/指定浏览器入口只对 http(s) 出
   let isWeb = false
@@ -2410,9 +2397,6 @@ function cardAccentStyle(r: Resource) {
   border-radius: var(--radius-md);
   background: color-mix(in srgb, var(--brand-500) 6%, transparent);
 }
-:global(body.suda-dragging) {
-  cursor: grabbing;
-  user-select: none;
-  -webkit-user-select: none;
-}
+/* body.suda-dragging 的全局光标/禁选规则在 style.css（工作台的自定义速达 / 最近使用卡片复用同一套拖拽，
+   那些场景下本组件未必挂载，scoped 样式注入不到） */
 </style>

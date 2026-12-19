@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { MessageSquare } from 'lucide-vue-next'
+import { MessageSquare } from '@lucide/vue'
 import {
   isUnauthorizedMessage,
   requestOpenExtensionSettings,

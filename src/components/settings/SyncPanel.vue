@@ -13,7 +13,7 @@ import {
   Smartphone,
   QrCode as QrCodeIcon,
   X,
-} from 'lucide-vue-next';
+} from '@lucide/vue';
 import { isTauri, tauriApi } from '../../api/tauri';
 import type { SyncDeviceInfo, SyncStatus } from '../../api/tauri';
 import { useStore } from '../../stores/workbench';

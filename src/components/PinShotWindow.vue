@@ -3,7 +3,7 @@ import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { X } from 'lucide-vue-next'
+import { X } from '@lucide/vue'
 import { isTauri, tauriApi } from '../api/tauri'
 
 // 贴图窗口（盯住功能）：截图钉在屏幕上置顶展示，可拖动、随时参考。

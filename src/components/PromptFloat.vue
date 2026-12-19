@@ -2,7 +2,7 @@
 import { inject, onBeforeUnmount, onMounted, ref } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen } from '@tauri-apps/api/event'
-import { Boxes, Pin, PinOff, X } from 'lucide-vue-next'
+import { Boxes, Pin, PinOff, X } from '@lucide/vue'
 import { isTauri } from '../api/tauri'
 import { useStore } from '../stores/workbench'
 import { useTheme } from '../composables/useTheme'

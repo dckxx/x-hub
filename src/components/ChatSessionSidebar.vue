@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Pencil, Plus, Trash2 } from 'lucide-vue-next'
+import { Pencil, Plus, Trash2 } from '@lucide/vue'
 import type ChatPanel from './ChatPanel.vue'
 import type { ChatSession } from '../api/tauri'
 

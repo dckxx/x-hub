@@ -12,7 +12,7 @@ import {
   Thermometer,
   Droplets,
   Wind,
-} from 'lucide-vue-next'
+} from '@lucide/vue'
 import { useStore } from '../stores/workbench'
 import { describeWeather } from '../utils/weather'
 

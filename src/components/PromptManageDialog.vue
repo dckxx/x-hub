@@ -10,7 +10,7 @@ import {
   watch,
   type ComponentPublicInstance,
 } from 'vue'
-import { Pencil, Pin, Plus, Trash2, X } from 'lucide-vue-next'
+import { Pencil, Pin, Plus, Trash2, X } from '@lucide/vue'
 import { useFocusTrap } from '../composables/useFocusTrap'
 import { useStore } from '../stores/workbench'
 import { isTauri, tauriApi } from '../api/tauri'

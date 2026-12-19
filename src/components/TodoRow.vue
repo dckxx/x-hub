@@ -16,7 +16,7 @@ import {
   Sun,
   Trash2,
   X,
-} from 'lucide-vue-next'
+} from '@lucide/vue'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import { useStore } from '../stores/workbench'
 import { tauriApi } from '../api/tauri'

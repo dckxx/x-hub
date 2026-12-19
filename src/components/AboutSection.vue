@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { inject, onMounted, ref } from 'vue'
-import { ExternalLink, RefreshCw } from 'lucide-vue-next'
+import { ExternalLink, RefreshCw } from '@lucide/vue'
 import { isTauri, tauriApi } from '../api/tauri'
 import { useStore } from '../stores/workbench'
 

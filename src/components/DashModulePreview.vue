@@ -38,7 +38,7 @@ import {
   StickyNote,
   Sun,
   Timer,
-} from 'lucide-vue-next'
+} from '@lucide/vue'
 import { accentFor, accentOf, iconSrc, isImageIcon, CATEGORY_ICONS } from '../composables/useResourceIcon'
 import { dashModuleTitle } from '../composables/useDashboardLayout'
 import { dashPreviewData } from '../composables/useDashPreviewData'

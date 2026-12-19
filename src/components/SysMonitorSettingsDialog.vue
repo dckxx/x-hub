@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, toRef, watch } from 'vue'
 import { inject } from 'vue'
-import { Check, ChevronDown, ChevronUp, RotateCcw } from 'lucide-vue-next'
+import { Check, ChevronDown, ChevronUp, RotateCcw } from '@lucide/vue'
 import { useStore } from '../stores/workbench'
 import { useFocusTrap } from '../composables/useFocusTrap'
 import {

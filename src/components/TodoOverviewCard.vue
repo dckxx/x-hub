@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { ArrowRight, ListTodo } from 'lucide-vue-next'
+import { ArrowRight, ListTodo } from '@lucide/vue'
 import { useStore } from '../stores/workbench'
 
 const props = defineProps<{ onOpenDetail?: () => void; title?: string; hideTitle?: boolean }>()

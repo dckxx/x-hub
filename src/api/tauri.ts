@@ -286,6 +286,27 @@ export interface ClipboardItem {
   updated_at: string
 }
 
+/** 剪贴板历史**列表项**（`clipboardList` 返回）：content 只是前 200 字符的预览、不带 html。
+ *  列表单行省略只看得到前几十字符，每页 50 条不再把全量正文经 IPC 搬运。
+ *  ⚠️ 需要全文的动作（存为速记 / 加入提示词库）先走 `clipboardGet(id)` 取整条；
+ *  粘贴/复制按 id 交给后端（`clipboardPaste` / `clipboardCopy`），不受影响。 */
+export interface ClipboardListItem {
+  id: number
+  /** 前 200 字符的预览，**不是全文** */
+  content: string
+  /** 来源应用 */
+  source_app: string | null
+  is_pinned: boolean
+  /** 条目类型：text / image / file */
+  kind: 'text' | 'image' | 'file'
+  /** 图片快照原图路径（kind=image 时非空）；列表展示用 `clipboardThumb` 的缩略图 */
+  image_path: string | null
+  /** 文件路径列表（kind=file 时非空） */
+  file_paths: string[]
+  created_at: string
+  updated_at: string
+}
+
 export interface ClipboardInfo {
   paused: boolean
   max_items: number
@@ -401,7 +422,7 @@ export interface AppConfig {
   shot_shortcut: string
   /** GIF 录制呼出快捷键（默认 Ctrl+Shift+G）：唤起选区层，框选后设帧率/时长再录 */
   recorder_shortcut: string
-  /** GIF 保存目录（空 = 默认 数据根\captures；失效时后端自动回退默认） */
+  /** GIF 保存目录（空 = 默认 数据根/captures；失效时后端自动回退默认） */
   recorder_save_dir: string
   /** GIF 录制默认帧率（1-60，默认 20；选区层不再逐次选择） */
   recorder_fps: number
@@ -431,6 +452,11 @@ export interface AppConfig {
   suda_panel_toolbar: boolean
   /** 速达卡片/图标全局缩放档位（issue #37）：0.8 小 / 1.0 标准 / 1.2 大 / 1.4 特大；分区级可覆盖 */
   suda_icon_scale: number
+  /** 工作台「最近使用」卡片手动排序的资源 id 序（空 = 未拖过，按启动时间自动排）；
+   *  口径见 utils/recentOrder.ts，真卡与缩印预览共用 */
+  recent_manual_order: number[]
+  /** 最近一次手动排序的时刻（毫秒时间戳）：晚于它启动的条目算「新启动」插到手动序之前 */
+  recent_manual_at: number
   /** 记录剪贴板图片（默认开启） */
   clipboard_image_enabled: boolean
   /** 记录剪贴板文件（默认开启） */
@@ -957,17 +983,9 @@ export interface DataPathInfo {
   mode: 'default' | 'custom' | 'portable'
 }
 
-/** 开机自启动真实状态：区分「用户意图」与「系统里是否真的会生效」 */
-export interface AutostartStatus {
-  /** 是否真正会开机自启 = configured && registered && !os_disabled */
-  enabled: boolean
-  /** 用户开关意图（config.run_at_startup） */
-  configured: boolean
-  /** Run 键存在且指向当前 exe */
-  registered: boolean
-  /** 被任务管理器/安全软件在启动项里禁用 */
-  os_disabled: boolean
-}
+// 开机自启动已按用户要求移除（2026-10-31，macOS 移植版）：后端命令仍在
+//（留作后续恢复入口），前端不再提供设置项与调用。
+
 
 export interface WeatherCurrent {
   temperature: number
@@ -1757,12 +1775,13 @@ export const tauriApi = {
   setShotShortcut: (value: string) => invoke<string>('set_shot_shortcut', { value }),
   setRecorderShortcut: (value: string) => invoke<string>('set_recorder_shortcut', { value }),
   /** 启用/禁用某个可自定义全局快捷键（禁用保留键值，只注销热键） */
-  setShortcutEnabled: (kind: 'main' | 'clipboard' | 'search' | 'chat' | 'notes' | 'shot' | 'recorder', enabled: boolean) =>
-    invoke<void>('set_shortcut_enabled', { kind, enabled }),
+  setShortcutEnabled: (
+    kind: 'main' | 'clipboard' | 'search' | 'chat' | 'notes' | 'shot' | 'recorder',
+    enabled: boolean,
+  ) => invoke<void>('set_shortcut_enabled', { kind, enabled }),
   // ---- 截图 / GIF 录屏（recorder.rs；选区层与控制条两窗由后端预创建复用） ----
   /** 唤起全屏选区层（mode：shot 框选松手即出图 / record 框选后设帧率时长再录） */
-  recorderOpenOverlay: (mode: 'shot' | 'record') =>
-    invoke<void>('recorder_open_overlay', { mode }),
+  recorderOpenOverlay: (mode: 'shot' | 'record') => invoke<void>('recorder_open_overlay', { mode }),
   /** 收起选区层（Esc 取消；只隐藏，窗口复用） */
   recorderCloseOverlay: () => invoke<void>('recorder_close_overlay'),
   /** 截图：框选区域采单帧 + 标注（画笔/矩形/圆形）合成，复制剪贴板（不落盘） */
@@ -1784,11 +1803,8 @@ export const tauriApi = {
   recorderStop: () => invoke<RecorderResult>('recorder_stop'),
   /** 取消录制：丢弃数据并清临时文件 */
   recorderCancel: () => invoke<void>('recorder_cancel'),
-  /** 在资源管理器中定位产物文件 */
+  /** 在资源管理器/Finder 中定位产物文件 */
   recorderReveal: (path: string) => invoke<void>('recorder_reveal', { path }),
-  getRunAtStartup: () =>
-    invoke<AutostartStatus>('get_run_at_startup'),
-  setRunAtStartup: (enabled: boolean) => invoke<void>('set_run_at_startup', { enabled }),
   getStartupHidden: () => invoke<boolean>('get_startup_hidden'),
   /** 右下角通知窗：前端上报内容高度→后端锚定工作区右下角并显示 */
   noticeReady: () => invoke<void>('notice_ready'),
@@ -1964,15 +1980,20 @@ export const tauriApi = {
   setCountdownCardVisible: (visible: boolean) =>
     invoke<void>('set_countdown_card_visible', { visible }),
   // ---- 剪贴板历史 ----
+  /** 列表项只是预览（content 前 200 字、无 html）；全文走 clipboardGet */
   clipboardList: (keyword?: string, limit?: number, offset?: number) =>
-    invoke<ClipboardItem[]>('clipboard_list', {
+    invoke<ClipboardListItem[]>('clipboard_list', {
       keyword: keyword ?? null,
       limit: limit ?? 50,
       offset: offset ?? 0,
     }),
+  /** 单条完整内容（含 html 与全文 content） */
+  clipboardGet: (id: number) => invoke<ClipboardItem>('clipboard_get', { id }),
+  /** 图片条目的列表缩略图绝对路径（无缓存时后端现生成）；展示用，复制/粘贴/导出仍走原图 */
+  clipboardThumb: (id: number) => invoke<string>('clipboard_thumb', { id }),
   clipboardCopy: (id: number) => invoke<void>('clipboard_copy', { id }),
   clipboardPaste: (id: number) => invoke<void>('clipboard_paste', { id }),
-  clipboardTogglePin: (id: number) => invoke<ClipboardItem>('clipboard_toggle_pin', { id }),
+  clipboardTogglePin: (id: number) => invoke<ClipboardListItem>('clipboard_toggle_pin', { id }),
   clipboardDelete: (id: number) => invoke<void>('clipboard_delete', { id }),
   clipboardClear: () => invoke<void>('clipboard_clear'),
   clipboardSetPaused: (paused: boolean) => invoke<void>('clipboard_set_paused', { paused }),

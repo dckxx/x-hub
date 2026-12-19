@@ -14,11 +14,12 @@ import { createTable } from '@milkdown/kit/preset/gfm'
 import { Fragment, Slice, type Node as ProseNode, type Schema } from '@milkdown/kit/prose/model'
 import type { EditorView } from '@milkdown/kit/prose/view'
 import { NodeSelection, TextSelection, type EditorState } from '@milkdown/kit/prose/state'
-import { Code2, Columns2, Copy, Eye, Link2, PencilLine, Plus, Smile, Sparkles, Tag as TagIcon, WandSparkles, Waypoints, X } from 'lucide-vue-next'
+import { Code2, Columns2, Copy, Eye, Link2, PencilLine, Plus, Smile, Sparkles, Tag as TagIcon, WandSparkles, Waypoints, X } from '@lucide/vue'
 import { isPlatformModel, isTauri, tauriApi, PLATFORM_ENTRY_NAME, type Note, type NoteLinks, type Tag } from '../api/tauri'
 import { cleanModelMarkdownNoise } from '../utils/markdownLines'
 import { useStore } from '../stores/workbench'
 import { normalizeShortcutDisplay } from '../composables/useShortcutRecorder'
+import { IS_MAC } from '../utils/platform'
 import { attachBlockDrag } from '../utils/blockDrag'
 import { guessCodeLanguage, hasMarkdownSyntax, looksLikeCode, normalizeClipboardText, splitPlainTextLines, unwrapFencedCode } from '../utils/pasteCode'
 import { beautifyNoteMarkdown } from '../utils/markdownBeautify'
@@ -70,7 +71,7 @@ const showToast = inject<((message: string) => void) | undefined>('showToast', u
 /** 空态快捷键提示与设置 → 快捷键同源同格式（键值 + 启用开关）；禁用时不出键提示 */
 const notesShortcutHint = computed(() =>
   store.state.config.notes_shortcut_enabled
-    ? normalizeShortcutDisplay(store.state.config.notes_shortcut || 'Ctrl+Shift+N')
+    ? normalizeShortcutDisplay(store.state.config.notes_shortcut || (IS_MAC ? 'Cmd+Shift+N' : 'Ctrl+Shift+N'))
     : '',
 )
 
@@ -440,7 +441,7 @@ function attachCodePasteListener(root: HTMLElement, view: EditorView): () => voi
  *
  * ⚠️ **不要用硬换行（hardbreak）拼段内换行**：Crepe 的段落是
  * `.milkdown .ProseMirror p { line-height: 1.5; padding: 4px 0 }`（theme/common/reset.css），
- * 段落之间自带 4+4px 间距；hardbreak 只是行内换行，同一段里堆多行会比手敲的紧一半
+ * 本文件样式把段落 padding 收紧为 2px 0（段落之间自带 2+2px 间距）；hardbreak 只是行内换行，同一段里堆多行会比手敲的紧一半
  * （2026-11-05 用户反馈「粘贴的行距和手输的不一致」）。顺带：硬换行节点在 Crepe 里叫
  * `hardbreak`（不是 prosemirror 基线的 `hard_break`），取错名字还会静默丢掉换行——
  * 复制方向同款坑见 utils/clipboardPlainText.ts。
@@ -1379,7 +1380,9 @@ async function resolveAiModelLabel() {
     } else if (v.startsWith('platform:')) {
       aiModelLabel.value = `${v.slice('platform:'.length)}（平台）`
     } else {
-      const m = (await tauriApi.getChatModels()).find((x) => !isPlatformModel(x) && x.name === v)
+      // 配置存的是模型条目 id（老配置为模型名），与后端 resolve_note_ai_model 同口径：先 id 后名字
+      const custom = (await tauriApi.getChatModels()).filter((x) => !isPlatformModel(x))
+      const m = custom.find((x) => x.id === v) ?? custom.find((x) => x.name === v)
       aiModelLabel.value = m ? `${m.name}（${m.provider_name || '未命名供应商'}）` : ''
     }
   } catch {
@@ -3974,6 +3977,12 @@ html[data-wallpaper-clear='1'] .crepe-root .milkdown {
   padding: 20px 72px;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+/* 段落间距：Crepe 默认 padding 4px 0（相邻段合计 8px），收紧为上下 2px（合计 4px）。
+   段落行高仍沿用 Crepe 的 line-height: 1.5 */
+.crepe-root .milkdown .ProseMirror p {
+  padding: 2px 0;
 }
 
 /* 长行在栏宽内折行，不再把整块编辑区撑出横向滚动。

@@ -3,7 +3,7 @@ import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from 'vue
 import { marked, Renderer } from 'marked'
 import DOMPurify from 'dompurify'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { Check, ChevronDown, CircleOff, Copy, MessageSquare, PanelRightClose, Plus, Send, Settings2, Square, X, Zap } from 'lucide-vue-next'
+import { Check, ChevronDown, CircleOff, Copy, MessageSquare, PanelRightClose, Plus, Send, Settings2, Square, X, Zap } from '@lucide/vue'
 import { PLATFORM_ENTRY_NAME, isPlatformModel, isTauri, tauriApi, type AccountStatus, type AgentApprovalAsk, type AppConfig, type ChatMessage, type ChatModelConfig, type ChatSession, type ChatStreamEvent } from '../api/tauri'
 import AppSelect from './AppSelect.vue'
 
@@ -303,22 +303,38 @@ const modelOptions = computed(() => {
   }
   for (const m of models.value) {
     if (isPlatformModel(m)) continue
-    opts.push({ value: m.name, label: modelLabel(m), group: modelGroup(m) })
+    // value 用模型**条目 id**而不是模型名：两个供应商可以提供同名模型（两个中转站都有
+    // gpt-4o），用名字做 value 下拉里两项会同时高亮、后端 pick_chat_model 也只能命中
+    // 第一条（2026-12-16 修）。会话/全局记忆随之存 id；老数据存的模型名按名字兼容解析
+    opts.push({ value: m.id, label: modelLabel(m), group: modelGroup(m) })
   }
   return opts
 })
 const hasModels = computed(() => modelOptions.value.length > 0)
 
-// 会话里存的模型名 → 下拉显示值：平台的具体模型名（历史会话）统一归到平台入口
-function displayModelName(name: string): string {
-  const m = models.value.find((x) => x.name === name)
-  return m && isPlatformModel(m) ? PLATFORM_ENTRY_NAME : name
+/** 会话/配置里存的模型键 → 下拉 value（模型条目 id 或平台入口名）。
+ *  老会话存的是模型名（含历史会话存的具体平台模型名），按名字找到条目后归一成 id；
+ *  找不到（模型已删）返回空串，调用方回落默认项。 */
+function modelKeyOf(stored: string): string {
+  if (!stored) return ''
+  if (stored === PLATFORM_ENTRY_NAME) return PLATFORM_ENTRY_NAME
+  const m = models.value.find((x) => x.id === stored) ?? models.value.find((x) => x.name === stored)
+  if (!m) return ''
+  return isPlatformModel(m) ? PLATFORM_ENTRY_NAME : m.id
+}
+
+/** 打开会话时的选中值：模型清单已就绪就归一成条目 id；清单还没到（挂载时与会话加载并行）
+ *  先原样持有会话键，loadModels 归一时再转——不能在这里回落默认项，否则会悄悄换掉
+ *  会话自己选的模型。 */
+function sessionModelValue(stored: string): string {
+  if (models.value.length === 0) return stored
+  return modelKeyOf(stored) || defaultModelName()
 }
 
 // 默认选中项：默认模型是平台条目（或只有平台条目）时用平台入口
 function defaultModelName(): string {
   const def = models.value.find((m) => m.is_default)
-  if (def) return displayModelName(def.name)
+  if (def) return isPlatformModel(def) ? PLATFORM_ENTRY_NAME : def.id
   return modelOptions.value[0]?.value ?? ''
 }
 
@@ -327,7 +343,7 @@ const selectedReady = computed(() => {
   if (selectedModel.value === PLATFORM_ENTRY_NAME) {
     return platformEnabled.value && accountLoggedIn.value
   }
-  return !!models.value.find((m) => m.name === selectedModel.value)?.has_api_key
+  return !!models.value.find((m) => m.id === selectedModel.value)?.has_api_key
 })
 
 // 绿点不亮时的一句缘由（悬停可见），把「为什么发不了」说在发送之前
@@ -413,7 +429,7 @@ async function openSession(id: number) {
   restoreToolCards(msgs)
   await restorePendingApprovals(id)
   if (s) {
-    selectedModel.value = displayModelName(s.model_name)
+    selectedModel.value = sessionModelValue(s.model_name)
     // 同步本地会话条目（标题 / token 等可能已变化）
     const i = sessions.value.findIndex((x) => x.id === id)
     if (i >= 0) sessions.value = sessions.value.map((x) => (x.id === id ? s : x))
@@ -425,10 +441,10 @@ async function openSession(id: number) {
 
 /// 把界面当前选中的模型写回当前会话。
 ///
-/// **发送时后端只认会话里存的 model_name**（`send_chat_message` 按它解析模型配置），
-/// 所以显示归一之后必须落库，否则会出现「界面显示 A、实际按 B 发」的错位：最典型的
-/// 就是关掉平台额度后，老会话存的「x-hub 平台」已不可用，界面看着是别的模型、
-/// 一发却报「平台额度未开启」。
+/// **发送时后端只认会话里存的 model_name**（`send_chat_message` 按它解析模型配置，键 =
+/// 平台入口名或模型条目 id），所以显示归一之后必须落库，否则会出现「界面显示 A、实际按 B 发」
+/// 的错位：最典型的就是关掉平台额度后，老会话存的「x-hub 平台」已不可用，界面看着是别的模型、
+/// 一发却报「平台额度未开启」。老会话存的模型名也在这里顺带写成条目 id。
 async function commitSessionModel() {
   if (!isTauri() || !selectedModel.value) return
   const s = sessions.value.find((x) => x.id === activeSessionId.value)
@@ -534,15 +550,17 @@ async function loadModels() {
     // 读不到配置就保持当前值，不影响对话
   }
   applyDefaultPerm(cfg)
-  // 归一当前选中值：历史会话存的可能是某个具体平台模型名（平台已折叠成入口）、
-  // 也可能是已被移除的自备模型 —— 都回落到默认项
-  const cur = displayModelName(selectedModel.value)
-  if (modelOptions.value.some((o) => o.value === cur)) {
+  // 归一当前选中值：历史会话存的可能是某个具体平台模型名（平台已折叠成入口）或自备模型名
+  // （统一转成条目 id），也可能是已被移除的自备模型 —— 前两者归一保留，后者回落到默认项
+  const cur = modelKeyOf(selectedModel.value)
+  if (cur && modelOptions.value.some((o) => o.value === cur)) {
     selectedModel.value = cur
   } else {
     // 没有会话挂着的实例从全局记忆恢复上次选择；会话实例由 openSession 按会话自己的
-    // model_name 恢复，不掺入全局值。记忆值也不在 options（模型被删/下架）时仍回落默认项
-    const remembered = activeSessionId.value === null ? (cfg?.chat_selected_model ?? '') : ''
+    // model_name 恢复，不掺入全局值。记忆值先经 modelKeyOf 归一（老配置存的是模型名），
+    // 归一后也不在 options（模型被删/下架）时仍回落默认项
+    const rememberedRaw = activeSessionId.value === null ? (cfg?.chat_selected_model ?? '') : ''
+    const remembered = modelKeyOf(rememberedRaw)
     selectedModel.value =
       remembered && modelOptions.value.some((o) => o.value === remembered)
         ? remembered
@@ -552,7 +570,8 @@ async function loadModels() {
 }
 
 /** 权限档快捷切换的初始值 = 设置里的持久默认档（#t47）。
- *  refreshModels（模型配置保存后）也会重走这里：设置改了默认档，面板即刻对齐 */
+ *  loadModels（模型配置保存 / 平台对账后经 chat-models-changed 触发）也会重走这里：
+ *  设置改了默认档，面板即刻对齐 */
 function applyDefaultPerm(cfg: AppConfig | null) {
   const mode = cfg?.agent_permission_mode
   if (mode === 'readonly' || mode === 'full') {
@@ -1017,8 +1036,11 @@ onMounted(async () => {
     emit('resized', w, h)
   }
   await Promise.all([loadSessions(), loadModels()])
-  // 平台模型清单后台对账（约定 33 自愈）后刷新：服务端加减模型时，已打开的
-  // 对话面板不必重开也能拿到新清单（loadModels 会顺带归一当前选中值）
+  // 模型配置落盘后刷新，两个触发源（约定 33）：① 平台模型清单后台对账（服务端加减模型）；
+  // ② 设置页保存供应商 / 切换平台额度开关（`save_chat_models`，2026-12-15 修「增删改供应商后
+  // 下拉仍是历史数据」——此前只有 ① 广播，本组件的 models 是私有快照、不读 store）。
+  // 已打开的对话面板不必重开就能拿到新清单，loadModels 会顺带归一当前选中值
+  // （被删的模型回落默认项并写回会话）
   unlistenModelsChanged = await listen('chat-models-changed', () => {
     void loadModels()
   })
@@ -1056,9 +1078,6 @@ async function renameSession(id: number, title: string) {
 }
 
 defineExpose({
-  refreshModels: () => {
-    void loadModels()
-  },
   /** 独立窗口唤起时重新拉会话与模型（期间主窗可能新建会话/改动模型配置）；
    * 隐藏期间 unload() 卸过消息的话，这里把当前会话的消息拉回来 */
   refresh: () => {

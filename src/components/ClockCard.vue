@@ -10,7 +10,7 @@ import {
   CloudSun,
   Quote,
   Sun,
-} from 'lucide-vue-next'
+} from '@lucide/vue'
 import { useStore } from '../stores/workbench'
 import { randomLocalQuote } from '../utils/quotes'
 import { describeWeather } from '../utils/weather'

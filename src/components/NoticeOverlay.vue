@@ -5,7 +5,7 @@
 // 入/出场动画交给 <TransitionGroup>，用其 after-enter / after-leave 事件再量高（离场卡片仍占位到动画结束）。
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { listen } from '@tauri-apps/api/event'
-import { Bell, CheckCircle2, Clock, X } from 'lucide-vue-next'
+import { Bell, CheckCircle2, Clock, X } from '@lucide/vue'
 import { isTauri, tauriApi } from '../api/tauri'
 
 // 标记为通知浮窗：窗口透明，body 透明，只显示卡片堆叠本体

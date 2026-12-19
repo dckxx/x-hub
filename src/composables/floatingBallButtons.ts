@@ -10,7 +10,7 @@ import {
   Puzzle,
   Search,
   Settings,
-} from 'lucide-vue-next'
+} from '@lucide/vue'
 
 /** 环形菜单按钮上限（与 Rust floating_ball::MAX_BUTTONS 一致） */
 export const FLOATING_BALL_MAX_BUTTONS = 8

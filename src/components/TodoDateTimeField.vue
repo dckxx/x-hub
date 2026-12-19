@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, shallowRef, watch } from 'vue'
-import { CalendarDays, ChevronLeft, ChevronRight, X } from 'lucide-vue-next'
+import { CalendarDays, ChevronLeft, ChevronRight, X } from '@lucide/vue'
 import {
   DatePickerCalendar,
   DatePickerCell,

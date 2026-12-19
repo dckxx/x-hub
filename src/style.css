@@ -943,6 +943,15 @@ html, body, * {
   opacity: 1;
   pointer-events: auto;
 }
+
+/* 卡片拖拽排序进行中（useSudaDrag / useSudaZoneDrag 起拖时加、松手时移除）：全局光标与禁选。
+   速达页、工作台「自定义速达」与「最近使用」卡片共用同一套拖拽实现，规则必须放在全局——
+   写在某个组件的 scoped 样式里，其它入口拖拽时那个组件未必挂载、注入不到 */
+body.suda-dragging {
+  cursor: grabbing;
+  user-select: none;
+  -webkit-user-select: none;
+}
 /* 沉浸模式（ADR 0003 受控例外）：卡片基底大幅降 alpha 并启用 backdrop-filter 局部取景模糊，
    壁纸在卡片间隙完整清晰展示。仅作用于静态 .card 表面，动画/滚动密集元素仍然禁用 backdrop-filter */
 html[data-immersive='1'] .card {

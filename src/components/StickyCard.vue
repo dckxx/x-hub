@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { PanelTopClose, StickyNote } from 'lucide-vue-next'
+import { PanelTopClose, StickyNote } from '@lucide/vue'
 import { useStore } from '../stores/workbench'
 
 const props = defineProps<{ slot: 1 | 2; title?: string; hideTitle?: boolean }>()

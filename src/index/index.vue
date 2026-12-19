@@ -28,7 +28,7 @@ import type { Countdown, ExtensionEntry, Note, RecorderResult, Resource, Todo } 
 import { playChime } from '../utils/chime'
 import { hasFloatingSurface } from '../utils/floatingSurface'
 import { isTargetMissingError } from '../utils/launchError'
-import { FileText, FolderOpen, LayoutDashboard, ListTodo, MessageSquare, MoreHorizontal, Puzzle, Settings, ChevronLeft, ChevronRight } from 'lucide-vue-next'
+import { FileText, FolderOpen, LayoutDashboard, ListTodo, MessageSquare, MoreHorizontal, Puzzle, Settings, ChevronLeft, ChevronRight } from '@lucide/vue'
 import type { Component } from 'vue'
 import { useTheme } from '../composables/useTheme'
 import { broadcastThemeToFrames } from '../composables/themeTokens'

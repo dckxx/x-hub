@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, onBeforeUnmount, onMounted, ref, toRef, useId, watch } from 'vue'
-import { Bug, CircleHelp, Globe, Info, Lightbulb, MessageSquare, Send, X } from 'lucide-vue-next'
+import { Bug, CircleHelp, Globe, Info, Lightbulb, MessageSquare, Send, X } from '@lucide/vue'
 import { isTauri, tauriApi, type ExtensionFeedbackKind } from '../api/tauri'
 import { useFocusTrap } from '../composables/useFocusTrap'
 import { buildFeedbackDiagnostics, currentAppVersion } from '../utils/feedbackDiagnostics'

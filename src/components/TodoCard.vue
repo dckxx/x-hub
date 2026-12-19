@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, provide, ref, watch } from 'vue'
-import { ArrowRight, ListTodo, PanelTopClose, X } from 'lucide-vue-next'
+import { ArrowRight, ListTodo, PanelTopClose, X } from '@lucide/vue'
 import { useStore } from '../stores/workbench'
 import type { Todo } from '../api/tauri'
 import { parseTodoItems } from '../utils/todoParse'

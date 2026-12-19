@@ -663,9 +663,9 @@ fn save_image_snapshot(
 /// 截图类应用只往剪贴板写 CF_DIB 位图，快照因此落成 .bmp——导出为 .png 时在
 /// 这里重编码。32bpp DIB 的 alpha 字节是 GDI 的未初始化值（通常整图为 0），
 /// 直接转码会得到整张全透明的 PNG，故 BMP 源 alpha 全 0 时按不透明处理
-/// （PNG 源不动，那是真透明）。
+/// （PNG 源不动，那是真透明；alpha 兜底与列表缩略图共用 `clipboard_thumb::normalize_bmp_alpha`）。
 pub fn transcode_image_bytes(bytes: &[u8], dest_ext: &str) -> Result<Vec<u8>, String> {
-    let src_is_bmp = bytes.len() > 2 && &bytes[0..2] == b"BM";
+    let src_is_bmp = crate::clipboard_thumb::is_bmp(bytes);
     let src_is_png = bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
     let src = if src_is_bmp {
         "bmp"
@@ -679,7 +679,11 @@ pub fn transcode_image_bytes(bytes: &[u8], dest_ext: &str) -> Result<Vec<u8>, St
         return Ok(bytes.to_vec());
     }
     let img = image::load_from_memory(bytes).map_err(|e| format!("解码图片失败: {}", e))?;
-    let img = if src_is_bmp { normalize_bmp_alpha(img) } else { img };
+    let img = if src_is_bmp {
+        crate::clipboard_thumb::normalize_bmp_alpha(img)
+    } else {
+        img
+    };
     let fmt = match dest.as_str() {
         "png" => image::ImageFormat::Png,
         "bmp" => image::ImageFormat::Bmp,
@@ -689,18 +693,6 @@ pub fn transcode_image_bytes(bytes: &[u8], dest_ext: &str) -> Result<Vec<u8>, St
     img.write_to(&mut out, fmt)
         .map_err(|e| format!("编码图片失败: {}", e))?;
     Ok(out.into_inner())
-}
-
-/// BMP 解码结果的 alpha 兜底：整图 alpha 全 0 视为不透明，
-/// 有任一非 0 则是真 alpha 通道，原样保留
-fn normalize_bmp_alpha(img: image::DynamicImage) -> image::DynamicImage {
-    let mut rgba = img.to_rgba8();
-    if !rgba.pixels().any(|p| p[3] != 0) {
-        for p in rgba.pixels_mut() {
-            p[3] = 255;
-        }
-    }
-    image::DynamicImage::ImageRgba8(rgba)
 }
 
 #[cfg(test)]
@@ -1164,10 +1156,19 @@ fn resolve_paste_method(cfg: &str, target_hwnd: isize) -> &'static str {
 /// 恢复焦点 + 注入 Ctrl+V 依赖窗口激活/焦点时序，实际不可靠，
 /// 改为直接向主窗口 JS 派发内容、由其插回原输入框。
 fn is_main_window(app: &AppHandle, prev_hwnd: isize) -> bool {
-    crate::main_window(app)
-        .and_then(|w| w.hwnd().ok())
-        .map(|h| h.0 as isize == prev_hwnd)
-        .unwrap_or(false)
+    #[cfg(target_os = "windows")]
+    {
+        crate::main_window(app)
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize == prev_hwnd)
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // 非 Windows 无 hwnd 语义，恒 false：走「外部窗口」粘贴分支
+        let _ = (app, prev_hwnd);
+        false
+    }
 }
 
 /// 粘贴到唤起浮层前聚焦的窗口：
@@ -1753,7 +1754,19 @@ fn handle_clipboard_update(app: &AppHandle) {
                 crate::repo::clipboard::insert_image(conn, &dedup_key, &path, source.as_deref())
                     .map_err(|e| e.to_string())
             }) {
-                Ok(true) => Ok(()),
+                Ok(true) => {
+                    // 入库后预生成缩略图：丢到阻塞线程池、不占监听线程（2026-12-17 修）——此前
+                    // 在这里同步生成，而去抖 worker 是「处理完只留最新」，4K bmp 解码 + PNG 编码
+                    // 的几百毫秒里连续截图的中间帧会被整个丢掉。失败只是退回「按需生成」
+                    // （clipboard_thumb 命令），不影响入库；条目若恰在生成期间被删，最多留一个
+                    // 孤儿缩略图文件，可忽略
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if let Err(e) = crate::clipboard_thumb::ensure_thumb(&path) {
+                            log::debug!("剪贴板缩略图预生成失败（将按需重试）: {e}");
+                        }
+                    });
+                    Ok(())
+                }
                 Ok(false) => {
                     // 相同图片已存在（去重挪到最前），删除本次落盘的冗余快照
                     let _ = std::fs::remove_file(&path);

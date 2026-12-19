@@ -2,7 +2,8 @@ use crate::browsers::{self, InstalledBrowser};
 use crate::config;
 use crate::config::AppConfig;
 use crate::models::{
-    ChatMessage, ChatModelConfig, ChatSession, ClipboardItem, Countdown, DetachedSticky,
+    ChatMessage, ChatModelConfig, ChatSession, ClipboardItem, ClipboardListItem, Countdown,
+    DetachedSticky,
     ImportedNoteSheet, Note, NoteFolder, NoteImageGcReport, NoteLinks, PurgeReport, RepeatRule,
     Resource, ResourceKind, ResourceSubcategory, ResourceZone, SearchResult, Snippet, Sticky, Tag,
     Todo, TodoAttachment, TodoAttachmentInput, TodoOccurrence, TodoTag, TodoTagLink,
@@ -109,6 +110,7 @@ pub fn create_resource(
             return Err(format!("NOT_FOUND: 分区 {zid} 不存在"));
         }
     }
+    let icon = revive_missing_icon(&target, icon);
     let res = resource::create(
         &conn,
         kind,
@@ -130,6 +132,31 @@ pub fn create_resource(
         res.category
     );
     Ok(res)
+}
+
+/// 新建资源时的图标路径自愈（2026-12-16，配合 `repo::resource::delete` 的图标清理）：
+/// 删除资源时图标文件随「最后一个引用」一起清掉，删除提示条里的「撤销」却把旧 icon
+/// 路径原样带回——文件已经不在。此时：
+/// - 自动提取键（`icons/<hash(target)>.png`）就地重提，撤销/重新添加拿到的都是现提的新图
+///   而不是旧缓存（这正是「删掉再添加仍用旧图标」的另一头）；
+/// - 自选图标 / favicon 无法离线重建，置空回退首字母 / Globe 图标。
+/// 绝不把指向不存在文件的路径落库（约定 14：前端 `<img>` 会显破图）。
+fn revive_missing_icon(target: &str, icon: Option<String>) -> Option<String> {
+    let p = icon?;
+    if std::path::Path::new(&p).exists() {
+        return Some(p);
+    }
+    if icon_cache_path(target) == std::path::PathBuf::from(&p) {
+        let fresh = extract_app_icon(target);
+        log::info!(
+            "资源图标文件已不存在，就地重提: {}（{}）",
+            target,
+            if fresh.is_some() { "成功" } else { "失败，回退首字母" }
+        );
+        return fresh;
+    }
+    log::info!("资源图标文件已不存在且无法重建，置空: {p}");
+    None
 }
 
 #[tauri::command]
@@ -3230,9 +3257,28 @@ pub fn parse_dropped_path(path: String) -> Result<DroppedAppInfo, String> {
             let (target, icon) = resolve_lnk_target_and_icon(&path)?;
             (name, target, icon)
         }
+        "app" => {
+            // macOS 应用包：target 即 .app 目录本身（launch_program 识别 .app 目录后
+            // 经系统 `open` 启动）。名称取包目录名（一般即应用名）；图标经
+            // extract_app_icon → app_icon::extract_icon_png 的 macOS 分支读
+            // Contents/Info.plist 的 CFBundleIconFile 并转 PNG（Windows 上 .app
+            // 不存在、图标提取返回 None，天然安全）。
+            let name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("本地应用")
+                .to_string();
+            let target = path.clone();
+            let icon = extract_app_icon(&target);
+            (name, target, icon)
+        }
         _ => {
-            log::warn!("拖入文件不支持: {}", path);
-            return Err("仅支持 .exe 文件或 .lnk 快捷方式".into());
+            log::warn!("拖入/选择文件不支持: {}", path);
+            return Err(if cfg!(target_os = "macos") {
+                "仅支持 .app 应用包（或直接填入命令行工具路径）".into()
+            } else {
+                "仅支持 .exe 文件或 .lnk 快捷方式".into()
+            });
         }
     };
     log::info!("拖入解析成功: {} -> {} (图标: {})", name, target, if icon.is_some() { "有" } else { "无" });
@@ -3326,17 +3372,29 @@ fn extract_app_icon_with_source(target: &str, icon_source: Option<&str>) -> Opti
     if let Some(dir) = output_path.parent() {
         std::fs::create_dir_all(dir).ok()?;
     }
-    let resolved;
-    let bmp_source: &str = if let Some(s) = icon_source {
-        s
-    } else if process::is_shell_app_target(target) {
-        resolved = match resolve_packaged_icon_source(target) {
-            Some(s) => s,
-            None => return old_cache_fallback(&output_path, target),
-        };
-        &resolved
-    } else {
-        target
+    // 打包应用的位图来源需要现查（字符串由本函数持有，故先落成 owned 再借出）
+    let resolved_source: Option<String> = {
+        #[cfg(target_os = "windows")]
+        {
+            if icon_source.is_some() || !process::is_shell_app_target(target) {
+                None
+            } else {
+                match resolve_packaged_icon_source(target) {
+                    Some(s) => Some(s),
+                    None => return old_cache_fallback(&output_path, target),
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // 非 Windows 无 shell:AppsFolder 打包应用语义，位图来源即 target 本身
+            None
+        }
+    };
+    let bmp_source: &str = match (icon_source, resolved_source.as_deref()) {
+        (Some(s), _) => s,
+        (None, Some(s)) => s,
+        (None, None) => target,
     };
     match crate::app_icon::extract_icon_png(bmp_source) {
         Some(png) => {
@@ -3775,7 +3833,141 @@ pub async fn scan_installed_apps() -> Result<Vec<InstalledAppInfo>, String> {
         .collect())
 }
 
-/// 单次 PowerShell 扫描开始菜单快捷方式（用户 + 公共）与 MSIX 打包应用，
+/// 扫描已安装应用的平台分发：macOS 扫 `/Applications` 等目录的 `.app` 包，
+/// Windows 扫开始菜单 `.lnk` + MSIX（实现见 `scan_app_candidates_windows`）。
+fn scan_app_candidates() -> Result<Vec<ScanCandidate>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        return scan_app_candidates_mac();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        scan_app_candidates_windows()
+    }
+}
+
+/// 扫描 /Applications、/System/Applications 与 ~/Applications 下的 `.app` 包。
+///
+/// 口径与 Windows 侧对齐：去重（同一 .app 绝对路径只留一条）、按名称小写排序、
+/// 上限 500 条；`icon_source` 恒为 None——mac 的图标从包内 `Contents/Info.plist`
+/// 的 `CFBundleIconFile` 取（见 `app_icon.rs` 的 mac 分支），不需要 Windows 那套
+/// 「AUMID → 包安装目录 → 主程序 exe」的二次定位。
+///
+/// 只扫 `.app`（mac 上用户真正点得到的东西），不去捞 `/usr/local/bin` 之类的
+/// 命令行工具——与 Windows 只收开始菜单 `.lnk`、不收注册表卸载项同一取舍。
+/// 本机（Windows）无法交叉编译 mac 目标，故这些 mac 专用实现保持**跨平台可编译**
+/// （纯 std::fs + dirs，不含任何平台 API），只在非 mac 构建上标 `allow(dead_code)`
+/// ——这样语法与逻辑能被本机 cargo check/test 覆盖，而不是静默腐烂。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn scan_app_candidates_mac() -> Result<Vec<ScanCandidate>, String> {
+    /// 应用目录深度上限：`/System/Applications/Utilities` 是两层，再深就是
+    /// 包内部或厂商工具集（如 Adobe 的子目录），继续下钻只会把辅助程序也带出来
+    const MAX_DEPTH: usize = 3;
+    const MAX_APPS: usize = 500;
+
+    let mut roots: Vec<std::path::PathBuf> = vec![
+        std::path::PathBuf::from("/Applications"),
+        std::path::PathBuf::from("/System/Applications"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home.join("Applications"));
+    }
+
+    let mut apps: Vec<ScanCandidate> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for root in &roots {
+        walk_app_bundles(root, 0, MAX_DEPTH, &mut apps, &mut seen);
+    }
+
+    apps.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    if apps.len() > MAX_APPS {
+        apps.truncate(MAX_APPS);
+    }
+    log::info!("扫描已安装应用（macOS）: 共 {} 个", apps.len());
+    Ok(apps)
+}
+
+/// 递归收集 `.app` 包：命中 `.app` 目录即收下并**停止下钻**（包内的
+/// `Contents/MacOS` 里还有一堆可执行文件，继续走会扫出成千上万个假应用）。
+/// 跳过隐藏项与符号链接（`/Applications` 里常有指向别处的别名，跟随会重复或成环）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn walk_app_bundles(
+    dir: &std::path::Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<ScanCandidate>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    if depth > max_depth {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<std::fs::DirEntry> = entries.flatten().collect();
+    children.sort_by_key(|e| e.file_name());
+    for entry in children {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        // 符号链接一律跳过：目的地的 .app 会在自己的根目录被扫到
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+            continue;
+        }
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if !is_dir {
+            continue;
+        }
+        if is_app_bundle_name(&name) {
+            let Some(display) = app_display_name(&name) else {
+                continue;
+            };
+            if is_uninstaller_name(&display) {
+                continue;
+            }
+            let target = path.to_string_lossy().to_string();
+            if seen.insert(target.to_lowercase()) {
+                out.push(ScanCandidate { name: display, target, icon_source: None });
+            }
+        } else {
+            walk_app_bundles(&path, depth + 1, max_depth, out, seen);
+        }
+    }
+}
+
+/// 是否为 `.app` 包名（大小写不敏感；mac 上极少见 `.APP`，但别漏）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_app_bundle_name(name: &str) -> bool {
+    name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".app")
+}
+
+/// 包名去 `.app` 得展示名；剥完为空返回 None（防 `.app` 这种畸形名）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn app_display_name(name: &str) -> Option<String> {
+    let display = name[..name.len().saturating_sub(4)].trim();
+    if display.is_empty() {
+        None
+    } else {
+        Some(display.to_string())
+    }
+}
+
+/// 卸载器类 app（`Uninstall XXX.app` / `XXX Uninstaller.app`）：与 Windows 侧
+/// 过滤 `unins*.exe` / `uninstall*.exe` 同一取舍——它们不是用户要启动的应用。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_uninstaller_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.starts_with("uninstall") || lower.ends_with("uninstaller") || lower.contains("uninstaller")
+}
+
+/// Windows：单次 PowerShell 扫描开始菜单快捷方式（用户 + 公共）与 MSIX 打包应用，
 /// 输出 APP=<json> 行（name/target/iconSource），Rust 侧解析并二次去重、按名称排序、限量。
 /// 命名/路径等取值一律在 PS 内 Trim，中文经 UTF8 输出。
 ///
@@ -3788,7 +3980,8 @@ pub async fn scan_installed_apps() -> Result<Vec<InstalledAppInfo>, String> {
 /// 目录、从 AppxManifest.xml 解析主程序 exe，供图标提取。开始菜单列表会自动排除
 /// 不上开始菜单的包内辅助程序；AppID 不允许含路径分隔符，防桌面 .lnk 路径撞「!」
 /// 误入。`Get-StartApps`/`Get-AppxPackage` 失败时该段静默为空，退化成原有行为。
-fn scan_app_candidates() -> Result<Vec<ScanCandidate>, String> {
+#[cfg(not(target_os = "macos"))]
+fn scan_app_candidates_windows() -> Result<Vec<ScanCandidate>, String> {
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -4054,6 +4247,179 @@ pub async fn scan_desktop() -> Result<Vec<DesktopEntry>, String> {
 /// Rust 侧解析、二次去重、排序、限量。名称/路径取值一律在 PS 内 Trim，中文经 UTF-8 输出。
 /// `src` = 该条目对应的桌面快捷方式原始路径（仅 `.lnk`/`.url` 非空），供「导入后清理」用。
 fn scan_desktop_candidates() -> Result<Vec<(String, String, String, Option<String>)>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        return scan_desktop_candidates_mac();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        scan_desktop_candidates_windows()
+    }
+}
+
+/// macOS：遍历用户桌面**一层**（不递归，与 Windows 侧同口径），按平台语义分类：
+///
+/// | 桌面项 | 归类 | 说明 |
+/// | --- | --- | --- |
+/// | `.app` 包 | 应用 | mac 的 `.app` 是目录，必须先判包名再判目录（否则会被当成文件夹） |
+/// | `.webloc` | 网页 | mac 的网页快捷方式（plist，含 `URL` 键） |
+/// | `.url` | 网页 | 从 Windows 带过来的 `InternetShortcut`，照样认 |
+/// | `.lnk` | 跳过 | Windows 快捷方式在 mac 上无法解析，导出一个死链没有意义 |
+/// | `.command`/`.sh`/`.tool` | 应用 | 可执行脚本，对应 Windows 的 `.bat`/`.cmd` |
+/// | 其它目录 | 文件夹 | |
+/// | 其它文件 | 文件 | |
+///
+/// `src` 填桌面项的原始路径（应用/网页快捷方式有值），与 Windows 侧的
+/// 「`.lnk`/`.url` 才填 src」对齐，供导入后清理桌面快捷方式用。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn scan_desktop_candidates_mac() -> Result<Vec<(String, String, String, Option<String>)>, String> {
+    const MAX_DESKTOP: usize = 500;
+    let Some(desktop) = dirs::desktop_dir() else {
+        return Ok(vec![]);
+    };
+    if !desktop.is_dir() {
+        return Ok(vec![]);
+    }
+    let Ok(dir_entries) = std::fs::read_dir(&desktop) else {
+        return Ok(vec![]);
+    };
+
+    let mut entries: Vec<(String, String, String, Option<String>)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let push = |name: &str, target: &str, kind: &str, src: Option<&std::path::Path>, seen: &mut std::collections::HashSet<String>, out: &mut Vec<(String, String, String, Option<String>)>| {
+        let name = name.trim();
+        let target = target.trim();
+        if name.is_empty() || target.is_empty() {
+            return;
+        }
+        if !seen.insert(target.to_lowercase()) {
+            return;
+        }
+        out.push((
+            name.to_string(),
+            target.to_string(),
+            kind.to_string(),
+            src.map(|p| p.to_string_lossy().to_string()),
+        ));
+    };
+
+    for entry in dir_entries.flatten() {
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        // .DS_Store / .localized 之类的系统噪音
+        if file_name.starts_with('.') {
+            continue;
+        }
+        // 符号链接跳过：目的地在别处，导进来只会得到一条指向原位置的重复项
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+            continue;
+        }
+        let path = entry.path();
+        let full = path.to_string_lossy().to_string();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+        let base = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&file_name)
+            .to_string();
+
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            if is_app_bundle_name(&file_name) {
+                // 桌面上的 .app：target 是包目录（启动走 process.rs 的 `open` 分支）
+                let display = app_display_name(&file_name).unwrap_or(base.clone());
+                push(&display, &full, "app", Some(&path), &mut seen, &mut entries);
+            } else {
+                push(&file_name, &full, "folder", None, &mut seen, &mut entries);
+            }
+            continue;
+        }
+
+        match ext.as_str() {
+            "webloc" | "url" => {
+                // 解析不出 URL 就不导出（与 Windows「目标已不存在不导出死链」同一取舍）
+                if let Some(url) = read_shortcut_url(&path, &ext) {
+                    push(&base, &url, "web", Some(&path), &mut seen, &mut entries);
+                }
+            }
+            "lnk" => {
+                log::debug!("跳过 Windows 快捷方式（mac 无法解析目标）: {}", full);
+            }
+            "command" | "sh" | "tool" => {
+                push(&base, &full, "app", None, &mut seen, &mut entries);
+            }
+            _ => {
+                let name = if base.is_empty() { file_name.clone() } else { base };
+                push(&name, &full, "file", None, &mut seen, &mut entries);
+            }
+        }
+    }
+
+    // 分类展示顺序与 Windows 一致：应用 → 网页 → 文件 → 文件夹，同类内按名称排序
+    let kind_rank = |k: &str| match k {
+        "app" => 0,
+        "web" => 1,
+        "file" => 2,
+        _ => 3,
+    };
+    entries.sort_by(|a, b| {
+        kind_rank(&a.2)
+            .cmp(&kind_rank(&b.2))
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    if entries.len() > MAX_DESKTOP {
+        entries.truncate(MAX_DESKTOP);
+    }
+    log::info!("扫描桌面（macOS）: 共 {} 项", entries.len());
+    Ok(entries)
+}
+
+/// 读桌面网页快捷方式的目标 URL：`.webloc`（plist）与 `.url`（INI 风格）两种格式。
+/// 统一经 `plutil -convert json` 转成 JSON 后再取值——macOS 的 plist 可能是二进制，
+/// 手写解析器顶不住；失败（老系统不支持 JSON 输出/文件损坏）返回 None 由调用侧跳过。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn read_shortcut_url(path: &std::path::Path, ext: &str) -> Option<String> {
+    if ext == "url" {
+        // Windows 的 .url：找 `URL=` 行（大小写不敏感，最多看前 20 行，与上游同口径）
+        let text = std::fs::read_to_string(path).ok()?;
+        return text.lines().take(20).find_map(|line| {
+            let line = line.trim();
+            line.get(..4)
+                .filter(|p| p.eq_ignore_ascii_case("URL="))
+                .map(|_| line[4..].trim().to_string())
+                .filter(|u| !u.is_empty())
+        });
+    }
+    let json = plutil_json(path)?;
+    json.get("URL")
+        .and_then(|u| u.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 用系统自带 `plutil` 把 plist（二进制或 XML）转成 JSON 再交给 serde 解析。
+/// 纯系统命令，不引新依赖；失败返回 None（调用侧按「没有可用信息」优雅降级）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn plutil_json(path: &std::path::Path) -> Option<serde_json::Value> {
+    let out = std::process::Command::new("plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice::<serde_json::Value>(&out.stdout).ok()
+}
+
+/// Windows：单次 PowerShell 枚举用户桌面一层并分类，输出 DESK=<json> 行（name/target/kind/src），
+/// Rust 侧解析、二次去重、排序、限量。名称/路径取值一律在 PS 内 Trim，中文经 UTF-8 输出。
+/// `src` = 该条目对应的桌面快捷方式原始路径（仅 `.lnk`/`.url` 非空），供「导入后清理」用。
+#[cfg(not(target_os = "macos"))]
+fn scan_desktop_candidates_windows() -> Result<Vec<(String, String, String, Option<String>)>, String> {
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -4183,15 +4549,24 @@ foreach ($e in $out) { Write-Output ('DESK=' + ($e | ConvertTo-Json -Compress)) 
     Ok(entries)
 }
 
-/// 删除桌面上的快捷方式（仅 `.lnk`/`.url`），供「扫描桌面 → 导入后清理」使用。
-/// 安全护栏（缺一不可）：①扩展名必须是 `.lnk`/`.url` ②必须是普通文件 ③必须是**用户桌面**
-/// 的直接子项。绝不删除文件夹、`.exe` 及其它文件；不在护栏杆内的路径静默跳过。
+/// 删除桌面上的快捷方式（Windows `.lnk`/`.url`；macOS `.webloc`/`.url`），
+/// 供「扫描桌面 → 导入后清理」使用。
+/// 安全护栏（缺一不可）：①扩展名必须在当前平台的快捷方式白名单内 ②必须是普通文件
+/// ③必须是**用户桌面**的直接子项。绝不删除文件夹、`.app` 及其它文件；不在护栏杆内的
+/// 路径静默跳过。
 #[tauri::command]
 pub fn delete_desktop_shortcuts(paths: Vec<String>) -> Result<usize, String> {
     let Some(desktop) = dirs::desktop_dir() else {
         return Err("找不到桌面目录".into());
     };
     let desktop = desktop.canonicalize().unwrap_or(desktop);
+    // 各平台的「桌面快捷方式」本体：Windows 是 .lnk/.url，macOS 是 .webloc/.url
+    //（.lnk 在 mac 上是别的机器带来的遗留，扫描阶段就跳过了，这里也不碰）
+    let allowed_exts: &[&str] = if cfg!(target_os = "macos") {
+        &["webloc", "url"]
+    } else {
+        &["lnk", "url"]
+    };
     let mut removed = 0usize;
     for raw in paths {
         let path = std::path::Path::new(&raw);
@@ -4200,7 +4575,7 @@ pub fn delete_desktop_shortcuts(paths: Vec<String>) -> Result<usize, String> {
             .and_then(|e| e.to_str())
             .map(|s| s.to_lowercase())
             .unwrap_or_default();
-        if ext != "lnk" && ext != "url" {
+        if !allowed_exts.contains(&ext.as_str()) {
             log::warn!("跳过清理（非快捷方式）: {}", raw);
             continue;
         }
@@ -4280,7 +4655,17 @@ pub fn scan_browser_bookmarks(dedupe: bool) -> Result<BrowserBookmarkScan, Strin
             truncated: 0,
         });
     };
-    // (展示名, User Data 相对路径)；均为 Chromium 系，Bookmarks 结构一致
+    // 展示名 + 浏览器配置根相对路径（均相对数据根：Windows = %LOCALAPPDATA%，
+    // macOS = ~/Library/Application Support，dirs::data_local_dir 两平台都给后者）。
+    // Chromium 系在 Windows 下多一层 `User Data`，macOS 下直接是产品目录。
+    #[cfg(target_os = "macos")]
+    let vendors: [(&str, &str); 4] = [
+        ("Chrome", "Google/Chrome"),
+        ("Edge", "Microsoft Edge"),
+        ("Brave", "BraveSoftware/Brave-Browser"),
+        ("Chromium", "Chromium"),
+    ];
+    #[cfg(not(target_os = "macos"))]
     let vendors: [(&str, &str); 4] = [
         ("Chrome", r"Google\Chrome\User Data"),
         ("Edge", r"Microsoft\Edge\User Data"),
@@ -4360,6 +4745,45 @@ pub fn scan_browser_bookmarks(dedupe: bool) -> Result<BrowserBookmarkScan, Strin
                     profile: profile_name,
                     count: counted,
                 });
+            }
+        }
+    }
+
+    // Safari（macOS 独有源，Windows 版没有）：~/Library/Safari/Bookmarks.plist。
+    // 二进制 plist 交给 plutil 转 JSON 再解析，不引新依赖；读不到就静默跳过，
+    // 不影响 Chromium 系的结果（与「Firefox 属二期」同口径）。
+    #[cfg(target_os = "macos")]
+    {
+        let plist = dirs::home_dir()
+            .map(|h| h.join("Library").join("Safari").join("Bookmarks.plist"));
+        if let Some(plist) = plist.filter(|p| p.is_file()) {
+            match plutil_json(&plist) {
+                Some(json) => {
+                    let mut counted = 0usize;
+                    if let Some(children) = json.get("Children").and_then(|c| c.as_array()) {
+                        for root in children {
+                            let title = root.get("Title").and_then(|t| t.as_str()).unwrap_or("");
+                            let root_name = safari_root_label(title);
+                            collect_safari_children(
+                                root,
+                                &root_name,
+                                "Safari",
+                                &mut found,
+                                &mut counted,
+                                &mut skipped,
+                            );
+                        }
+                    }
+                    if counted > 0 {
+                        profiles.push(BrowserProfileStat {
+                            browser: "Safari".to_string(),
+                            profile: "Bookmarks".to_string(),
+                            count: counted,
+                        });
+                    }
+                }
+                // macOS 11 的 plutil 不支持 -convert json，此时 Safari 源整体缺席
+                None => log::debug!("Safari 书签转换失败（plutil 不支持 JSON 输出？），跳过该源"),
             }
         }
     }
@@ -4465,6 +4889,85 @@ fn collect_bookmark_children(
             }
             _ => {}
         }
+    }
+}
+
+/// Safari 书签树的一级根节点展示名：`BookmarksBar`/`BookmarksMenu` 这些是
+/// plist 里的英文 Title，展示给用户用中文；未知根节点原样保留（用户自建分类）。
+///
+/// 跨平台纯函数（只在 macOS 上被调用，但保持可单测——Windows 本机也能验证
+/// Safari 的 JSON 结构解析口径，不必等 mac 真机）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn safari_root_label(title: &str) -> String {
+    match title {
+        "BookmarksBar" => "书签栏".to_string(),
+        "BookmarksMenu" => "书签菜单".to_string(),
+        "com.apple.ReadingList" => "阅读列表".to_string(),
+        "" => "未分类".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 递归收集 Safari 书签树：叶子（`WebBookmarkTypeLeaf`，或任何带非空 `URLString`
+/// 的节点）收下，列表节点带 `/` 层级前缀继续下钻。
+///
+/// 与 Chromium 系的 `collect_bookmark_children` 保持同一口径：空名/空 URL/
+/// `javascript:` 一律跳过并计数，`folder` 为空时记「未分类」，跨浏览器不合并。
+/// Safari 的叶子标题在 `URIDictionary.title`（旧格式才用顶层 `Title`），两者都认。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn collect_safari_children(
+    node: &serde_json::Value,
+    prefix: &str,
+    browser: &str,
+    out: &mut Vec<BrowserBookmark>,
+    counted: &mut usize,
+    skipped: &mut usize,
+) {
+    let Some(children) = node.get("Children").and_then(|c| c.as_array()) else {
+        return;
+    };
+    for child in children {
+        let url = child
+            .get("URLString")
+            .and_then(|u| u.as_str())
+            .unwrap_or("")
+            .trim();
+        let node_title = child
+            .get("URIDictionary")
+            .and_then(|d| d.get("title"))
+            .and_then(|t| t.as_str())
+            .or_else(|| child.get("Title").and_then(|t| t.as_str()))
+            .unwrap_or("")
+            .trim();
+        if url.is_empty() {
+            // 列表节点（书签夹）：同名空 Title 的容器（如无标题分组）按未分类前缀继续下钻
+            if child.get("Children").and_then(|c| c.as_array()).is_some() {
+                let sub = if node_title.is_empty() {
+                    prefix.to_string()
+                } else if prefix.is_empty() {
+                    node_title.to_string()
+                } else {
+                    format!("{}/{}", prefix, node_title)
+                };
+                collect_safari_children(child, &sub, browser, out, counted, skipped);
+            }
+            continue;
+        }
+        if node_title.is_empty() || url.starts_with("javascript:") {
+            *skipped += 1;
+            continue;
+        }
+        *counted += 1;
+        out.push(BrowserBookmark {
+            name: node_title.to_string(),
+            target: url.to_string(),
+            folder: if prefix.is_empty() {
+                "未分类".to_string()
+            } else {
+                prefix.to_string()
+            },
+            browser: browser.to_string(),
+        });
     }
 }
 
@@ -4584,6 +5087,12 @@ static PLATFORM_RR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 /// - 会话选中的是平台入口名，**或**命中了某个 `platform:*` 条目（老会话存的是具体平台模型名）
 ///   → 走平台轮询；一个平台条目都没有时明确提示开关未开，而不是含糊地回退到别的模型
 /// - 其余 → 精确命中会话选中的自备供应商模型，再回退全局默认（照旧）
+///
+/// `session_model_name` 是会话里存的模型键：**新数据存模型条目 id**；老会话存的是模型名
+/// （`ChatModelConfig.name` = 供应商的模型 id，如 `gpt-4o`），按名字回退兼容。之所以改用
+/// 条目 id：两个供应商可以提供同名模型（两个中转站都有 `gpt-4o`），此前按名字查找只能
+/// 命中第一条——界面上两个同名条目还会同时高亮（2026-12-16 修）。解析顺序 id → name，
+/// 同名歧义只在老会话里残留（重新选一次即落成 id）。
 fn pick_chat_model(
     models: &[ChatModelConfig],
     session_model_name: &str,
@@ -4593,7 +5102,7 @@ fn pick_chat_model(
         .filter(|m| crate::chat::is_platform_model(m))
         .collect();
     let wants_platform = session_model_name == crate::chat::PLATFORM_ENTRY_NAME
-        || platform.iter().any(|m| m.name == session_model_name);
+        || platform.iter().any(|m| m.id == session_model_name || m.name == session_model_name);
     if wants_platform {
         if platform.is_empty() {
             return Err("平台额度未开启，请在「设置 → 功能 → AI 助手」开启后再发送".into());
@@ -4603,25 +5112,27 @@ fn pick_chat_model(
     }
     models
         .iter()
-        .find(|m| m.name == session_model_name)
+        .find(|m| m.id == session_model_name)
+        .or_else(|| models.iter().find(|m| m.name == session_model_name))
         .or_else(|| models.iter().find(|m| m.is_default))
         .cloned()
         .ok_or_else(|| "未配置任何对话模型，请先在对话设置中添加".to_string())
 }
 
-/// 新会话默认用的模型名：默认模型是平台条目（或只有平台条目）时统一存**入口名**，
-/// 而不是某一个具体的平台模型——这样会话不会把「当时那一个模型」固化下来。
+/// 新会话默认用的模型键：默认模型是平台条目（或只有平台条目）时统一存**入口名**，
+/// 而不是某一个具体的平台模型——这样会话不会把「当时那一个模型」固化下来；
+/// 自备模型存条目 id（见 `pick_chat_model`）。
 fn default_session_model_name(models: &[ChatModelConfig]) -> String {
     if let Some(d) = models.iter().find(|m| m.is_default) {
         if crate::chat::is_platform_model(d) {
             return crate::chat::PLATFORM_ENTRY_NAME.to_string();
         }
-        return d.name.clone();
+        return d.id.clone();
     }
     if models.iter().any(|m| crate::chat::is_platform_model(m)) {
         return crate::chat::PLATFORM_ENTRY_NAME.to_string();
     }
-    models.first().map(|m| m.name.clone()).unwrap_or_default()
+    models.first().map(|m| m.id.clone()).unwrap_or_default()
 }
 
 /// 模型配置列表：返回时清空 api_key，填充 has_api_key（真实 Key 存系统钥匙串）
@@ -4671,6 +5182,17 @@ pub fn save_chat_models(models: Vec<ChatModelConfig>) -> Result<Vec<ChatModelCon
     // （保证「获取模型」后新加入的模型无需重复填写 Key；多账号同 URL 不串 Key）
     propagate_provider_keys(&config.chat_models);
     log::info!("保存对话模型配置: {} 条", config.chat_models.len());
+    // 落盘后广播 `chat-models-changed`，让已打开的 AI 对话面板就地重拉模型下拉。
+    // 2026-12-15 修「设置里增删改供应商后，对话面板的模型选择仍是历史数据」：此前只有
+    // 平台清单对账（`sync_platform_models`）才广播，自备供应商保存后 ChatPanel 的私有
+    // `models` 快照没有任何刷新信号——它不读 store，暴露的 `refreshModels` 也无人调用。
+    // 独立对话窗是另一个 WebView，前端组件引用够不着，事件是唯一跨窗通道；经全局
+    // handle 发到所有窗口，主窗抽屉 / 侧栏视图 / 独立窗三个实例各自监听、各自重拉。
+    // 监听方（ChatPanel / AiPanel / FeaturesPanel）都不读载荷，这里发空载荷即可。
+    if let Some(handle) = crate::APP_HANDLE.get() {
+        use tauri::Emitter;
+        let _ = handle.emit("chat-models-changed", ());
+    }
     Ok(config
         .chat_models
         .iter()
@@ -5468,7 +5990,8 @@ pub async fn cancel_agent_turn(
 /// - 平台入口名（`x-hub 平台`）：平台负载切换。显式选择哪怕未登录也保持平台，
 ///   由请求侧报错点名「需先登录」，而不是悄悄换模型
 /// - `platform:<模型名>`：指定平台模型；清单里已没有（下架/改名）→ 回落自动
-/// - 其余：按名字精确命中自备模型；不存在（被删）→ 回落自动
+/// - 其余：自备模型的**条目 id**（设置页下拉的 value；同名模型靠 id 区分，见 `pick_chat_model`）；
+///   老配置存的是模型名，按名字回退兼容。不存在（被删）→ 回落自动
 ///
 /// 回落而不是报错：设置里的失效值不该把整理功能卡死，与对话面板「历史会话存的
 /// 模型名已删除时回落默认」同语义。
@@ -5488,7 +6011,13 @@ fn resolve_note_ai_model_inner(
             }
         } else if let Some(m) = models
             .iter()
-            .find(|m| !crate::chat::is_platform_model(m) && m.name == preferred)
+            .filter(|m| !crate::chat::is_platform_model(m))
+            .find(|m| m.id == preferred)
+            .or_else(|| {
+                models
+                    .iter()
+                    .find(|m| !crate::chat::is_platform_model(m) && m.name == preferred)
+            })
         {
             return Ok(m.clone());
         }
@@ -5585,22 +6114,53 @@ pub struct ClipboardInfo {
     pub shortcut: String,
 }
 
-/// 历史列表：Q8 异步加载，首次唤起只拉最近 50 条；滚动到底按 offset 续拉；搜索时传 keyword
+/// 历史列表：Q8 异步加载，首次唤起只拉最近 50 条；滚动到底按 offset 续拉；搜索时传 keyword。
+/// 2026-12-15 列表瘦身：改走 `repo::clipboard::list_preview`——不带 html、content 只取前
+/// `PREVIEW_LEN` 字符（列表单行省略只看得到前几十字符，html 在列表里完全用不到），
+/// 每页 IPC 载荷从「最多 50 × 20000 字符 + 50 × 64 KiB」降到约一万字符。
+/// 粘贴/复制按 id 走 `clipboard_paste` / `clipboard_copy`（内部重新取整条），不受影响；
+/// 需要全文的界面动作（存为速记 / 加入提示词库）走 `clipboard_get`。
 #[tauri::command]
 pub fn clipboard_list(
     state: State<'_, DbState>,
     keyword: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
-) -> Result<Vec<ClipboardItem>, String> {
+) -> Result<Vec<ClipboardListItem>, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
-    clipboard::list(
+    clipboard::list_preview(
         &conn,
         keyword.as_deref(),
         limit.unwrap_or(50),
         offset.unwrap_or(0),
     )
     .map_err(err_str)
+}
+
+/// 单条完整内容（含 html 与全文 content）：列表项只是预览，需要全文的动作经此取整条
+#[tauri::command]
+pub fn clipboard_get(state: State<'_, DbState>, id: i64) -> Result<ClipboardItem, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    clipboard::get(&conn, id).map_err(err_str)
+}
+
+/// 列表缩略图路径（kind=image）：有缓存直接返回；没有则在阻塞线程池里解码原图现生成
+/// （4K bmp 解码是百毫秒级 IO，同步命令会卡命令线程）。返回绝对路径，前端经
+/// `convertFileSrc` 渲染。只影响列表展示——复制 / 粘贴 / 导出 / 放大预览仍用原图。
+#[tauri::command]
+pub async fn clipboard_thumb(state: State<'_, DbState>, id: i64) -> Result<String, String> {
+    // 读 DB 立刻放锁：解码期间不能攥着互斥锁
+    let image_path = {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        let item = clipboard::get(&conn, id).map_err(err_str)?;
+        if item.kind != "image" {
+            return Err("该条目不是图片".into());
+        }
+        item.image_path.ok_or_else(|| "图片快照路径缺失".to_string())?
+    };
+    tauri::async_runtime::spawn_blocking(move || crate::clipboard_thumb::ensure_thumb(&image_path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// 按条目类型把内容写入系统剪贴板（文本 / 图片 / 文件）
@@ -5641,7 +6201,7 @@ pub fn clipboard_paste(app: tauri::AppHandle, state: State<'_, DbState>, id: i64
 }
 
 #[tauri::command]
-pub fn clipboard_toggle_pin(state: State<'_, DbState>, id: i64) -> Result<ClipboardItem, String> {
+pub fn clipboard_toggle_pin(state: State<'_, DbState>, id: i64) -> Result<ClipboardListItem, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     clipboard::toggle_pin(&conn, id).map_err(err_str)
 }
@@ -5649,10 +6209,11 @@ pub fn clipboard_toggle_pin(state: State<'_, DbState>, id: i64) -> Result<Clipbo
 #[tauri::command]
 pub fn clipboard_delete(state: State<'_, DbState>, id: i64) -> Result<(), String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
-    // 删除前清理图片快照文件，避免磁盘泄漏
+    // 删除前清理图片快照文件与缩略图，避免磁盘泄漏
     if let Ok(item) = clipboard::get(&conn, id) {
         if let Some(path) = item.image_path.as_deref() {
             let _ = std::fs::remove_file(path);
+            crate::clipboard_thumb::remove_thumb(path);
         }
     }
     clipboard::delete(&conn, id).map_err(err_str)
@@ -5661,10 +6222,11 @@ pub fn clipboard_delete(state: State<'_, DbState>, id: i64) -> Result<(), String
 #[tauri::command]
 pub fn clipboard_clear(state: State<'_, DbState>) -> Result<(), String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
-    // 清空前清理所有图片快照文件
+    // 清空前清理所有图片快照文件与缩略图
     if let Ok(paths) = clipboard::image_paths(&conn) {
         for p in paths {
             let _ = std::fs::remove_file(&p);
+            crate::clipboard_thumb::remove_thumb(&p);
         }
     }
     clipboard::clear(&conn).map_err(err_str)
@@ -5872,6 +6434,150 @@ fn parse_kind(kind: &str) -> Result<ResourceKind, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- macOS 速达扫描（与 Windows 版口径对齐；纯逻辑在任意平台可跑）----
+
+    /// `.app` 包名识别与展示名：大小写不敏感、剥后缀、畸形名兜底
+    #[test]
+    fn mac_app_bundle_name_and_display() {
+        assert!(is_app_bundle_name("Safari.app"));
+        assert!(is_app_bundle_name("Safari.APP"));
+        assert!(!is_app_bundle_name("Safari"));
+        assert!(!is_app_bundle_name("app"));
+        assert_eq!(app_display_name("Safari.app").as_deref(), Some("Safari"));
+        assert_eq!(
+            app_display_name("Visual Studio Code.app").as_deref(),
+            Some("Visual Studio Code")
+        );
+        assert_eq!(app_display_name(".app"), None);
+    }
+
+    /// 卸载器过滤：与 Windows 侧 `unins*.exe` / `uninstall*.exe` 同一取舍
+    #[test]
+    fn mac_uninstaller_names_are_filtered() {
+        assert!(is_uninstaller_name("Uninstall Sketch"));
+        assert!(is_uninstaller_name("Sketch Uninstaller"));
+        assert!(!is_uninstaller_name("Safari"));
+    }
+
+    /// 目录遍历：命中 `.app` 即收下且**停止下钻**、隐藏项/卸载器跳过
+    #[test]
+    fn mac_app_scan_walks_nested_bundles_and_skips_noise() {
+        let root = std::env::temp_dir().join(format!("xhub-scan-apps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Utilities")).unwrap();
+        std::fs::create_dir_all(root.join("Safari.app")).unwrap();
+        std::fs::create_dir_all(root.join("Utilities/Activity Monitor.app")).unwrap();
+        std::fs::create_dir_all(root.join("Uninstall Me.app")).unwrap();
+        std::fs::create_dir_all(root.join(".Hidden.app")).unwrap();
+        // 包内再放一个 .app：命中外层即停止下钻，内层不能被扫成一个独立应用
+        std::fs::create_dir_all(root.join("Safari.app/Contents/Nested.app")).unwrap();
+
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        walk_app_bundles(&root, 0, 3, &mut out, &mut seen);
+        let mut names: Vec<&str> = out.iter().map(|c| c.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["Activity Monitor", "Safari"]);
+        // target 是 .app 包目录本身，icon_source 恒 None（图标由 mac 分支读 Info.plist）
+        assert!(out.iter().all(|c| c.target.ends_with(".app") && c.icon_source.is_none()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 桌面 `.url`（Windows 带来）与 macOS 的 URL 行读法：大小写不敏感、取第一个 URL=
+    #[test]
+    fn mac_url_shortcut_reads_url_line() {
+        let dir = std::env::temp_dir().join(format!("xhub-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("Example.url");
+        std::fs::write(&f, "[InternetShortcut]\r\nurl=https://example.com/a\r\n").unwrap();
+        assert_eq!(
+            read_shortcut_url(&f, "url").as_deref(),
+            Some("https://example.com/a")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Safari 根节点展示名：英文 Title 转中文，自建分类原样保留
+    #[test]
+    fn safari_root_label_maps_known_roots() {
+        assert_eq!(safari_root_label("BookmarksBar"), "书签栏");
+        assert_eq!(safari_root_label("BookmarksMenu"), "书签菜单");
+        assert_eq!(safari_root_label("com.apple.ReadingList"), "阅读列表");
+        assert_eq!(safari_root_label(""), "未分类");
+        assert_eq!(safari_root_label("我的收藏"), "我的收藏");
+    }
+
+    /// Safari 书签树：叶子标题取 URIDictionary.title、嵌套夹拼 `/` 层级、
+    /// 空标题与 `javascript:` 计入 skipped（与 Chromium 系同一跳过口径）
+    #[test]
+    fn safari_bookmarks_collect_leaves_with_folder_path() {
+        let plist = serde_json::json!({
+            "Children": [
+                {
+                    "Title": "BookmarksBar",
+                    "Children": [
+                        {"URLString": "https://apple.com", "URIDictionary": {"title": "Apple"}},
+                        {
+                            "Title": "Dev",
+                            "Children": [
+                                {"URLString": "https://github.com", "URIDictionary": {"title": "GitHub"}},
+                                {"URLString": "javascript:void(0)", "URIDictionary": {"title": "脚本书签"}},
+                                {"URLString": "https://empty.example", "URIDictionary": {"title": ""}}
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "Title": "com.apple.ReadingList",
+                    "Children": [{"URLString": "https://reading.example", "URIDictionary": {"title": "稍后读"}}]
+                }
+            ]
+        });
+        let mut found = Vec::new();
+        let mut counted = 0usize;
+        let mut skipped = 0usize;
+        for root in plist.get("Children").and_then(|c| c.as_array()).unwrap() {
+            let title = root.get("Title").and_then(|t| t.as_str()).unwrap_or("");
+            let name = safari_root_label(title);
+            collect_safari_children(root, &name, "Safari", &mut found, &mut counted, &mut skipped);
+        }
+        let mut pairs: Vec<(String, String)> =
+            found.iter().map(|b| (b.name.clone(), b.folder.clone())).collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                ("Apple".to_string(), "书签栏".to_string()),
+                ("GitHub".to_string(), "书签栏/Dev".to_string()),
+                ("稍后读".to_string(), "阅读列表".to_string()),
+            ]
+        );
+        assert_eq!(counted, 3);
+        assert_eq!(skipped, 2, "javascript: 与空标题各计一次跳过");
+        assert!(found.iter().all(|b| b.browser == "Safari"));
+    }
+
+    /// macOS：速达「添加应用」选择 .app 包 → parse_dropped_path 解析
+    /// 名称（包目录名）+ target（.app 目录本身）+ 图标（plutil 读 CFBundleIconFile、
+    /// sips 转 PNG 落缓存）。拿系统自带 Safari 验证全链路（Info.plist 是二进制 plist，
+    /// 正好覆盖 plutil 路径）。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn parse_dropped_path_supports_mac_app_bundle() {
+        let target = "/Applications/Safari.app";
+        if !std::path::Path::new(target).is_dir() {
+            // 极少数精简系统可能没有 Safari：退而用任意存在的 .app；再没有就跳过
+            eprintln!("Safari 不存在，跳过 .app 解析测试");
+            return;
+        }
+        let info = parse_dropped_path(target.to_string()).expect(".app 解析不应失败");
+        assert_eq!(info.name, "Safari");
+        assert_eq!(info.target, target);
+        // 图标缓存路径（存在与否取决于 sips 转换成功；Safari 系统必有图标）
+        assert!(info.icon.is_some(), "Safari 应能提取出图标缓存");
+    }
 
     /// 迁移时只跳过可重建/一次性/会带来不一致的条目，业务数据一律跟着走
     /// （扩展/笔记图片/壁纸/市场缓存漏掉一个，用户就看到「数据消失」）
@@ -6238,8 +6944,10 @@ mod tests {
             chat_model("kimi-1", "Kimi", false),
             platform_chat_model("LongCat-2.0"),
         ];
-        // 指定自备模型 → 精确命中（哪怕它不是默认）
+        // 指定自备模型 → 精确命中（哪怕它不是默认）：条目 id 与老配置的模型名都认
         let m = resolve_note_ai_model_inner(&models, "Kimi", false).unwrap();
+        assert_eq!(m.id, "kimi-1");
+        let m = resolve_note_ai_model_inner(&models, "kimi-1", false).unwrap();
         assert_eq!(m.id, "kimi-1");
         // 指定平台模型（platform:<名> 形态）→ 命中对应条目
         let m = resolve_note_ai_model_inner(&models, "platform:LongCat-2.0", false).unwrap();
@@ -6302,24 +7010,42 @@ mod tests {
         assert!(e.contains("平台额度未开启"), "实际: {e}");
     }
 
-    /// 自备供应商照旧：精确命中用户选的那个模型，选不到才回退默认
+    /// 自备供应商照旧：精确命中用户选的那个模型，选不到才回退默认。
+    /// 会话键按 **条目 id** 命中；老会话存的模型名按名字回退兼容。
     #[test]
     fn custom_provider_still_matches_exactly() {
         let models = vec![
             chat_model("m1", "DeepSeek", true),
             chat_model("m2", "Kimi", false),
         ];
+        assert_eq!(pick_chat_model(&models, "m2").unwrap().id, "m2");
         assert_eq!(pick_chat_model(&models, "Kimi").unwrap().name, "Kimi");
         assert_eq!(pick_chat_model(&models, "已删除的模型").unwrap().name, "DeepSeek");
         assert!(pick_chat_model(&[], "任意").is_err());
     }
 
-    /// 新会话默认名：自备默认优先；默认就是平台条目（或只有平台条目）时存入口名，不固化具体模型
+    /// 两个供应商提供同名模型（两个中转站都有 gpt-4o）：会话按条目 id 各自命中，
+    /// 不再「选谁都命中第一条」；老会话存的同名键才回落到第一条。
+    #[test]
+    fn same_name_models_from_different_providers_are_told_apart_by_id() {
+        let mut a = chat_model("m-a", "gpt-4o", true);
+        a.provider_name = "供应商 A".into();
+        let mut b = chat_model("m-b", "gpt-4o", false);
+        b.provider_name = "供应商 B".into();
+        let models = vec![a, b];
+        assert_eq!(pick_chat_model(&models, "m-b").unwrap().provider_name, "供应商 B");
+        assert_eq!(pick_chat_model(&models, "m-a").unwrap().provider_name, "供应商 A");
+        // 老会话存的是模型名：同名歧义无法区分，保持旧行为取第一条（不报错）
+        assert_eq!(pick_chat_model(&models, "gpt-4o").unwrap().id, "m-a");
+    }
+
+    /// 新会话默认键：自备默认优先（存条目 id）；默认就是平台条目（或只有平台条目）时存入口名，
+    /// 不固化具体模型
     #[test]
     fn default_session_name_uses_platform_entry() {
         assert_eq!(
             default_session_model_name(&[chat_model("m1", "DeepSeek", true)]),
-            "DeepSeek"
+            "m1"
         );
         assert_eq!(
             default_session_model_name(&[platform_chat_model("a")]),
@@ -6327,7 +7053,7 @@ mod tests {
         );
         assert_eq!(
             default_session_model_name(&[chat_model("m1", "DeepSeek", true), platform_chat_model("a")]),
-            "DeepSeek"
+            "m1"
         );
         let mut p = platform_chat_model("a");
         p.is_default = true;

@@ -3,7 +3,9 @@
 //! 两个载体（双载体并行）：
 //! - **主窗内嵌面板**：main 窗口的子 webview（label `suda-panel`），单实例、单页无 tab；
 //!   工具栏（地址栏/前进后退/系统浏览器出口/关闭）是主窗 DOM，网页内容区是这层 webview，
-//!   边界由前端按内容区矩形上报、运行期经 `set_bounds` 跟随。
+//!   边界由前端按内容区矩形上报、运行期经 `set_bounds` 跟随。**低频瞬态**（2026-12-18）：
+//!   不预创建——首次 `suda_panel_show` 时按需建；关闭（`suda_panel_hide`）即销毁、释放
+//!   renderer，下次打开重新建（用完即毁的依据见下「面板销毁口径」）。
 //! - **独立浏览器窗口池**：1 个窗口（`suda-web-0`，2026-09-25 内存优化 4→2→1，
 //!   全部页面收进 tab；ADR 0011 修订节同口径），每窗两个子 webview——
 //!   content（外站页面，`suda-web-{i}-content`，**先建、垫底**）+ chrome（SPA 顶栏，
@@ -11,8 +13,20 @@
 //!   content 先建 chrome 后建是刻意的：chrome 高度变化（tab 条出现/收起）到 content 边界
 //!   跟随之间有短暂交叠，让顶栏盖住内容比内容盖住顶栏观感好。
 //!
-//! ⚠️ 铁律（AGENTS.md 约定 41）：所有 webview 一律在启动期（setup）预创建、隐藏常驻，
-//! 运行期只做 show/hide/navigate/set_bounds/eval，绝不 build/destroy。
+//! ⚠️ 铁律（AGENTS.md 约定 41）：本模块**启动期不预创建任何 webview**（2026-12-18 起面板
+//! 也改为按需）；运行期建窗一律在后台线程（命令侧经 `spawn_blocking`，主线程上 build
+//! 会卡死消息泵）。两类载体生命周期不同：
+//! - 独立浏览器池窗口：首次使用时建，建好隐藏常驻复用，运行期只 show/hide/navigate/
+//!   set_bounds/eval，不 destroy；
+//! - 主窗内嵌面板：**用完即毁**（全工程唯一的例外）——面板低频，关闭后再无脚本要跑，
+//!   常驻一个 renderer 纯属浪费。
+//!
+//! **面板销毁口径（依赖 wry ≥ 0.57.4，即 tauri 下限 2.13.1 的原因）**：wry 0.55 的子 webview
+//! Drop 会无条件 `RemoveWindowSubclass` 父窗口的 `PARENT_SUBCLASS_ID` 槽位——而那个子类是
+//! 主窗 main webview 挂的（子 webview 创建时并不 attach），销毁面板 = 主窗永久丢失
+//! `WM_SETFOCUS` / `WM_MOVE` 的处理。wry 0.57.2（#1914）改为仅非子 webview 才 detach，
+//! 0.57.4 又修了「每次关闭 WebView 泄漏 COM drop target」。**把 tauri 降回 2.11 之前必须
+//! 先把面板改回 hide 常驻**，否则关闭一次面板就伤到主窗。
 //!
 //! 权限口径：`suda-panel` 与 `suda-web-*-content` **故意不进** capabilities——它们只加载
 //! 外站页面，不给 IPC；chrome 页是本地 SPA（label 命中 capabilities 的 `suda-web-*` 通配）。
@@ -22,6 +36,7 @@
 //! （可见开新 tab / 隐藏即空闲），`POOL_FULL` 实际不可达，保留作池扩容后的兜底，
 //! 不做 LRU 自动杀。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -128,16 +143,18 @@ fn about_blank() -> Url {
 }
 
 // ---------------------------------------------------------------------------
-// 启动期预创建（铁律：全工程唯一的 suda 浏览器 webview 创建点）
+// 窗口创建（全工程唯一的 suda 浏览器 webview 创建点）：启动期零预创建，
+// 面板与池窗口都在首次使用时按需建；面板用完即毁，池窗口常驻复用
 // ---------------------------------------------------------------------------
 
-/// lib.rs setup 调用：预创建主窗内嵌面板 webview。
-/// 独立浏览器池窗口**不预创建**（2026-11 内存优化）：每个池窗口含 chrome+content
-/// 两个 renderer（约 30–60MB），而默认「面板打开」模式根本用不到；首次点
-/// 「在独立窗口打开」时才建（open_in_pool 内 ensure_pool_windows），建好后常驻复用。
-pub fn init(app: &AppHandle) {
+/// lib.rs setup 调用：只登记池槽位，**不创建任何 webview**。
+/// - 独立浏览器池窗口（2026-11 内存优化）：每个池窗口含 chrome+content 两个 renderer
+///   （约 30–60MB），而默认「面板打开」模式根本用不到；首次点「在独立窗口打开」时才建
+///   （open_in_pool 内 ensure_pool_windows），建好后常驻复用。
+/// - 主窗内嵌面板（2026-12-18）：低频功能不预创建，首次 `suda_panel_show` 时才建
+///   （见 ensure_panel），关闭即销毁。
+pub fn init() {
     ensure_slots();
-    init_panel(app);
 }
 
 /// 确保 POOL_SIZE 个独立窗口都存在（首次打开独立窗口时调用；已存在则跳过）。
@@ -166,13 +183,28 @@ fn ensure_pool_windows(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn init_panel(app: &AppHandle) {
-    if app.get_webview(PANEL_LABEL).is_some() {
-        return;
+/// 面板生命周期状态：
+/// - `PANEL_LOCK`：串行化 ensure_panel 的「查表 + 创建」，并发 show 只建一个（约定 41 ③ 防重入；
+///   两个同 label 的 add_child 会让 tauri 的 webview 表后者覆盖前者，前者成为找不回的孤儿）。
+/// - `PANEL_WANTED`：前端是否期望面板存在，show 置 true、hide 置 false。建窗在后台线程阻塞
+///   等主线程完成，这期间到达的 hide 查表为空只能 no-op——靠这个标志让建完的 show 自己收尾销毁。
+static PANEL_LOCK: Mutex<()> = Mutex::new(());
+static PANEL_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// 取面板 webview；不存在则创建后返回。
+///
+/// ⚠️ 必须在**后台线程**调用（命令侧经 `tauri::async_runtime::spawn_blocking`）：
+/// `add_child` 走 `run_on_main_thread` + `rx.recv()` 阻塞等结果——非主线程调用会投递到
+/// 主事件循环、等主线程空闲再建（约定 41 ①）；主线程（同步命令 / 窗口事件回调）上则
+/// 直接在 IPC 回调栈里创建 WebView2 controller，与嵌套的消息泵卡死。
+fn ensure_panel(app: &AppHandle) -> Result<Webview, String> {
+    // 单飞：锁内只做查表 + 建窗，函数返回即释放
+    let _guard = PANEL_LOCK.lock().map_err(err_str)?;
+    if let Some(wv) = app.get_webview(PANEL_LABEL) {
+        return Ok(wv);
     }
     let Some(main) = crate::main_window(app) else {
-        log::warn!("速达网页面板预创建跳过：主窗口不存在");
-        return;
+        return Err("主窗口不存在".to_string());
     };
     let nav_app = app.clone();
     let nw_app = app.clone();
@@ -190,21 +222,21 @@ fn init_panel(app: &AppHandle) {
             let _ = nw_app.emit_to("main", "suda-panel-newwindow", url.as_str());
             NewWindowResponse::Deny
         });
-    match main.add_child(
-        builder,
-        // 预创建落点直接给界外停泊位：不再以 (0,0) 200×120 悬在主窗左上角（hide 一失效就盖住侧栏）
-        LogicalPosition::new(PANEL_PARK_X, PANEL_PARK_Y),
-        LogicalSize::new(PANEL_PLACEHOLDER_W, PANEL_PLACEHOLDER_H),
-    ) {
-        Ok(wv) => {
-            park_panel(&wv);
-            if let Err(e) = wv.hide() {
-                log::warn!("速达网页面板预创建 hide 失败（已由界外停泊兜底）: {e}");
-            }
-            log::info!("速达网页面板 webview 预创建完成");
-        }
-        Err(e) => log::warn!("速达网页面板 webview 预创建失败: {e}"),
+    // 落点直接给界外停泊位：WebviewBuilder 没暴露 visible(false)，创建瞬间必是可见的，
+    // 停在客户区外才不会在主窗左上角闪出占位矩形（PANEL_PARK_* 注释有完整事故记录）
+    let wv = main
+        .add_child(
+            builder,
+            LogicalPosition::new(PANEL_PARK_X, PANEL_PARK_Y),
+            LogicalSize::new(PANEL_PLACEHOLDER_W, PANEL_PLACEHOLDER_H),
+        )
+        .map_err(err_str)?;
+    park_panel(&wv);
+    if let Err(e) = wv.hide() {
+        log::warn!("速达网页面板创建后 hide 失败（已由界外停泊兜底）: {e}");
     }
+    log::info!("速达网页面板 webview 已按需创建");
+    Ok(wv)
 }
 
 fn init_pool_window(app: &AppHandle, i: usize) {
@@ -764,8 +796,10 @@ pub fn suda_browser_slots(app: AppHandle) -> Result<Vec<SlotSummary>, String> {
 // ---------------------------------------------------------------------------
 
 fn panel_webview(app: &AppHandle) -> Result<Webview, String> {
+    // 面板按需创建、关闭即销毁：查表为空 = 当前没有打开的面板（show 完成前的 bounds 上报、
+    // hide 之后迟到的命令都会走到这里，调用方一律 .catch 吞掉）
     app.get_webview(PANEL_LABEL)
-        .ok_or_else(|| "速达网页面板未初始化".to_string())
+        .ok_or_else(|| "速达网页面板未打开".to_string())
 }
 
 fn set_panel_bounds(wv: &Webview, x: f64, y: f64, w: f64, h: f64) -> Result<(), String> {
@@ -788,9 +822,29 @@ fn park_panel(wv: &Webview) {
     }
 }
 
-/// 打开速达网页资源到内嵌面板（URL 取自数据库：仅 Web 类型 + http/https）
+/// 销毁面板 webview（释放 renderer，下次打开重新建）。幂等：不存在即无事。
+///
+/// 先界外停泊再 close：close 触发的 wry drop 发生在主线程，停泊保证「关闭已发出、尚未
+/// 生效」的一瞬也吃不到输入、不显形。`Webview::close` 内部会同步移除 tauri 的 webview 表项，
+/// 此后 `get_webview` 为 None。依赖 wry ≥ 0.57.4 才不会误摘主窗的父窗口子类（见模块头）。
+fn destroy_panel(app: &AppHandle) {
+    let Some(wv) = app.get_webview(PANEL_LABEL) else {
+        return;
+    };
+    park_panel(&wv);
+    match wv.close() {
+        Ok(()) => log::info!("速达网页面板 webview 已销毁"),
+        Err(e) => log::warn!("速达网页面板销毁失败（已由界外停泊兜底不可见）: {e}"),
+    }
+}
+
+/// 打开速达网页资源到内嵌面板（URL 取自数据库：仅 Web 类型 + http/https）。
+/// 面板不存在则按需创建——首次打开多一次建窗 + 页面加载（100–300ms 量级），用户主动点击可接受。
+///
+/// 必须是 async 命令：建窗在主线程上会卡死消息泵（见 ensure_panel）；建窗本体经
+/// `spawn_blocking` 丢到阻塞线程池，`rx.recv()` 的等待不占异步运行时的 worker（约定 41 ①）。
 #[tauri::command]
-pub fn suda_panel_show(
+pub async fn suda_panel_show(
     app: AppHandle,
     state: State<'_, DbState>,
     id: i64,
@@ -809,7 +863,16 @@ pub fn suda_panel_show(
         let _ = resource::touch(&conn, id);
         url
     };
-    let wv = panel_webview(&app)?;
+    PANEL_WANTED.store(true, Ordering::SeqCst);
+    let build_app = app.clone();
+    let wv = tauri::async_runtime::spawn_blocking(move || ensure_panel(&build_app))
+        .await
+        .map_err(|e| format!("面板创建任务异常: {e}"))??;
+    // 建窗等待期间用户已关闭（hide 查表为空只能 no-op）：这里补上销毁，不留孤儿 renderer
+    if !PANEL_WANTED.load(Ordering::SeqCst) {
+        destroy_panel(&app);
+        return Ok(());
+    }
     wv.navigate(Url::parse(&url).map_err(err_str)?)
         .map_err(err_str)?;
     set_panel_bounds(&wv, x, y, w, h)?;
@@ -823,17 +886,16 @@ pub fn suda_panel_bounds(app: AppHandle, x: f64, y: f64, w: f64, h: f64) -> Resu
     set_panel_bounds(&wv, x, y, w, h)
 }
 
+/// 关闭面板 = 销毁 webview（释放 renderer，下次打开重新建）。幂等：不存在即无事。
+///
+/// 保持**同步命令**是刻意的：同步命令在主线程按 IPC 消息顺序执行，与 async 的 show 组合出
+/// 严格顺序——「hide → 立刻 show」时 hide 的 close 必先完成（webview 表已移除），show 查表
+/// 为空才会新建；若 hide 也改 async，两条命令在各自的线程池线程上赛跑，hide 的 close 可能
+/// 落在 show 复用之后，把刚打开的面板关掉。
 #[tauri::command]
 pub fn suda_panel_hide(app: AppHandle) -> Result<(), String> {
-    let wv = panel_webview(&app)?;
-    if let Err(e) = wv.hide() {
-        // 不作失败返回：界外停泊（下方）已保证吃不到输入，面板不可见才是用户可感知的契约
-        log::warn!("速达网页面板 hide 失败（已由界外停泊兜底）: {e}");
-    }
-    // 停泊先行：navigate 失败（WebView2 崩溃等异常态）提前返回时，「不可见」契约也已成立；
-    // 再复位到空白页卸掉已访问页面（同 hide_slot：下次打开必然重新 navigate）
-    park_panel(&wv);
-    wv.navigate(about_blank()).map_err(err_str)?;
+    PANEL_WANTED.store(false, Ordering::SeqCst);
+    destroy_panel(&app);
     Ok(())
 }
 

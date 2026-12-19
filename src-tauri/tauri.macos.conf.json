@@ -1,0 +1,19 @@
+{
+  "app": {
+    "security": {
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self' 'unsafe-inline'",
+        "style-src": "'self' 'unsafe-inline'",
+        "img-src": "'self' asset: http://*.localhost http://*.localhost:* xhub-note: xhub-ext: data: blob: https:",
+        "font-src": "'self' data:",
+        "connect-src": "ipc: http://ipc.localhost http://xhub-sheet.localhost",
+        "frame-src": "http://*.localhost http://*.localhost:* xhub-ext:",
+        "media-src": "'self' asset: http://asset.localhost blob:",
+        "object-src": "'none'",
+        "base-uri": "'self'",
+        "form-action": "'none'"
+      }
+    }
+  }
+}

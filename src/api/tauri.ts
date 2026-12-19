@@ -268,6 +268,18 @@ export interface Snippet {
   updated_at: string
 }
 
+/** 开机自启动真实状态：区分「用户意图」与「系统里是否真的会生效」 */
+export interface AutostartStatus {
+  /** 是否真正会开机自启 = configured && registered && !os_disabled */
+  enabled: boolean
+  /** 用户开关意图（config.run_at_startup） */
+  configured: boolean
+  /** Run 键存在且指向当前 exe */
+  registered: boolean
+  /** 被任务管理器/安全软件在启动项里禁用 */
+  os_disabled: boolean
+}
+
 export interface ClipboardItem {
   id: number
   content: string
@@ -1769,6 +1781,9 @@ export const tauriApi = {
     invoke<void>('set_always_on_top_config', { value }),
   getGlobalShortcut: () => invoke<string>('get_global_shortcut'),
   setGlobalShortcut: (value: string) => invoke<string>('set_global_shortcut', { value }),
+  getRunAtStartup: () =>
+    invoke<AutostartStatus>('get_run_at_startup'),
+  setRunAtStartup: (enabled: boolean) => invoke<void>('set_run_at_startup', { enabled }),
   setSearchShortcut: (value: string) => invoke<string>('set_search_shortcut', { value }),
   setChatShortcut: (value: string) => invoke<string>('set_chat_shortcut', { value }),
   setNotesShortcut: (value: string) => invoke<string>('set_notes_shortcut', { value }),

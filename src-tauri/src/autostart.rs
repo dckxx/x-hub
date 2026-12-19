@@ -153,11 +153,7 @@ pub fn probe() -> (bool, bool) {
 /// 启动自愈：用户已开启自启动、但 Run 键缺失或指向别的路径（程序被移动/换目录/被清理工具删除）时，
 /// 用当前 exe 重写 Run 键。只动 Run 键，不碰旧计划任务（避免每次启动弹 UAC）。
 /// 返回是否做了修复。
-///
-/// 当前没有调用点：2026-10-31 开机自启动功能整体移除（见下方说明），这段自愈
-/// 与 get/set_run_at_startup 命令一并保留作恢复入口，故显式 allow(dead_code)。
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
 pub fn ensure_registered() -> Result<bool, String> {
     if read_run_command().is_none() {
         write_run_key()?;
@@ -308,6 +304,11 @@ mod mac {
             .unwrap_or_default()
     }
 
+    /// XML 文本节点转义：二进制路径含 `&`/`<` 等字符时直接插入会产出非法 plist
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    }
+
     /// 生成 LaunchAgent plist 内容。ProgramArguments 直接指向二进制 + 隐藏参数，
     /// 登录后由 launchd 按用户会话拉起，无需再套 `open`。
     fn plist_xml(binary: &str) -> String {
@@ -329,7 +330,7 @@ mod mac {
 </plist>
 "#,
             label = LABEL,
-            binary = binary
+            binary = xml_escape(binary)
         )
     }
 
@@ -339,7 +340,7 @@ mod mac {
         let Ok(content) = std::fs::read_to_string(plist) else {
             return false;
         };
-        let cur = current_binary();
+        let cur = xml_escape(&current_binary());
         !cur.is_empty() && content.contains(&cur)
     }
 

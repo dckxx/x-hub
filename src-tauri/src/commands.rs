@@ -141,7 +141,7 @@ pub fn create_resource(
 ///   而不是旧缓存（这正是「删掉再添加仍用旧图标」的另一头）；
 /// - 自选图标 / favicon 无法离线重建，置空回退首字母 / Globe 图标。
 /// 绝不把指向不存在文件的路径落库（约定 14：前端 `<img>` 会显破图）。
-fn revive_missing_icon(target: &str, icon: Option<String>) -> Option<String> {
+pub(crate) fn revive_missing_icon(target: &str, icon: Option<String>) -> Option<String> {
     let p = icon?;
     if std::path::Path::new(&p).exists() {
         return Some(p);
@@ -3945,7 +3945,12 @@ fn walk_app_bundles(
 /// 是否为 `.app` 包名（大小写不敏感；mac 上极少见 `.APP`，但别漏）。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn is_app_bundle_name(name: &str) -> bool {
-    name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".app")
+    // 用 get() 取切片：目录名可能是多字节 UTF-8（中文「工具」等），len()-4 可能
+    // 落在字符中间、字节切片直接 panic（release 为 panic=abort，会整进程退出）
+    name.len() > 4
+        && name
+            .get(name.len() - 4..)
+            .is_some_and(|s| s.eq_ignore_ascii_case(".app"))
 }
 
 /// 包名去 `.app` 得展示名；剥完为空返回 None（防 `.app` 这种畸形名）。
@@ -6444,6 +6449,10 @@ mod tests {
         assert!(is_app_bundle_name("Safari.APP"));
         assert!(!is_app_bundle_name("Safari"));
         assert!(!is_app_bundle_name("app"));
+        // 多字节 UTF-8 目录名：字节切片 len-4 会落在字符中间直接 panic，get() 取不到跨界即 false
+        assert!(!is_app_bundle_name("工具"));
+        assert!(is_app_bundle_name("工具.app"));
+        assert!(!is_app_bundle_name("工具.appx"));
         assert_eq!(app_display_name("Safari.app").as_deref(), Some("Safari"));
         assert_eq!(
             app_display_name("Visual Studio Code.app").as_deref(),

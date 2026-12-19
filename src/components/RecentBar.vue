@@ -75,7 +75,9 @@ const { draggingId, dragOffset, dragOrigin, dropBeforeId, dropAtEnd, onCardPoint
     gridRef: bodyRef,
     items: recent,
     enabled: () => recent.value.length > 1,
-    reorder: (ids) => void store.setRecentManualOrder(ids),
+    reorder: (ids) => {
+      void store.setRecentManualOrder(ids).catch((e) => showToast(`保存排序失败：${String(e)}`))
+    },
     cardSelector: '.rb-card',
   })
 
@@ -88,8 +90,12 @@ function dragStyleOf(r: Resource) {
 }
 
 async function onResetOrder() {
-  await store.resetRecentManualOrder()
-  showToast('已恢复按最近使用排序')
+  try {
+    await store.resetRecentManualOrder()
+    showToast('已恢复按最近使用排序')
+  } catch (e) {
+    showToast(`恢复排序失败：${String(e)}`)
+  }
 }
 
 // ---- 图标渲染（与 Suda 共用 useResourceIcon，保证一致） ----

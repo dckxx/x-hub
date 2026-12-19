@@ -189,6 +189,13 @@ onMounted(async () => {
       ctx.value = null
       keyword.value = ''
       selected.value = 0
+      // 停掉缩略图队列：隐藏后还在飞的任务完成后不再写回、不再启动队列下一项；
+      // 已排队的整页任务直接丢弃（否则收起浮层后仍在后台连续解码几十张 4K 截图）
+      thumbEpoch++
+      thumbQueue.length = 0
+      thumbUrls.value = {}
+      thumbPending.clear()
+      thumbObserver?.disconnect()
     })
   }
   document.addEventListener('keydown', onKeydown)
@@ -197,6 +204,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', onKeydown)
   if (searchTimer) clearTimeout(searchTimer)
+  thumbObserver?.disconnect()
 })
 
 // ---- 交互 ----
@@ -463,6 +471,8 @@ const thumbPending = new Set<number>()
 const THUMB_CONCURRENCY = 3
 const thumbQueue: ClipboardListItem[] = []
 let thumbInFlight = 0
+/** 缩略图轮次：隐藏浮层时递增，使在飞请求的结果作废、不再重启队列 */
+let thumbEpoch = 0
 
 function thumbSrc(item: ClipboardListItem): string {
   return thumbUrls.value[item.id] ?? ''
@@ -470,18 +480,19 @@ function thumbSrc(item: ClipboardListItem): string {
 
 async function loadThumb(item: ClipboardListItem) {
   if (!isTauri() || !item.image_path) return
+  const epoch = thumbEpoch
   thumbPending.add(item.id)
   thumbInFlight++
   try {
     const path = await tauriApi.clipboardThumb(item.id)
-    thumbUrls.value[item.id] = convertFileSrc(path)
+    if (epoch === thumbEpoch) thumbUrls.value[item.id] = convertFileSrc(path)
   } catch {
     // 生成失败（快照损坏 / 被手动删掉）：回退原图，至少还能显示；原图也没了就是破图，与原行为一致
-    thumbUrls.value[item.id] = convertFileSrc(item.image_path)
+    if (epoch === thumbEpoch) thumbUrls.value[item.id] = convertFileSrc(item.image_path)
   } finally {
     thumbPending.delete(item.id)
     thumbInFlight--
-    pumpThumbs()
+    if (epoch === thumbEpoch) pumpThumbs()
   }
 }
 
@@ -494,16 +505,66 @@ function pumpThumbs() {
   }
 }
 
-/** 列表更新后对尚未拿到缩略图的图片条目排队请求（有缓存的后端秒回，每条一次轻量 invoke） */
+/** 视口内才请求缩略图（IntersectionObserver）：首屏一页 50 条图片只在滚到时才向后端解码 */
+let thumbObserver: IntersectionObserver | null = null
+
+function ensureThumbObserver(): IntersectionObserver | null {
+  if (typeof IntersectionObserver === 'undefined') return null
+  if (!thumbObserver) {
+    thumbObserver = new IntersectionObserver(
+      (entries) => {
+        let changed = false
+        for (const en of entries) {
+          if (!en.isIntersecting) continue
+          const el = en.target as HTMLElement
+          const id = Number(el.dataset.thumbId)
+          if (!id) continue
+          const it = items.value.find((x) => x.id === id)
+          if (
+            it &&
+            it.kind === 'image' &&
+            it.image_path &&
+            !thumbUrls.value[id] &&
+            !thumbPending.has(id) &&
+            !thumbQueue.some((q) => q.id === id)
+          ) {
+            thumbQueue.push(it)
+            changed = true
+          }
+          thumbObserver?.unobserve(el)
+        }
+        if (changed) pumpThumbs()
+      },
+      { root: listRef.value ?? null, rootMargin: '200px 0px' },
+    )
+  }
+  return thumbObserver
+}
+
+/** 列表更新后对「出现在视口里」的图片条目排队请求（有缓存的后端秒回；浏览器不支持时回退全量） */
 function requestThumbs() {
   if (!isTauri()) return
   thumbQueue.length = 0
-  for (const it of items.value) {
-    if (it.kind === 'image' && it.image_path && !thumbUrls.value[it.id] && !thumbPending.has(it.id)) {
-      thumbQueue.push(it)
+  const io = ensureThumbObserver()
+  if (!io) {
+    for (const it of items.value) {
+      if (it.kind === 'image' && it.image_path && !thumbUrls.value[it.id] && !thumbPending.has(it.id)) {
+        thumbQueue.push(it)
+      }
     }
+    pumpThumbs()
+    return
   }
-  pumpThumbs()
+  io.disconnect()
+  nextTick(() => {
+    for (const el of document.querySelectorAll<HTMLElement>('[data-thumb-id]')) {
+      const id = Number(el.dataset.thumbId)
+      const it = items.value.find((x) => x.id === id)
+      if (it && it.kind === 'image' && it.image_path && !thumbUrls.value[id] && !thumbPending.has(id)) {
+        io.observe(el)
+      }
+    }
+  })
 }
 
 function imageSrc(item: ClipboardListItem | null): string {
@@ -551,6 +612,7 @@ function fileName(item: ClipboardListItem): string {
             v-for="(item, idx) in items"
             :key="item.id"
             :data-cb-idx="idx"
+            :data-thumb-id="item.kind === 'image' && item.image_path ? item.id : undefined"
             class="cb-item"
             :class="{ selected: idx === selected }"
             @mousedown="onItemMouseDown($event, item)"

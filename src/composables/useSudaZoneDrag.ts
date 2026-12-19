@@ -1,4 +1,4 @@
-import { ref, type ComputedRef, type Ref } from 'vue'
+import { onScopeDispose, ref, type ComputedRef, type Ref } from 'vue'
 import type { Resource } from '../api/tauri'
 
 /** 分区模式的渲染块：zone=null 为尾部「未分区」兜底块 */
@@ -61,6 +61,20 @@ export function useSudaZoneDrag(opts: {
     return Array.from(body.querySelectorAll<HTMLElement>(':scope .suda-zone'))
   }
 
+  /** 当前这次按下的收尾句柄（标记结束 + 摘监听）；组件卸载时主动收掉，避免监听与 class 悬挂 */
+  let activeCleanup: (() => void) | null = null
+
+  onScopeDispose(() => {
+    activeCleanup?.()
+    activeCleanup = null
+    draggingId.value = null
+    dragOffset.value = { x: 0, y: 0 }
+    dropZoneKey.value = null
+    dropBeforeId.value = null
+    dropAtZoneEnd.value = false
+    document.body.classList.remove('suda-dragging')
+  })
+
   function onCardPointerDown(r: Resource, e: PointerEvent) {
     if (e.button !== 0 || !opts.enabled()) return
     const target = e.target as HTMLElement | null
@@ -81,6 +95,10 @@ export function useSudaZoneDrag(opts: {
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
+    // 收尾兜底（同 useSudaDrag 2026-12-17）：Alt+Tab 切窗口不派发 pointerup、捕获被系统收回
+    // 也等不到 pointerup，都按松手收尾；正常松手先 pointerup 后 lostpointercapture，dead 守卫吞掉后者
+    window.addEventListener('blur', onUp)
+    el.addEventListener('lostpointercapture', onUp)
 
     function begin() {
       try {
@@ -134,12 +152,22 @@ export function useSudaZoneDrag(opts: {
       finishDrag()
     }
 
+    /** 松手 / 失焦 / 捕获被收回 / 组件卸载 共用：标记结束并摘监听 */
+    function end() {
+      dead = true
+      cleanup()
+    }
+
     function cleanup() {
       window.clearTimeout(armTimer)
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
+      window.removeEventListener('blur', onUp)
+      el.removeEventListener('lostpointercapture', onUp)
+      if (activeCleanup === end) activeCleanup = null
     }
+    activeCleanup = end
 
     /** 指针位置 → (目标块, 块内插入位)。分区块横向流式并排（宽度不一、可换行），
      *  命中判定必须是二维的：先找矩形包含指针的块，间隙归平面上最近的块 */

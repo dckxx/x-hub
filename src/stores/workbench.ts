@@ -528,23 +528,35 @@ export function useStore() {
 
   /** 拖拽落盘：可见项的新顺序成为手动序；此前固定但本次不可见的条目保留在后 */
   async function setRecentManualOrder(visibleIds: number[]) {
+    const prevOrder = state.config.recent_manual_order
+    const prevAt = state.config.recent_manual_at
     const alive = new Set(state.resources.map((r) => r.id))
-    state.config.recent_manual_order = buildRecentManualOrder(
-      visibleIds,
-      state.config.recent_manual_order,
-      alive,
-    )
+    state.config.recent_manual_order = buildRecentManualOrder(visibleIds, prevOrder, alive)
     state.config.recent_manual_at = Date.now()
     if (!isTauri()) return
-    await tauriApi.saveConfig(state.config)
+    try {
+      await tauriApi.saveConfig(state.config)
+    } catch (e) {
+      state.config.recent_manual_order = prevOrder
+      state.config.recent_manual_at = prevAt
+      throw e
+    }
   }
 
   /** 恢复按最近使用自动排序（清掉手动序） */
   async function resetRecentManualOrder() {
+    const prevOrder = state.config.recent_manual_order
+    const prevAt = state.config.recent_manual_at
     state.config.recent_manual_order = []
     state.config.recent_manual_at = 0
     if (!isTauri()) return
-    await tauriApi.saveConfig(state.config)
+    try {
+      await tauriApi.saveConfig(state.config)
+    } catch (e) {
+      state.config.recent_manual_order = prevOrder
+      state.config.recent_manual_at = prevAt
+      throw e
+    }
   }
 
   /**
@@ -2080,10 +2092,20 @@ export function useStore() {
     await tauriApi.saveConfig(state.config)
   }
 
-  // ---- 开机自启动 ----
+  // ---- 开机自启动（Windows 保留；macOS 已移除，设置页开关按 !IS_MAC 隐藏） ----
   /** 应用开机自启动开关，失败回滚内存状态 */
-  // 开机自启动已按用户要求移除（2026-10-31，macOS 移植版）：设置页不再提供开关，
-  // 后端启动时统一清理历史残留（见 lib.rs）。
+  async function setRunAtStartup(enabled: boolean) {
+    const prevEnabled = state.config.run_at_startup
+    state.config.run_at_startup = enabled
+    if (!isTauri()) return
+    try {
+      await tauriApi.setRunAtStartup(enabled)
+      await tauriApi.saveConfig(state.config)
+    } catch (e) {
+      state.config.run_at_startup = prevEnabled
+      throw e
+    }
+  }
 
   // ---- 桌面悬浮球（ADR 0004）：开关/贴边隐藏/同显/按钮统一经 floating_ball_save_settings 落盘，
   // 不走 saveConfig（后端对悬浮球字段做磁盘合并保护，见 commands::save_config） ----
@@ -2499,7 +2521,7 @@ export function useStore() {
     setKeepAliveRunning,
     setExtensionAgentGrant,
     setExtensionRowClick,
-    // 开机自启动 setRunAtStartup 已移除（2026-10-31 用户要求，见上方注释）
+    setRunAtStartup,
     setFloatingBallEnabled,
     setFloatingBallAutoHide,
     setFloatingBallWithMain,

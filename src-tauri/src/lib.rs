@@ -871,6 +871,8 @@ pub fn run() {
             // 后向主窗 eval 注入探针脚本，动态创建 iframe 加载该扩展真实入口；全部事件
             // （onload / 桥消息 / 文档状态）经 Image() 回传到内容服务器——host/路径与扩展
             // 身份不符 → 403，由 proxy.rs 的 [扩展内容] 日志完整记录，无需 GUI 操作。
+            // 仅调试构建编译该探针（发布二进制不含 eval 注入代码）
+            #[cfg(debug_assertions)]
             if let Ok(diag_env) = std::env::var("XHUB_EXT_DIAG") {
                 let diag_id = diag_env.trim().to_string();
                 if !diag_id.is_empty() {
@@ -880,6 +882,10 @@ pub fn run() {
                         use tauri::Manager;
                         let origin = ext_protocol::origin(&diag_id);
                         let entry = format!("{}/{}/view/index.html", origin, diag_id);
+                        // 拼进 eval 的变量做 JS 字符串转义（防引号/反斜杠破坏脚本）
+                        let js_escape = |s: &str| s.replace('\\', "\\\\").replace('\'', "\\'");
+                        let origin = js_escape(&origin);
+                        let entry = js_escape(&entry);
                         // 双通道回传：事件既写 document.title（Rust 侧轮询读回，不依赖
                         // 网络层），也经 Image() 打内容服务器（host/路径不匹配扩展身份
                         // → 403 → [扩展内容] 日志）。两条通道互为备份。
@@ -949,18 +955,32 @@ pub fn run() {
             // 若 show 早于首帧绘制，也只会闪主题色而非纯白
             // 主题三态：dark，或 system 且系统偏好深色 → 暗色底色；light / 系统浅色 → 亮色
             let config = config::load();
-            // 开机自启动已按用户要求移除（2026-10-31，macOS 移植版）：设置页不再提供
-            // 该开关。这里静默清理历史残留——配置开关置回 false、删除可能存在的
-            // LaunchAgent，防止出现「无 UI 可关」的僵尸自启动。
-            if config.run_at_startup {
-                let _guard = config::lock();
-                let mut c = config::load();
-                c.run_at_startup = false;
-                if config::save(&c).is_ok() {
-                    log::info!("[自启动] 功能已移除：配置开关已清理");
+            // 开机自启动：macOS 移除（2026-10-31 用户要求，前端开关只对 Windows 显示）；
+            // 启动时静默清理 macOS 的历史残留——配置开关置回 false、删除 LaunchAgent。
+            #[cfg(target_os = "macos")]
+            {
+                if config.run_at_startup {
+                    let _guard = config::lock();
+                    let mut c = config::load();
+                    c.run_at_startup = false;
+                    if config::save(&c).is_ok() {
+                        log::info!("[自启动] 功能已移除：配置开关已清理");
+                    }
+                }
+                let _ = autostart::apply(false);
+            }
+            // Windows：用户开了自启动、但 Run 键因换目录/被清理工具删除/路径变更而失效时，
+            // 按当前 exe 重写。放在主窗显示前，静默修复，不阻断启动。
+            #[cfg(target_os = "windows")]
+            {
+                if config.run_at_startup {
+                    match autostart::ensure_registered() {
+                        Ok(true) => {}
+                        Ok(false) => {}
+                        Err(e) => log::warn!("开机自启动自愈失败: {e}"),
+                    }
                 }
             }
-            let _ = autostart::apply(false);
             let mut dark = config.theme_mode == "dark";
             if config.theme_mode == "system" {
                 dark = matches!(

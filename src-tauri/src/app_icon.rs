@@ -293,9 +293,14 @@ pub fn extract_icon_png(path: &str) -> Option<Vec<u8>> {
 /// macOS 应用图标：.icns → PNG（走系统自带 `sips`，无新 Rust 依赖、跨架构稳定）。
 /// 转换失败返回 None（图标是锦上添花，调用方回退旧缓存或名称首字母）。
 #[cfg(target_os = "macos")]
+static ICON_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
 fn icns_to_png(icns: &std::path::Path) -> Option<Vec<u8>> {
     use std::process::Command;
-    let tmp = std::env::temp_dir().join(format!("xhub-icon-{}.png", std::process::id()));
+    // 同进程并发（扫描/拖入/清扫同时提图标）不能共用同名临时文件：加进程内序号
+    let seq = ICON_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!("xhub-icon-{}-{seq}.png", std::process::id()));
     let out = Command::new("sips")
         .arg("-s").arg("format").arg("png")
         .arg(icns)

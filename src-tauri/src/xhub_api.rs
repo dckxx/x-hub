@@ -1782,6 +1782,9 @@ fn data_resources_create(
                 return Err(format!("NOT_FOUND: 分区 {zid} 不存在"));
             }
         }
+        // 图标自愈与 Tauri create_resource 同口径：删除后旧 icon 路径可能已指向不存在的
+        // 文件（删除时清理了最后一个引用），自动提取键就地重提、其余置空，绝不落破图路径
+        let icon = crate::commands::revive_missing_icon(&target, icon);
         let resource = repo::resource::create(
             conn,
             kind,

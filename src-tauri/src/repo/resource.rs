@@ -164,16 +164,25 @@ pub(crate) fn delete_in(conn: &Connection, id: i64, icons_dir: &std::path::Path)
 /// - 删文件失败只记日志：孤儿文件不影响功能，不阻断删除。
 pub(crate) fn purge_icon_if_orphaned(conn: &Connection, icon: &str, icons_dir: &std::path::Path) {
     let path = std::path::Path::new(icon);
-    if path.parent() != Some(icons_dir) {
+    if !is_direct_child_of(path, icons_dir) {
         return;
     }
-    let in_use: bool = conn
-        .query_row(
+    // Windows 路径大小写不敏感：等价异写路径（自定义数据根/备份恢复改了大小写）仍算引用
+    let in_use: bool = if cfg!(windows) {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM resources WHERE lower(icon) = lower(?1))",
+            params![icon],
+            |r| r.get(0),
+        )
+        .unwrap_or(true)
+    } else {
+        conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM resources WHERE icon = ?1)",
             params![icon],
             |r| r.get(0),
         )
-        .unwrap_or(true);
+        .unwrap_or(true)
+    };
     if in_use {
         return;
     }
@@ -182,6 +191,26 @@ pub(crate) fn purge_icon_if_orphaned(conn: &Connection, icon: &str, icons_dir: &
             Ok(()) => log::info!("已清理无引用的图标文件: {}", path.display()),
             Err(e) => log::warn!("清理无引用的图标文件失败: {} ({e})", path.display()),
         }
+    }
+}
+
+/// path 是否为 dir 的直接子文件（Windows：去 verbatim 前缀、分隔符归一、ASCII 大小写不敏感）
+fn is_direct_child_of(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        fn norm(p: &std::path::Path) -> String {
+            let s = p.to_string_lossy().replace('/', "\\");
+            let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+            s.trim_end_matches('\\').to_ascii_lowercase()
+        }
+        norm(parent) == norm(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        parent == dir
     }
 }
 

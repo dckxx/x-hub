@@ -3,8 +3,8 @@
 # x-hub macOS 构建脚本
 #
 # 依赖（一次性）：
-#   - Node.js 18+          https://nodejs.org
-#   - Rust 1.77.2+        https://rustup.rs  （curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh）
+#   - Node.js 24+          https://nodejs.org  （Vite 8 要求 ^20.19 或 >=22.12，CI 用 24）
+#   - Rust 1.92+          https://rustup.rs  （Cargo.toml rust-version = 1.92）
 #   - Xcode Command Line Tools  （xcode-select --install）
 #
 # 用法：
@@ -65,6 +65,6 @@ case "$MODE" in
     echo ""
     echo "==> 完成（v$VER）。产物位于：src-tauri/target/release/bundle/"
     echo "     .app：src-tauri/target/release/bundle/macos/x-hub.app"
-    echo "     .dmg：src-tauri/target/release/bundle/dmg/x-hub_${VER}_aarch64.dmg"
+    echo "     .dmg：src-tauri/target/release/bundle/dmg/（文件名含构建架构，如 x-hub_${VER}_aarch64.dmg）"
     ;;
 esac

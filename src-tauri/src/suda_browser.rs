@@ -36,7 +36,7 @@
 //! （可见开新 tab / 隐藏即空闲），`POOL_FULL` 实际不可达，保留作池扩容后的兜底，
 //! 不做 LRU 自动杀。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -186,10 +186,15 @@ fn ensure_pool_windows(app: &AppHandle) -> Result<(), String> {
 /// 面板生命周期状态：
 /// - `PANEL_LOCK`：串行化 ensure_panel 的「查表 + 创建」，并发 show 只建一个（约定 41 ③ 防重入；
 ///   两个同 label 的 add_child 会让 tauri 的 webview 表后者覆盖前者，前者成为找不回的孤儿）。
-/// - `PANEL_WANTED`：前端是否期望面板存在，show 置 true、hide 置 false。建窗在后台线程阻塞
-///   等主线程完成，这期间到达的 hide 查表为空只能 no-op——靠这个标志让建完的 show 自己收尾销毁。
+/// - `PANEL_GEN` / `PANEL_LAST_SHOW`：意图代次。建窗在后台线程阻塞等主线程完成，这期间到达的
+///   hide 查表为空只能 no-op——靠代次让建完的旧 show 自己收尾销毁（或交给更晚的 show）。
 static PANEL_LOCK: Mutex<()> = Mutex::new(());
-static PANEL_WANTED: AtomicBool = AtomicBool::new(false);
+/// 面板意图代次：show/hide 一进命令函数就递增并取自己的代次。async show 的每一步
+/// await 之后都核对「我还是最新代次」——被更晚的 hide 取代就销毁刚建的面板，
+/// 被更晚的 show 取代就交给它（修「hide 之后旧 show 才跑完把面板重新显示出来」竞态）。
+static PANEL_GEN: AtomicU64 = AtomicU64::new(0);
+/// 最近一次 show 的代次：用来区分最新意图是 hide（代次不来自 show）还是更晚的 show
+static PANEL_LAST_SHOW: AtomicU64 = AtomicU64::new(0);
 
 /// 取面板 webview；不存在则创建后返回。
 ///
@@ -853,6 +858,9 @@ pub async fn suda_panel_show(
     w: f64,
     h: f64,
 ) -> Result<(), String> {
+    // 代次在函数入口就取（尽早）：hide 之后才被调度到这里的旧 show 会立刻作废
+    let my_gen = PANEL_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    PANEL_LAST_SHOW.store(my_gen, Ordering::SeqCst);
     let url = {
         let conn = state.0.lock().map_err(err_str)?;
         let res = resource::get(&conn, id).map_err(err_str)?;
@@ -863,19 +871,28 @@ pub async fn suda_panel_show(
         let _ = resource::touch(&conn, id);
         url
     };
-    PANEL_WANTED.store(true, Ordering::SeqCst);
     let build_app = app.clone();
     let wv = tauri::async_runtime::spawn_blocking(move || ensure_panel(&build_app))
         .await
         .map_err(|e| format!("面板创建任务异常: {e}"))??;
-    // 建窗等待期间用户已关闭（hide 查表为空只能 no-op）：这里补上销毁，不留孤儿 renderer
-    if !PANEL_WANTED.load(Ordering::SeqCst) {
-        destroy_panel(&app);
+    // 只保留「当前最新意图」的 show 继续：被更晚的 show 取代 → 交给它；
+    // 被 hide 取代 → 销毁刚建的面板（hide 当时查表为空只能 no-op），不留孤儿 renderer
+    let cur = PANEL_GEN.load(Ordering::SeqCst);
+    if cur != my_gen {
+        if PANEL_LAST_SHOW.load(Ordering::SeqCst) != cur {
+            destroy_panel(&app);
+        }
         return Ok(());
     }
     wv.navigate(Url::parse(&url).map_err(err_str)?)
         .map_err(err_str)?;
+    if PANEL_GEN.load(Ordering::SeqCst) != my_gen {
+        return Ok(());
+    }
     set_panel_bounds(&wv, x, y, w, h)?;
+    if PANEL_GEN.load(Ordering::SeqCst) != my_gen {
+        return Ok(());
+    }
     wv.show().map_err(err_str)
 }
 
@@ -894,7 +911,7 @@ pub fn suda_panel_bounds(app: AppHandle, x: f64, y: f64, w: f64, h: f64) -> Resu
 /// 落在 show 复用之后，把刚打开的面板关掉。
 #[tauri::command]
 pub fn suda_panel_hide(app: AppHandle) -> Result<(), String> {
-    PANEL_WANTED.store(false, Ordering::SeqCst);
+    PANEL_GEN.fetch_add(1, Ordering::SeqCst);
     destroy_panel(&app);
     Ok(())
 }

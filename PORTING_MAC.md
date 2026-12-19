@@ -53,14 +53,14 @@
 - **系统资源监视**：`sysinfo`（跨平台）
 - **速达、全局搜索**：均有 `cfg(not(target_os = "windows"))` 兜底；**速达「扫描已安装应用 / 桌面 / 浏览器书签（含 Safari）」已补齐 mac 实现**（2026-12-09，见上表）；**悬浮球已完整移植**（见上表）
 - **云端/账号/AI 对话/更新**：纯 Rust + reqwest + keyring，与平台无关（keyring 已启用 `apple-native`）
-- **剪贴板历史**：macOS 用独立的 `clipboard_mac.rs`（见上表），支持文本历史；图片/文件/富文本暂不支持（后续可引入 NSPasteboard）
+- **剪贴板历史**：macOS 用独立的 `clipboard_mac.rs`（见上表），文本、图片、文件、富文本均已支持（2026-11-01 用 JXA 补齐图片/文件/富文本并实测）
 
 ## 三、在 macOS 上构建运行
 
 ### 前置依赖（一次性）
 
 ```bash
-# 1) Node.js 18+（官网或 brew install node）
+# 1) Node.js 24+（官网或 brew install node）
 node -v
 
 # 2) Xcode Command Line Tools（链接器/WKWebView 需要）
@@ -147,14 +147,14 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ### D. 剩余待移植 backlog（按建议优先级）
 
 1. **使用说明**：内联渲染的 docs/user-guide.md 是 Windows 手册（教 UAC/资源管理器等）——需内容级 mac 适配
-2. **工程化**：release.yml 增 mac 构建与 .dmg 产物；分发需 Developer ID 签名 + 公证；更新链路（COS + Ed25519）的 mac 安装/替换路径未验证——在官方清单提供 darwin 条目前，更新检查在 mac 上按「无更新」处理
+2. **工程化**：mac 构建已有独立 `release-macos.yml`（arm64 + x64 交叉编译，产出 .dmg）；分发仍需 Developer ID 签名 + 公证；更新链路（COS + Ed25519）的 mac 安装/替换路径未实现——updater 在 mac 上统一按「无更新」处理（清单出现 darwin 键也暂不消费，避免「能下载、装不上」）
 3. ~~**速达裁剪/本地化**~~ **已取消（2026-12-09 用户决定：速达仍然需要，保留与 Windows 版的一致性）**：本轮已把三个扫描能力（已安装应用 / 桌面 / 浏览器书签，外加 Safari 源）的 macOS 实现补齐，见第一节表格。后续同步上游速达相关改动时**不得**再以「mac 有访达、速达价值不大」为由裁剪、隐藏或置灰速达功能——平台语义确实不存在的能力（UAC 提权、任务栏 API 等）除外，那些按既有做法在 mac 上隐藏并注明原因。
 
 > AI生成
 
 ## 五、上游同步流程（SOP，2026-11-01 首次执行沉淀）
 
-本地副本不是 git 仓库（解压源码 + mac 移植改动），与上游（GitHub dckxx/x-hub）同步的固定流程：
+本仓库是 git 仓库（`feat/macos` 分支自上游同步后并入 `master`）；与上游（GitHub dckxx/x-hub）同步的固定流程：
 
 0. **更新地址说明**：
    - 源代码上游（同步对象）：`https://github.com/dckxx/x-hub`（Releases/tag 判断新版）

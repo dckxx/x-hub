@@ -134,6 +134,10 @@ fn load_or_create_key() -> Result<aes_gcm::Aes256Gcm, String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
+    // 进程内串行：并发首写（多线程 protect）时避免「建空文件 → 读短文件 → truncate 覆盖」互踩
+    static KEY_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _key_guard = KEY_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     const KEY_LEN: usize = 32;
     let dir = dirs::config_dir()
         .ok_or_else(|| "无法定位用户配置目录".to_string())?
@@ -165,8 +169,17 @@ fn load_or_create_key() -> Result<aes_gcm::Aes256Gcm, String> {
             f.write_all(&fresh).map_err(|e| format!("备注密钥写入失败: {e}"))?;
             materialize(&fresh)
         }
-        // 并发竞态输者：回读赢者写下的密钥；若仍是坏文件（极端竞态）以 truncate 覆盖
+        // 并发竞态输者：回读赢者写下的密钥；另一个进程可能刚 create_new 还没写完，
+        // 读到 0 字节时短暂重试等待，不把半成品当坏文件 truncate 覆盖（否则两家密钥不一致）
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            for _ in 0..50 {
+                if let Ok(existing) = std::fs::read(&key_path) {
+                    if existing.len() == KEY_LEN {
+                        return materialize(&existing);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             let existing = std::fs::read(&key_path)
                 .map_err(|e| format!("备注密钥读取失败: {e}"))?;
             if existing.len() == KEY_LEN {

@@ -148,7 +148,10 @@ pub fn cleanup_with(conn: &Connection, max_items: i64, ttl_days: i64) -> Result<
         .to_string();
 
     // 删除前先收集将被清掉的图片快照路径，联动删除磁盘文件（防孤儿快照泄漏）；
-    // 缩略图与快照同生共死，一并收集
+    // 缩略图与快照同生共死，一并收集。**收集顺序必须与两段 DELETE 一致**：
+    // 第二段按 OFFSET 选行，第一段删完后偏移结果会变——若先收集再删过期项，
+    // 会把「实际不会删」的存活条目图片也删掉（破图）。所以过期段先收集+删，
+    // 再查溢出段（此时 OFFSET 结果就是实际将删的行）。
     let mut doomed: Vec<String> = Vec::new();
     let collect = |paths: Vec<String>, doomed: &mut Vec<String>| {
         for p in paths {
@@ -166,6 +169,11 @@ pub fn cleanup_with(conn: &Connection, max_items: i64, ttl_days: i64) -> Result<
         .query_map(params![cutoff], |r| r.get::<_, String>(0))?
         .collect::<Result<_>>()?;
     collect(expired, &mut doomed);
+    conn.execute(
+        "DELETE FROM clipboard_history WHERE is_pinned = 0 AND updated_at < ?1",
+        params![cutoff],
+    )?;
+
     let mut stmt = conn.prepare(
         "SELECT image_path FROM clipboard_history WHERE id IN (
            SELECT id FROM clipboard_history
@@ -177,12 +185,6 @@ pub fn cleanup_with(conn: &Connection, max_items: i64, ttl_days: i64) -> Result<
         .query_map(params![max_items], |r| r.get::<_, String>(0))?
         .collect::<Result<_>>()?;
     collect(overflow, &mut doomed);
-
-    conn.execute(
-        "DELETE FROM clipboard_history WHERE is_pinned = 0 AND updated_at < ?1",
-        params![cutoff],
-    )?;
-
     conn.execute(
         "DELETE FROM clipboard_history WHERE id IN (
            SELECT id FROM clipboard_history

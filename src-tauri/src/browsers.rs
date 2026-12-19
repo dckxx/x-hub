@@ -94,7 +94,7 @@ pub fn list_installed() -> Vec<InstalledBrowser> {
     }
 
     let mut found: Vec<InstalledBrowser> = {
-        let chunk = (apps.len() / 10).max(1);
+        let chunk = apps.len().div_ceil(10).max(1);
         let mut result: Vec<InstalledBrowser> = Vec::new();
         std::thread::scope(|s| {
             let handles: Vec<_> = apps

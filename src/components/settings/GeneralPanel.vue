@@ -6,6 +6,7 @@
 import { computed, inject, onMounted, ref } from 'vue';
 import { Keyboard } from '@lucide/vue';
 import { isTauri, tauriApi } from '../../api/tauri';
+import type { AutostartStatus } from '../../api/tauri';
 import { useStore } from '../../stores/workbench';
 import { normalizeShortcutDisplay, useShortcutRecorder } from '../../composables/useShortcutRecorder';
 import { FLOATING_BALL_BUTTONS, FLOATING_BALL_MAX_BUTTONS } from '../../composables/floatingBallButtons';
@@ -246,15 +247,68 @@ function commitNoticeDuration() {
     })
 }
 
-// ---- 开机自启动已按用户要求移除（2026-10-31，macOS 移植版） ----
-// 原「注册表 Run 键 / LaunchAgent」方案与设置开关整体下线；后端启动时统一清理
-// 历史残留（见 lib.rs），防止出现「无 UI 可关」的僵尸自启动。
+// ---- 开机自启动（Windows 保留；macOS 上已移除，前端开关按 !IS_MAC 隐藏） ----
+const autostartBusy = ref(false)
+// 系统真实状态探测：区分「用户开了开关」与「登录时是否真的会拉起」
+const autostartStatus = ref<AutostartStatus | null>(null)
+// 意图为开、但实际不会生效 → 判定失效，提示修复
+const autostartFailed = computed(
+  () => !!autostartStatus.value && autostartStatus.value.configured && !autostartStatus.value.enabled,
+)
+const autostartFailReason = computed(() => {
+  const s = autostartStatus.value
+  if (!s) return ''
+  if (s.os_disabled) return '已被系统或安全软件在「启动项」中禁用'
+  if (!s.registered) return '注册信息丢失或程序路径已变更'
+  return '当前不会开机自启'
+})
+
+async function refreshAutostartStatus() {
+  if (!isTauri()) return
+  try {
+    autostartStatus.value = await tauriApi.getRunAtStartup()
+  } catch {
+    // 探测失败不影响开关本身，保持上次值
+  }
+}
+
+// 一键修复：重新按当前 exe 写入 Run 键并清掉系统的「禁用启动项」标记
+async function repairAutostart() {
+  if (autostartBusy.value) return
+  autostartBusy.value = true
+  try {
+    await store.setRunAtStartup(true)
+    await refreshAutostartStatus()
+    showToast(autostartFailed.value ? '修复未完全生效，请检查安全软件启动项设置' : '开机自启动已修复')
+  } catch (e) {
+    showToast(`修复失败：${String(e)}`)
+  } finally {
+    autostartBusy.value = false
+  }
+}
+
+async function onToggleAutostart() {
+  if (autostartBusy.value) return
+  autostartBusy.value = true
+  const next = !store.state.config.run_at_startup
+  try {
+    await store.setRunAtStartup(next)
+    await refreshAutostartStatus()
+    showToast(next ? '已开启开机自启动' : '已关闭开机自启动')
+  } catch (e) {
+    showToast(`设置失败：${String(e)}`)
+  } finally {
+    autostartBusy.value = false
+  }
+}
 
 onMounted(async () => {
 
   if (!isTauri()) return
 
   shortcut.value = normalizeShortcutDisplay(await tauriApi.getGlobalShortcut())
+
+  if (!IS_MAC) void refreshAutostartStatus()
 
   clipShortcut.value = normalizeShortcutDisplay(store.state.config.clipboard_shortcut || SC.clip)
 
@@ -278,6 +332,29 @@ onMounted(async () => {
 <template>
         <section id="sv-sec-general" class="sv-sec" aria-label="常规">
           <h3 class="sv-sec-title">常规</h3>
+          <div v-if="!IS_MAC" class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">开机自动启动</span>
+              <span class="setting-desc">登录 Windows 后自动在后台运行并驻留托盘（不弹出主窗口，点托盘图标可随时唤出）</span>
+              <span v-if="autostartFailed" class="autostart-warn">
+                ⚠ 开机自启动已失效：{{ autostartFailReason }}
+                <button type="button" class="autostart-repair" :disabled="autostartBusy" @click="repairAutostart">
+                  重新启用
+                </button>
+              </span>
+            </div>
+            <button
+              class="toggle"
+              role="switch"
+              type="button"
+              :aria-checked="store.state.config.run_at_startup"
+              :class="{ on: store.state.config.run_at_startup }"
+              :disabled="autostartBusy"
+              @click="onToggleAutostart"
+            >
+              <span class="toggle-knob"></span>
+            </button>
+          </div>
           <div class="setting-row">
             <div class="setting-info">
               <span class="setting-name">通知驻留时长</span>

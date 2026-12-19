@@ -28,7 +28,7 @@ pub const CLIPBOARD_WIDTH: f64 = 520.0;
 pub const CLIPBOARD_HEIGHT: f64 = 440.0;
 
 /// 轮询间隔：与文本版一致；probe 单跳 ~43ms，稳态 CPU 占比 ~3.5%
-const POLL_INTERVAL_MS: u64 = 1200;
+const POLL_INTERVAL_MS: u64 = 2000;
 /// 回声指纹有效窗口（秒）：写回剪贴板后监听循环可能晚数跳才读到
 const ECHO_SUPPRESS_SECONDS: u64 = 10;
 
@@ -386,7 +386,10 @@ pub fn set_clipboard_image_bytes(bytes: &[u8]) -> Result<(), String> {
     } else {
         transcode_image_bytes(bytes, "png")?
     };
-    let tmp = std::env::temp_dir().join(format!("x-hub-clip-img-{}.png", std::process::id()));
+    // 同进程并发（截图/历史写回同时触发）不能共用同名临时文件：加进程内序号
+    static CLIP_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = CLIP_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!("x-hub-clip-img-{}-{seq}.png", std::process::id()));
     if let Err(e) = std::fs::write(&tmp, &png_bytes) {
         return Err(format!("写入临时文件失败: {e}"));
     }
@@ -538,6 +541,8 @@ pub fn activate_overlay(app: &AppHandle) {
 pub fn hide_overlay(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
         let _ = win.hide();
+        // 与 Windows 同口径：隐藏后让前端清列表/预览并停掉缩略图队列（释放解码位图）
+        let _ = app.emit_to(CLIPBOARD_WINDOW_LABEL, "clipboard-hidden", ());
     }
 }
 

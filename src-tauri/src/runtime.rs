@@ -19,43 +19,23 @@ fn node_major(version: &str) -> u32 {
         .unwrap_or(0)
 }
 
-/// 检测系统 Node 是否可用且主版本 ≥ min_version（min_version 形如 "22"）。
-/// 成功返回版本号（如 "v22.11.0"）。
-fn check_system_node(min_version: Option<&str>) -> Result<String, String> {
-    let node = find_system_node().ok_or_else(|| "未检测到 Node.js".to_string())?;
-    let mut cmd = std::process::Command::new(&node);
-    cmd.arg("--version");
-    cmd.no_console_window();
-    let out = cmd
-        .output()
-        .map_err(|_| "Node.js 不可用".to_string())?;
-    if !out.status.success() {
-        return Err("Node.js 不可用".to_string());
-    }
-    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if let Some(min) = min_version {
-        let min_major = node_major(min);
-        let cur_major = node_major(&ver);
-        if cur_major < min_major {
-            return Err(format!("系统 Node {ver} 低于要求 ≥ {min}"));
-        }
-    }
-    Ok(ver)
-}
-
-/// 解析系统 node 可执行文件：PATH 优先；macOS 上 PATH 找不到时再探测常见安装位置。
-///
-/// **为什么 macOS 要探测**：从 Finder/Dock 启动的 GUI 进程不继承登录 shell 的
-/// PATH（launchd 默认只有 `/usr/bin:/bin:/usr/sbin:/sbin`），Homebrew / 官方 pkg /
-/// nvm / volta 以及本机 AI 助手捆绑的 node 运行时都装在这些默认路径之外——
-/// 只依赖 PATH 时表现为「终端里明明有 node、应用里却报未检测到」。
+/// 探测系统 node：**一次** `--version` 同时拿路径与版本（原实现 check_system_node 与
+/// find_system_node 各跑一遍，一次解析可起 3~4 个 node 子进程）。PATH 优先；macOS 上
+/// PATH 找不到时再探测常见安装位置。
 /// 返回绝对路径（后续 spawn 后端不再依赖 PATH）；PATH 命中时返回字面量 `node`。
-fn find_system_node() -> Option<PathBuf> {
-    let mut cmd = std::process::Command::new("node");
-    cmd.arg("--version");
-    cmd.no_console_window();
-    if cmd.output().map(|o| o.status.success()).unwrap_or(false) {
-        return Some(PathBuf::from("node"));
+fn probe_system_node() -> Option<(PathBuf, String)> {
+    fn version_of(exe: &std::path::Path) -> Option<String> {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--version");
+        cmd.no_console_window();
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+    if let Some(ver) = version_of(std::path::Path::new("node")) {
+        return Some((PathBuf::from("node"), ver));
     }
     #[cfg(target_os = "macos")]
     {
@@ -63,18 +43,24 @@ fn find_system_node() -> Option<PathBuf> {
             if !p.is_file() {
                 continue;
             }
-            let mut c = std::process::Command::new(&p);
-            c.arg("--version");
-            c.no_console_window();
-            if c.output().map(|o| o.status.success()).unwrap_or(false) {
+            if let Some(ver) = version_of(&p) {
                 log::info!("[运行时] 已定位系统 Node: {}", p.display());
-                return Some(p);
+                return Some((p, ver));
             }
         }
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = ();
     None
+}
+
+/// 解析系统 Node 并要求主版本 ≥ min_version；返回可执行路径（只探测一次）。
+fn resolve_system_node(min_version: Option<&str>) -> Result<PathBuf, String> {
+    let (path, ver) = probe_system_node().ok_or_else(|| "未检测到 Node.js".to_string())?;
+    if let Some(min) = min_version {
+        if node_major(&ver) < node_major(min) {
+            return Err(format!("系统 Node {ver} 低于要求 ≥ {min}"));
+        }
+    }
+    Ok(path)
 }
 
 /// macOS 上常见的 node 安装位置（PATH 兜底探测顺序）。
@@ -100,8 +86,8 @@ fn node_candidate_paths() -> Vec<PathBuf> {
 #[cfg(target_os = "macos")]
 fn nvm_best_node(home: &std::path::Path) -> Option<PathBuf> {
     let root = home.join(".nvm/versions/node");
-    let mut best: Option<((u32, u32, u32), PathBuf)> = None;
-    for entry in std::fs::read_dir(root).ok()? .flatten() {
+    let mut list: Vec<((u32, u32, u32), PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(ver) = name.strip_prefix('v') else { continue };
         let mut it = ver.split('.');
@@ -110,11 +96,11 @@ fn nvm_best_node(home: &std::path::Path) -> Option<PathBuf> {
             it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
         );
-        if best.as_ref().map_or(true, |(bv, _)| v > *bv) {
-            best = Some((v, entry.path().join("bin").join("node")));
-        }
+        list.push((v, entry.path().join("bin").join("node")));
     }
-    best.filter(|(_, p)| p.is_file()).map(|(_, p)| p)
+    // 版本降序里取第一个 bin/node 真实存在的（最高版本目录残缺时回落次高，不再直接 None）
+    list.sort_by(|a, b| b.0.cmp(&a.0));
+    list.into_iter().map(|(_, p)| p).find(|p| p.is_file())
 }
 
 /// 内置 Node 缓存目录：`data_root()/runtime/node`
@@ -181,14 +167,12 @@ pub fn resolve_node(
 ) -> Result<PathBuf, String> {
     match strategy {
         "system" => {
-            check_system_node(min_version).map_err(|e| {
+            resolve_system_node(min_version).map_err(|e| {
                 format!(
                     "{e}（运行时策略为「始终系统」，请安装 Node ≥ {}）",
                     min_version.unwrap_or("22")
                 )
-            })?;
-            // 探测出的绝对路径（GUI 启动无用户 PATH，spawn 后端时字面量 "node" 不可靠）
-            Ok(find_system_node().unwrap_or_else(|| PathBuf::from("node")))
+            })
         }
         "builtin" => {
             if let Some(exe) = builtin_node_exe(app) {
@@ -198,11 +182,8 @@ pub fn resolve_node(
             tauri::async_runtime::block_on(download_builtin_node(app))
         }
         _ => {
-            let system_err = match check_system_node(min_version) {
-                Ok(_) => {
-                    // 探测出的绝对路径（GUI 启动无用户 PATH，spawn 后端时字面量 "node" 不可靠）
-                    return Ok(find_system_node().unwrap_or_else(|| PathBuf::from("node")));
-                }
+            let system_err = match resolve_system_node(min_version) {
+                Ok(path) => return Ok(path),
                 Err(e) => e,
             };
 

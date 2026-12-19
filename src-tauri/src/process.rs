@@ -140,6 +140,14 @@ pub fn launch_program(path: &str, args: Option<&str>) -> Result<(), String> {
     }
 }
 
+/// 回收非 Windows 平台 `open` 等启动器子进程：只 spawn 不 wait 会留下僵尸进程
+#[cfg(not(target_os = "windows"))]
+fn reap_child(child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
 /// 用 macOS 系统 `open` 启动 .app 包。参数经 `--args` 透传（`open` 会按 bundle 接收）。
 #[cfg(target_os = "macos")]
 fn open_macos_app(path: &str, args: Option<&str>) -> Result<(), String> {
@@ -153,9 +161,11 @@ fn open_macos_app(path: &str, args: Option<&str>) -> Result<(), String> {
             }
         }
     }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("启动应用失败「{path}」: {e}"))
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动应用失败「{path}」: {e}"))?;
+    reap_child(child);
+    Ok(())
 }
 
 /// ShellExecuteExW 打开 shell:AppsFolder\<AUMID>（Windows）。失败码如实上抛：
@@ -289,7 +299,10 @@ pub fn open_with_browser(browser_exe: &str, url: &str) -> Result<(), String> {
         cmd.arg("-a").arg(path).arg(url);
         cmd.no_console_window();
         return match cmd.spawn() {
-            Ok(_) => Ok(()),
+            Ok(child) => {
+                reap_child(child);
+                Ok(())
+            }
             Err(e) => Err(format!("启动浏览器失败「{}」: {}", browser_exe, e)),
         };
     }
@@ -300,7 +313,10 @@ pub fn open_with_browser(browser_exe: &str, url: &str) -> Result<(), String> {
     cmd.arg(url);
     cmd.no_console_window();
     match cmd.spawn() {
-        Ok(_) => Ok(()),
+        Ok(child) => {
+            reap_child(child);
+            Ok(())
+        }
         Err(e) => Err(format!("启动浏览器失败「{}」: {}", browser_exe, e)),
     }
 }
@@ -563,11 +579,12 @@ pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
             if !target.exists() {
                 return Err(format!("路径不存在: {path}"));
             }
-            Command::new("open")
+            let child = Command::new("open")
                 .arg("-R")
                 .arg(target)
                 .spawn()
                 .map_err(|e| format!("打开文件所在位置失败: {}", e))?;
+            reap_child(child);
             return Ok(());
         }
         // 其余平台无「选中」等价语义：退回打开其所在目录

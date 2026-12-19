@@ -255,12 +255,12 @@ fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 /// 解析平台条目：按目标平台取键（mac 移植版绝不消费 windows 工件；官方清单
 /// 无对应平台条目时按「无更新」处理）；便携版优先 portableUrl。
 fn platform_entry(manifest: &UpdateManifest) -> Option<(PlatformEntry, bool)> {
+    // macOS：自动更新安装链路只实现了 Windows（.exe 自替换）。清单即便出现 darwin 键也
+    // 不能消费——会变成「能检测、能下载、重启装不上且 pending 永久残留」，统一按无更新处理
+    #[cfg(target_os = "macos")]
+    return None;
     #[cfg(target_os = "windows")]
     let key = "windows-x86_64";
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let key = "darwin-aarch64";
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    let key = "darwin-x86_64";
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let key = "";
     let entry = manifest.platforms.get(key)?;

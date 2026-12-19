@@ -6,7 +6,8 @@ authors = ["you"]
 license = ""
 repository = ""
 edition = "2021"
-rust-version = "1.77.2"
+# tauri 2.12 起 MSRV 1.90、2.13 起 1.92（官方「MSRV = 最新 stable」策略），随 tauri 下限同步
+rust-version = "1.92"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -15,7 +16,7 @@ name = "app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.6.3", features = [] }
+tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
 # preserve_order：发布时回写扩展 manifest.json 必须保持原键序（bump_manifest_in_dir），
@@ -23,7 +24,11 @@ tauri-build = { version = "2.6.3", features = [] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
-tauri = { version = "2.11.3", features = ["protocol-asset", "tray-icon", "unstable", "macos-private-api"] }
+# 下限 2.13.1：其内置 wry ≥ 0.57.4 修了两个 Windows 缺陷——① 子 webview（add_child）Drop 时
+# 误摘父窗口子类（wry 0.57.2 修，#1914：此前销毁 suda-panel 会让主窗丢掉 WM_MOVE /
+# WM_SETFOCUS 处理）；② 每次关闭 WebView 泄漏 COM drop target（wry 0.57.4 修）。
+# 速达面板「用完即销毁」（suda_browser.rs）依赖这两项修复，勿降回 2.11
+tauri = { version = "2.13.1", features = ["protocol-asset", "tray-icon", "unstable", "macos-private-api"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-log = "2"
 tauri-plugin-global-shortcut = "2"
@@ -89,14 +94,16 @@ aes-gcm = "0.10"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.52"
-# WebView2 内存级别联动（webview_mem.rs）：与 tauri/wry 锁定的同版本，保证 COM
-# 类型同源可 cast（ICoreWebView2_19::SetMemoryUsageTargetLevel）。
+# WebView2 内存级别联动（webview_mem.rs）：必须与 wry 锁定的同版本（wry 0.58 → 0.39），
+# 保证 COM 类型同源可 cast（ICoreWebView2_19::SetMemoryUsageTargetLevel）——wry 的
+# `with_webview` 给出的 controller 是它自己那份 webview2-com 的类型，版本不一致即两个
+# 不同的 Rust 类型，cast 直接编译不过。windows / windows-core 同理跟到 webview2-com 的配套版本。
 # 仅 Windows 使用，故与 webview_mem.rs 的 cfg 门控一致按目标平台隔离，macOS 不编译。
-webview2-com = "0.38.2"
-windows-core = "0.61"
+webview2-com = "0.39.1"
+windows-core = "0.62"
 # 防火墙规则改走 COM（service.rs::firewall_com，INetFwPolicy2）：不再 spawn netsh.exe——
 # 开机自启/关机退出时控制台子系统未就绪，netsh 会以 0xC0000142 弹系统错误框
-windows = { version = "0.61", features = [
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security_Cryptography",

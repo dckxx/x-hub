@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen } from '@tauri-apps/api/event'
-import { Camera, Check, Circle, Clapperboard, Eraser, Pencil, Pin, Play, Square, X } from 'lucide-vue-next'
+import { Camera, Check, Circle, Clapperboard, Eraser, Pencil, Pin, Play, Square, X } from '@lucide/vue'
 import { isTauri, tauriApi, type CaptureAnnotation, type RecRegion } from '../api/tauri'
 
 // 选区覆盖窗口：透明全屏，截图与 GIF 录制共用（按 overlay-shown 事件的 mode 切换交互）

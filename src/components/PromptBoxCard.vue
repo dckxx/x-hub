@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, ref, watch } from 'vue'
-import { Boxes, PanelTopClose, Pin, Settings2 } from 'lucide-vue-next'
+import { Boxes, PanelTopClose, Pin, Settings2 } from '@lucide/vue'
 import { useStore } from '../stores/workbench'
 
 const props = defineProps<{ onOpenManage?: () => void; title?: string; hideTitle?: boolean }>()

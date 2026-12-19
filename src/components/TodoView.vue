@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
-import { Check, CheckCheck, ChevronLeft, ChevronRight, CornerDownRight, Download, ListTodo, Plus, Trash2, X } from 'lucide-vue-next'
+import { Check, CheckCheck, ChevronLeft, ChevronRight, CornerDownRight, Download, ListTodo, Plus, Trash2, X } from '@lucide/vue'
 import { isTauri, tauriApi } from '../api/tauri'
 import { useStore } from '../stores/workbench'
 import type { Todo, TodoOccurrence, TodoTag } from '../api/tauri'

@@ -3,6 +3,7 @@ import { normalizeNoteEditorMode } from '../utils/noteEditorMode'
 import { needsFullNoteFetch } from '../utils/noteRefresh'
 import { compareByOrder, groupOf } from '../utils/todoSchedule'
 import { isHttpWebTarget } from '../utils/web'
+import { buildRecentManualOrder } from '../utils/recentOrder'
 import {
   tauriApi as rawTauriApi,
   isTauri,
@@ -218,6 +219,8 @@ const state = reactive<StoreState>({
     sys_monitor_metrics: [],
     suda_panel_toolbar: false,
     suda_icon_scale: 1,
+    recent_manual_order: [],
+    recent_manual_at: 0,
     clipboard_image_enabled: true,
     clipboard_file_enabled: true,
     font_scale: 1,
@@ -499,6 +502,49 @@ export function useStore() {
       .sort((a, b) => a.sort_order - b.sort_order)
       .map((r, i) => ({ ...r, sort_order: i }))
     if (isTauri()) await tauriApi.reorderResources(ids)
+  }
+
+  /**
+   * 拖拽排序（子序列口径）：只调整「可见项」之间的相对顺序——可见项占住它们在全表里的原有
+   * 槽位，其余资源不动。速达页大类/小类筛选下的拖拽与工作台速达卡片共用：卡片只显示某个
+   * 子集（如只有应用、只有某分区）时，不能把子集外的资源挤到后面去。
+   */
+  async function reorderResourcesVisible(visibleIds: number[]) {
+    const visible = new Set(visibleIds)
+    const all = state.resources
+    const slots: number[] = []
+    all.forEach((r, i) => {
+      if (visible.has(r.id)) slots.push(i)
+    })
+    const result = all.map((r) => r.id)
+    visibleIds.forEach((id, k) => {
+      const slot = slots[k]
+      if (slot != null) result[slot] = id
+    })
+    await reorderResources(result)
+  }
+
+  // ---- 工作台「最近使用」卡片的手动排序（口径见 utils/recentOrder.ts）----
+
+  /** 拖拽落盘：可见项的新顺序成为手动序；此前固定但本次不可见的条目保留在后 */
+  async function setRecentManualOrder(visibleIds: number[]) {
+    const alive = new Set(state.resources.map((r) => r.id))
+    state.config.recent_manual_order = buildRecentManualOrder(
+      visibleIds,
+      state.config.recent_manual_order,
+      alive,
+    )
+    state.config.recent_manual_at = Date.now()
+    if (!isTauri()) return
+    await tauriApi.saveConfig(state.config)
+  }
+
+  /** 恢复按最近使用自动排序（清掉手动序） */
+  async function resetRecentManualOrder() {
+    state.config.recent_manual_order = []
+    state.config.recent_manual_at = 0
+    if (!isTauri()) return
+    await tauriApi.saveConfig(state.config)
   }
 
   /**
@@ -2298,6 +2344,9 @@ export function useStore() {
     editResource,
     removeResource,
     reorderResources,
+    reorderResourcesVisible,
+    setRecentManualOrder,
+    resetRecentManualOrder,
     launchResource,
     launchResourceAsAdmin,
     revealResourceInExplorer,

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
-import { ImagePlus, Info, X } from 'lucide-vue-next'
+import { ImagePlus, Info, X } from '@lucide/vue'
 import { useFocusTrap } from '../composables/useFocusTrap'
 import AppSelect from './AppSelect.vue'
 import { EXTENSION_CATEGORIES } from '../utils/extensionMeta'

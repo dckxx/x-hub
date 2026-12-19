@@ -133,9 +133,56 @@ fn update_write(
     get(conn, id)
 }
 
+/// 删除资源；其图标文件若不再被任何资源引用则一并清理（见 `purge_icon_if_orphaned`）。
+/// 三个删除入口（速达页 / agent 工具 / 扩展桥）都走这里，清理口径只有一份。
 pub fn delete(conn: &Connection, id: i64) -> Result<()> {
+    delete_in(conn, id, &crate::paths::data_root().join("icons"))
+}
+
+/// `delete` 的可注入目录版：icons_dir = 数据根的 icons 目录（单测传临时目录）。
+/// 无图标的资源不碰文件系统。
+pub(crate) fn delete_in(conn: &Connection, id: i64, icons_dir: &std::path::Path) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    let icon: Option<String> = conn
+        .query_row("SELECT icon FROM resources WHERE id = ?1", params![id], |r| r.get(0))
+        .optional()?
+        .flatten();
     conn.execute("DELETE FROM resources WHERE id = ?1", params![id])?;
+    if let Some(icon) = icon {
+        purge_icon_if_orphaned(conn, &icon, icons_dir);
+    }
     Ok(())
+}
+
+/// 删除资源后的图标文件清理（引用计数口径。2026-12-16 修「删掉速达应用后图标仍留在
+/// 数据目录，重新添加同一应用时命中旧缓存」——此前只删库行，`icons/<hash(target)>.png`
+/// 永久残留，再添加时 `extract_app_icon` 见缓存健康就直接复用旧图）：
+/// - 图标缓存键是 target 哈希而非资源 id，多个资源共享同一文件是常态（同一 exe 建多条、
+///   同站点多个网页共用一份 favicon、多条资源选了同一张自选图标）——只删「最后一个
+///   引用」，先删的那几条不能把别人还在用的图标带走；
+/// - 只认 icons 目录的**直接子文件**：icon 字段被写坏成任意路径时绝不删到 icons 外；
+/// - 删文件失败只记日志：孤儿文件不影响功能，不阻断删除。
+pub(crate) fn purge_icon_if_orphaned(conn: &Connection, icon: &str, icons_dir: &std::path::Path) {
+    let path = std::path::Path::new(icon);
+    if path.parent() != Some(icons_dir) {
+        return;
+    }
+    let in_use: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM resources WHERE icon = ?1)",
+            params![icon],
+            |r| r.get(0),
+        )
+        .unwrap_or(true);
+    if in_use {
+        return;
+    }
+    if path.exists() {
+        match std::fs::remove_file(path) {
+            Ok(()) => log::info!("已清理无引用的图标文件: {}", path.display()),
+            Err(e) => log::warn!("清理无引用的图标文件失败: {} ({e})", path.display()),
+        }
+    }
 }
 
 /// 记录资源最近启动时间（最近使用排序用）
@@ -312,6 +359,34 @@ mod tests {
         let r = create(&conn, ResourceKind::App, "Temp", "/bin/temp", None, None, None, None, None, None, None).unwrap();
         delete(&conn, r.id).unwrap();
         assert!(get(&conn, r.id).is_err());
+    }
+
+    /// 图标清理的引用计数口径：多条资源共享同一文件时只删最后一个引用；icons 目录外的
+    /// 路径即使无引用也绝不动（防 icon 字段写坏时误删任意文件）。
+    #[test]
+    fn delete_purges_icon_only_after_last_reference() {
+        let conn = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let icons = dir.path().join("icons");
+        std::fs::create_dir_all(&icons).unwrap();
+        let shared = icons.join("0000000000000001.png");
+        std::fs::write(&shared, b"png").unwrap();
+        let outside = dir.path().join("outside.png");
+        std::fs::write(&outside, b"x").unwrap();
+        let icon_str = |p: &std::path::Path| p.to_string_lossy().into_owned();
+
+        let a = create(&conn, ResourceKind::Web, "A", "https://a.com", None, Some(&icon_str(&shared)), None, None, None, None, None).unwrap();
+        let b = create(&conn, ResourceKind::Web, "B", "https://b.com", None, Some(&icon_str(&shared)), None, None, None, None, None).unwrap();
+        // 删第一条：另一条还在用同一张图，文件必须留着
+        delete_in(&conn, a.id, &icons).unwrap();
+        assert!(shared.exists(), "仍有引用时不应删图标文件");
+        // 删最后一条：文件随之清理，重新添加同一应用才会重新提取
+        delete_in(&conn, b.id, &icons).unwrap();
+        assert!(!shared.exists(), "最后一个引用删掉后应清理图标文件");
+
+        let c = create(&conn, ResourceKind::Web, "C", "https://c.com", None, Some(&icon_str(&outside)), None, None, None, None, None).unwrap();
+        delete_in(&conn, c.id, &icons).unwrap();
+        assert!(outside.exists(), "icons 目录外的文件不应被清理");
     }
 
     #[test]

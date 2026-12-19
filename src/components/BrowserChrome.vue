@@ -7,7 +7,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
-import { ArrowLeft, ArrowRight, ExternalLink, RotateCw, X } from 'lucide-vue-next'
+import { ArrowLeft, ArrowRight, ExternalLink, RotateCw, X } from '@lucide/vue'
 import { isTauri, tauriApi } from '../api/tauri'
 import { reportClientError } from '../utils/error-report'
 import { useShellThemeConfig } from '../composables/useShellThemeConfig'

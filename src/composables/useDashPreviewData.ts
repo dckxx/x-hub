@@ -14,6 +14,7 @@ import {
   type DueBadge,
 } from '../utils/todoSchedule'
 import { sudaCustomConfigured, sudaCustomItems } from '../utils/sudaCustom'
+import { sortRecent } from '../utils/recentOrder'
 import { resolveSysmonMetrics, sysmonMetricDisplay } from '../utils/sysmonMetrics'
 import type { Countdown, Note, Resource, SudaCustomModuleConfig, Todo } from '../api/tauri'
 
@@ -288,15 +289,14 @@ const todoOverdueMarks = computed(() => {
   return set
 })
 
-// ---- 最近使用（有启动记录 → last_launched_at 倒序，同 RecentBar）----
+// ---- 最近使用（口径唯一实现在 utils/recentOrder.ts，与真卡 RecentBar 共用：未拖过按
+// last_launched_at 倒序；拖过后手动序固定、新启动的插最前）----
 const recentList = computed<Resource[]>(() =>
-  store.state.resources
-    .filter((r) => r.last_launched_at)
-    .sort(
-      (a, b) =>
-        new Date(b.last_launched_at!).getTime() - new Date(a.last_launched_at!).getTime(),
-    )
-    .slice(0, 20),
+  sortRecent(
+    store.state.resources,
+    store.state.config.recent_manual_order,
+    store.state.config.recent_manual_at,
+  ).slice(0, 20),
 )
 
 // ---- 自定义速达槽位（suda1..4）----

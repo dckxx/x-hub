@@ -6,7 +6,7 @@
 // 左侧章节目录、目录内搜索、正文标题锚点全部由同一份正文推导（`utils/guideToc.ts`），
 // 所以加/删章节时只需改 Markdown，界面自动跟随。
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import { ArrowUp, BookOpen, Search, X } from 'lucide-vue-next'
+import { ArrowUp, BookOpen, Search, X } from '@lucide/vue'
 import guideSource from '../../../docs/user-guide.md?raw'
 import { countOccurrences, splitGuideDocument } from '../../utils/guideToc'
 

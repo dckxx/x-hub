@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, provide, ref } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen } from '@tauri-apps/api/event'
-import { ListTodo, Pin, PinOff, X } from 'lucide-vue-next'
+import { ListTodo, Pin, PinOff, X } from '@lucide/vue'
 import { isTauri, type Todo } from '../api/tauri'
 import { useStore } from '../stores/workbench'
 import { useTheme } from '../composables/useTheme'

@@ -322,9 +322,9 @@ pub async fn sync_now(app: AppHandle, state: State<'_, DbState>) -> Result<Value
     let mut pushed = 0usize;
     let mut push_failed = 0usize;
     let mut rejected_total = 0usize;
-    /// 被丢弃条目的可读标识（entity uid 标题），用于本轮末尾汇总一条日志。
-    /// 单条丢弃的明细日志在循环里已打，但一轮可能有几十条——汇总一行才好排查
-    /// 「到底哪几篇没上去」。
+    // 被丢弃条目的可读标识（entity uid 标题），用于本轮末尾汇总一条日志。
+    // 单条丢弃的明细日志在循环里已打，但一轮可能有几十条——汇总一行才好排查
+    // 「到底哪几篇没上去」。
     let mut rejected_list: Vec<String> = Vec::new();
     for _batch_round in 0..50 {
         let batch = {

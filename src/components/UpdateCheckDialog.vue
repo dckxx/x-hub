@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { Download, RotateCcw, X } from 'lucide-vue-next'
+import { Download, RotateCcw, X } from '@lucide/vue'
 import { isTauri, type MarketDownloadProgress, type UpdateInfo, tauriApi } from '../api/tauri'
 
 const visible = ref(false)

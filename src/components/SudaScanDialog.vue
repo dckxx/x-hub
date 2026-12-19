@@ -22,7 +22,7 @@ export interface ScanItem {
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, toRef, watch } from 'vue'
-import { AlertTriangle, Check, ChevronRight, Globe, Loader2, Minus, Search } from 'lucide-vue-next'
+import { AlertTriangle, Check, ChevronRight, Globe, Loader2, Minus, Search } from '@lucide/vue'
 import { isTauri, tauriApi } from '../api/tauri'
 import type { BrowserProfileStat } from '../api/tauri'
 import { useStore } from '../stores/workbench'

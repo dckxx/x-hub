@@ -4,8 +4,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import { save } from '@tauri-apps/plugin-dialog'
 import { emit, listen } from '@tauri-apps/api/event'
-import { Boxes, Copy, Download, FileText, Pin, PinOff, Search, Trash2, X, ZoomIn } from 'lucide-vue-next'
-import { isTauri, tauriApi, type ClipboardInfo, type ClipboardItem } from '../api/tauri'
+import { Boxes, Copy, Download, FileText, Pin, PinOff, Search, Trash2, X, ZoomIn } from '@lucide/vue'
+import { isTauri, tauriApi, type ClipboardInfo, type ClipboardListItem } from '../api/tauri'
 import { useShellThemeConfig } from '../composables/useShellThemeConfig'
 import { useScrollbarHover } from '../composables/useScrollbarHover'
 import { parseTimestamp } from '../utils/time'
@@ -22,7 +22,7 @@ useScrollbarHover()
 
 const appWindow = isTauri() ? getCurrentWindow() : null
 const keyword = ref('')
-const items = ref<ClipboardItem[]>([])
+const items = ref<ClipboardListItem[]>([])
 const selected = ref(0)
 const loading = ref(false)
 const info = ref<ClipboardInfo>({ paused: false, max_items: 500, ttl_days: 7, total: 0, shortcut: IS_MAC ? 'Cmd+Option+V' : 'Ctrl+`' })
@@ -35,10 +35,10 @@ const loadingMore = ref(false)
 const pageFull = ref(true) // 搜索态没有总数可判，用「上一页是否拉满」推断还有更多
 
 // 右键菜单状态
-const ctx = ref<{ x: number; y: number; item: ClipboardItem } | null>(null)
+const ctx = ref<{ x: number; y: number; item: ClipboardListItem } | null>(null)
 
 // 图片预览状态
-const preview = ref<ClipboardItem | null>(null)
+const preview = ref<ClipboardListItem | null>(null)
 
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 let toastId = 0
@@ -86,6 +86,7 @@ async function loadList() {
     items.value = list
     pageFull.value = items.value.length >= PAGE_SIZE
     selected.value = 0
+    requestThumbs()
     await nextTick()
     if (listRef.value) listRef.value.scrollTop = 0
   } catch {
@@ -110,6 +111,7 @@ async function loadMore() {
       // 分页期间若来了新复制记录，offset 窗口会整体平移导致跨页重复，按 id 去重
       const seen = new Set(items.value.map((i) => i.id))
       items.value = [...items.value, ...page.filter((p) => !seen.has(p.id))]
+      requestThumbs()
     }
   } catch {
     pageFull.value = false // 拉取失败即止损，避免滚动事件反复重试打后端
@@ -199,7 +201,7 @@ onBeforeUnmount(() => {
 
 // ---- 交互 ----
 
-async function pasteItem(item: ClipboardItem) {
+async function pasteItem(item: ClipboardListItem) {
   if (!isTauri()) return
   try {
     // Rust 侧：写入剪贴板 → 条目挪到最前；若唤起前是本应用主窗口，
@@ -213,7 +215,7 @@ async function pasteItem(item: ClipboardItem) {
 // 浮层以无激活方式显示时 WebView 不持有焦点，click（mouseup 合成）在部分场景不可靠；
 // 改在 mousedown 即触发粘贴，并 preventDefault 阻止 WebView 抢走输入焦点
 // （否则源应用的输入框会失焦，注入的粘贴键找不到目标）。按钮等控件走 @click.stop 不受影响。
-function onItemMouseDown(e: MouseEvent, item: ClipboardItem) {
+function onItemMouseDown(e: MouseEvent, item: ClipboardListItem) {
   if (e.button !== 0) return
   const t = e.target as HTMLElement
   if (t.closest('button')) return
@@ -221,7 +223,7 @@ function onItemMouseDown(e: MouseEvent, item: ClipboardItem) {
   void pasteItem(item)
 }
 
-async function onCopy(item: ClipboardItem) {
+async function onCopy(item: ClipboardListItem) {
   if (!isTauri()) return
   try {
     await tauriApi.clipboardCopy(item.id)
@@ -231,13 +233,16 @@ async function onCopy(item: ClipboardItem) {
   }
 }
 
-async function onSaveNote(item: ClipboardItem) {
+// 列表项的 content 只是前 200 字符的预览（2026-12-15 列表瘦身），这两个动作需要全文：
+// 先按 id 取整条，再落库。直接用 item.content 会把正文截掉——这是瘦身最容易踩的回归
+async function onSaveNote(item: ClipboardListItem) {
   if (!isTauri()) return
   try {
-    const title = firstLine(item.content) || '无标题速记'
+    const full = await tauriApi.clipboardGet(item.id)
+    const title = firstLine(full.content) || '无标题速记'
     // 直接调命令（原 store.addNote + saveNote 两个包装）：createNoteIn 的 content 参数
     // 已是完整正文，无需再 updateNote 补一次；folderId=null 落树根，与 addNote 默认一致
-    await tauriApi.createNoteIn(title, item.content, null, '')
+    await tauriApi.createNoteIn(title, full.content, null, '')
     await emit('notes-changed')
     toast('已存为速记')
   } catch (e) {
@@ -245,11 +250,12 @@ async function onSaveNote(item: ClipboardItem) {
   }
 }
 
-async function onSavePrompt(item: ClipboardItem) {
+async function onSavePrompt(item: ClipboardListItem) {
   if (!isTauri()) return
   try {
-    const title = firstLine(item.content) || '未命名提示词'
-    await tauriApi.createSnippet(title, item.content)
+    const full = await tauriApi.clipboardGet(item.id)
+    const title = firstLine(full.content) || '未命名提示词'
+    await tauriApi.createSnippet(title, full.content)
     await emit('snippets-changed')
     toast('已加入提示词库')
   } catch (e) {
@@ -257,7 +263,7 @@ async function onSavePrompt(item: ClipboardItem) {
   }
 }
 
-async function onTogglePin(item: ClipboardItem) {
+async function onTogglePin(item: ClipboardListItem) {
   if (!isTauri()) return
   try {
     const updated = await tauriApi.clipboardTogglePin(item.id)
@@ -273,11 +279,12 @@ async function onTogglePin(item: ClipboardItem) {
   }
 }
 
-async function onDelete(item: ClipboardItem) {
+async function onDelete(item: ClipboardListItem) {
   if (!isTauri()) return
   try {
     await tauriApi.clipboardDelete(item.id)
     items.value = items.value.filter((i) => i.id !== item.id)
+    delete thumbUrls.value[item.id]
     info.value.total = Math.max(0, info.value.total - 1)
     ctx.value = null
     toast('已删除')
@@ -286,7 +293,7 @@ async function onDelete(item: ClipboardItem) {
   }
 }
 
-function previewImage(item: ClipboardItem) {
+function previewImage(item: ClipboardListItem) {
   if (!item.image_path) return
   ctx.value = null
   preview.value = item
@@ -296,7 +303,7 @@ function closePreview() {
   preview.value = null
 }
 
-async function onSaveImage(item: ClipboardItem) {
+async function onSaveImage(item: ClipboardListItem) {
   if (!isTauri()) return
   const src = item.image_path
   if (!src) return
@@ -320,6 +327,8 @@ async function onClear() {
   try {
     await tauriApi.clipboardClear()
     items.value = []
+    thumbUrls.value = {}
+    thumbQueue.length = 0
     pageFull.value = false
     info.value.total = 0
     toast('历史已清空')
@@ -409,7 +418,7 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
-function onContextMenu(e: MouseEvent, item: ClipboardItem) {
+function onContextMenu(e: MouseEvent, item: ClipboardListItem) {
   e.preventDefault()
   const x = Math.min(e.clientX, window.innerWidth - 168)
   const y = Math.min(e.clientY, window.innerHeight - 210)
@@ -430,7 +439,7 @@ function relTime(ts: string): string {
   return `${Math.floor(diff / 86_400_000)} 天前`
 }
 
-function typeLabel(item: ClipboardItem): string {
+function typeLabel(item: ClipboardListItem): string {
   if (item.kind === 'image') return '图片'
   if (item.kind === 'file') return '文件'
   if (/^https?:\/\//.test(item.content.trim())) return '链接'
@@ -438,12 +447,71 @@ function typeLabel(item: ClipboardItem): string {
   return '文本'
 }
 
-function imageSrc(item: ClipboardItem | null): string {
+// ---- 列表缩略图（2026-12-15）----
+// 列表 `<img>` 原先经 asset 协议直读原图：截图类应用写入的 CF_DIB 落盘为未压缩 .bmp，
+// 一张 1080p 截图约 6 MB、4K 约 25 MB，首屏十几张就是上百 MB IO。改为向后端要缩略图
+//（最长边 128px 的 PNG，几 KB～几十 KB；无缓存时后端现生成并落盘，之后命中）。
+// 只影响列表展示：放大预览（imageSrc）、复制 / 粘贴 / 导出一律仍走原图 image_path。
+const thumbUrls = ref<Record<number, string>>({})
+const thumbPending = new Set<number>()
+/**
+ * 请求走「队列 + 并发窗口」（2026-12-17 修）：后端每张未缓存的图解码是百毫秒级、且在进程级
+ * THUMB_LOCK 上串行，首开一页几十张同时 invoke 只是把排队搬到后端——切搜索后新列表的请求要排在
+ * 几十个旧请求后面。这里最多 THUMB_CONCURRENCY 个在飞、其余按列表顺序排队；列表更新时清掉尚未
+ * 开始的旧任务（在飞的最多 N 个，完成后只写缓存、无害）
+ */
+const THUMB_CONCURRENCY = 3
+const thumbQueue: ClipboardListItem[] = []
+let thumbInFlight = 0
+
+function thumbSrc(item: ClipboardListItem): string {
+  return thumbUrls.value[item.id] ?? ''
+}
+
+async function loadThumb(item: ClipboardListItem) {
+  if (!isTauri() || !item.image_path) return
+  thumbPending.add(item.id)
+  thumbInFlight++
+  try {
+    const path = await tauriApi.clipboardThumb(item.id)
+    thumbUrls.value[item.id] = convertFileSrc(path)
+  } catch {
+    // 生成失败（快照损坏 / 被手动删掉）：回退原图，至少还能显示；原图也没了就是破图，与原行为一致
+    thumbUrls.value[item.id] = convertFileSrc(item.image_path)
+  } finally {
+    thumbPending.delete(item.id)
+    thumbInFlight--
+    pumpThumbs()
+  }
+}
+
+/** 从队头补满并发窗口（每个请求完成后再调，滚动续拉后的新条目自然接在后面） */
+function pumpThumbs() {
+  while (thumbInFlight < THUMB_CONCURRENCY && thumbQueue.length) {
+    const next = thumbQueue.shift()
+    if (!next) break
+    if (!thumbUrls.value[next.id] && !thumbPending.has(next.id)) void loadThumb(next)
+  }
+}
+
+/** 列表更新后对尚未拿到缩略图的图片条目排队请求（有缓存的后端秒回，每条一次轻量 invoke） */
+function requestThumbs() {
+  if (!isTauri()) return
+  thumbQueue.length = 0
+  for (const it of items.value) {
+    if (it.kind === 'image' && it.image_path && !thumbUrls.value[it.id] && !thumbPending.has(it.id)) {
+      thumbQueue.push(it)
+    }
+  }
+  pumpThumbs()
+}
+
+function imageSrc(item: ClipboardListItem | null): string {
   if (!item?.image_path) return ''
   return isTauri() ? convertFileSrc(item.image_path) : ''
 }
 
-function fileName(item: ClipboardItem): string {
+function fileName(item: ClipboardListItem): string {
   const first = item.file_paths[0] ?? ''
   const name = first.split(/[\\/]/).pop() ?? ''
   return name || first
@@ -489,9 +557,11 @@ function fileName(item: ClipboardItem): string {
             @contextmenu="onContextMenu($event, item)"
           >
             <Pin v-if="item.is_pinned" :size="12" :stroke-width="2.2" class="cb-pin" />
+            <!-- 缩略图就位前落到下方 cb-type 占位（显示「图片」），就位后自动切换；
+                 放大预览 / 复制 / 导出仍走原图（imageSrc） -->
             <img
-              v-else-if="item.kind === 'image' && imageSrc(item)"
-              :src="imageSrc(item)"
+              v-else-if="item.kind === 'image' && thumbSrc(item)"
+              :src="thumbSrc(item)"
               class="cb-thumb"
               loading="lazy"
               alt=""

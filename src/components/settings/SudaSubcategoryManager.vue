@@ -3,7 +3,7 @@
 // （删除时条目自动改挂默认小类，后端单事务）、批量删除。速达页只放小类选择器，管理集中在这里。
 // 小类名支持「/」层级（书签导入的目录树），行内按「祖先 / 叶名」展示。
 import { computed, inject, onBeforeUnmount, ref } from 'vue'
-import { Check, GripVertical, ListChecks, Plus, Star, Trash2, X } from 'lucide-vue-next'
+import { Check, GripVertical, ListChecks, Plus, Star, Trash2, X } from '@lucide/vue'
 import { useStore } from '../../stores/workbench'
 import type { ResourceSubcategory } from '../../api/tauri'
 import { reportClientError } from '../../utils/error-report'

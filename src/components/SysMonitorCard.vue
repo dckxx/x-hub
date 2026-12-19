@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { Component } from 'vue'
-import { Activity, ArrowDown, ArrowUp, ArrowUpDown, Cpu, MemoryStick } from 'lucide-vue-next'
+import { Activity, ArrowDown, ArrowUp, ArrowUpDown, Cpu, MemoryStick } from '@lucide/vue'
 import { useStore } from '../stores/workbench'
 import { useAdaptivePolling } from '../composables/useAdaptivePolling'
 import { resolveSysmonMetrics, sysmonMetricDisplay } from '../utils/sysmonMetrics'

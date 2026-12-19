@@ -6,7 +6,7 @@
 // 「关于」分区 2026-11-15 迁出为独立大类（AboutPanel.vue，排在左栏最下）。
 import { computed, inject, onMounted, ref } from 'vue';
 import { open } from '@tauri-apps/plugin-dialog';
-import { Download, Eraser, FolderCog, FolderOutput, Lock, Upload } from 'lucide-vue-next';
+import { Download, Eraser, FolderCog, FolderOutput, Lock, Upload } from '@lucide/vue';
 import { isTauri, tauriApi } from '../../api/tauri';
 import type { DataPathInfo, NoteImageGcReport } from '../../api/tauri';
 import { useStore } from '../../stores/workbench';

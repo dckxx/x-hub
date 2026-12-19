@@ -4,7 +4,7 @@
 //
 // ⚠️ 新增/改名分区要同步三处：① 本文件 ② settings/*.vue 面板的 <section id="sv-sec-*">
 // ③ settingsIndex.generated.ts（构建期从面板模板重新生成，npm run gen:settings-index）。
-import { Bot, CircleHelp, Database, Info, LayoutGrid, Palette, Puzzle, Settings, Sparkles, User } from 'lucide-vue-next'
+import { Bot, CircleHelp, Database, Info, LayoutGrid, Palette, Puzzle, Settings, Sparkles, User } from '@lucide/vue'
 
 /** 各大类下的分区（左栏子项由此 + SECTION_GROUP 自动派生） */
 export const SECTIONS = [

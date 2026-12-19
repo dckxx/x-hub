@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, onBeforeUnmount, ref, toRef, watch } from 'vue'
-import { ExternalLink, ImagePlus, Link2, Paperclip, Plus, Trash2, X } from 'lucide-vue-next'
+import { ExternalLink, ImagePlus, Link2, Paperclip, Plus, Trash2, X } from '@lucide/vue'
 import { open } from '@tauri-apps/plugin-dialog'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import { useStore } from '../stores/workbench'

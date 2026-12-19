@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, toRef, watch } from 'vue'
 import { inject } from 'vue'
-import { Check, Search } from 'lucide-vue-next'
+import { Check, Search } from '@lucide/vue'
 import { useStore } from '../stores/workbench'
 import { useFocusTrap } from '../composables/useFocusTrap'
 import { SUDA_CUSTOM_SOURCE_OPTIONS } from '../utils/sudaCustom'

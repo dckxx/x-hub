@@ -617,8 +617,25 @@ pub fn apply_bookmark(conn: &Connection, payload: &Value) -> Result<ApplyOutcome
     let val = |k: &str| fields.get(k).cloned().unwrap_or(Value::Null);
 
     if deleted_ms.is_some() {
+        // 先取出图标路径再删行：远端删掉的书签若是某份 favicon 的最后一个引用，顺手清理
+        // 文件（与本地删除同一口径，见 repo::resource::purge_icon_if_orphaned；本文件的
+        // `repo` 是 sync::repo，数据层要写全路径）
+        let icon: Option<String> = conn
+            .query_row(
+                "SELECT icon FROM resources WHERE sync_uid = ?1 AND kind = 'web'",
+                params![uid],
+                |r| r.get(0),
+            )
+            .ok();
         conn.execute("DELETE FROM resources WHERE sync_uid = ?1 AND kind = 'web'", params![uid])
             .map_err(|e| e.to_string())?;
+        if let Some(icon) = icon {
+            crate::repo::resource::purge_icon_if_orphaned(
+                conn,
+                &icon,
+                &crate::paths::data_root().join("icons"),
+            );
+        }
         repo::tombstone_add(conn, "bookmark", uid, deleted_ms.unwrap_or(remote_ms))
             .map_err(|e| e.to_string())?;
         return Ok(ApplyOutcome::Tombstoned);

@@ -599,7 +599,16 @@ fn handle_change(app: &AppHandle, meta: &ProbeMeta) {
                 .map_err(|e| e.to_string())
         });
         match result {
-            Ok(true) => {}
+            Ok(true) => {
+                // 入库后预生成缩略图：丢到阻塞线程池、不占监听线程（2026-12-17 修）——同步生成
+                // 期间去抖 worker「只留最新」会丢掉连续截图的中间帧。失败退回按需生成
+                // （clipboard_thumb 命令），不影响入库。与 Windows 实现同口径
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(e) = crate::clipboard_thumb::ensure_thumb(&path) {
+                        log::debug!("剪贴板缩略图预生成失败（将按需重试）: {e}");
+                    }
+                });
+            }
             Ok(false) => {
                 // 相同图片已存在（去重挪到最前），删除本次落盘的冗余快照
                 let _ = std::fs::remove_file(&path);

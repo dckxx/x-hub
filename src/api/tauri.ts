@@ -286,6 +286,27 @@ export interface ClipboardItem {
   updated_at: string
 }
 
+/** 剪贴板历史**列表项**（`clipboardList` 返回）：content 只是前 200 字符的预览、不带 html。
+ *  列表单行省略只看得到前几十字符，每页 50 条不再把全量正文经 IPC 搬运。
+ *  ⚠️ 需要全文的动作（存为速记 / 加入提示词库）先走 `clipboardGet(id)` 取整条；
+ *  粘贴/复制按 id 交给后端（`clipboardPaste` / `clipboardCopy`），不受影响。 */
+export interface ClipboardListItem {
+  id: number
+  /** 前 200 字符的预览，**不是全文** */
+  content: string
+  /** 来源应用 */
+  source_app: string | null
+  is_pinned: boolean
+  /** 条目类型：text / image / file */
+  kind: 'text' | 'image' | 'file'
+  /** 图片快照原图路径（kind=image 时非空）；列表展示用 `clipboardThumb` 的缩略图 */
+  image_path: string | null
+  /** 文件路径列表（kind=file 时非空） */
+  file_paths: string[]
+  created_at: string
+  updated_at: string
+}
+
 export interface ClipboardInfo {
   paused: boolean
   max_items: number
@@ -431,6 +452,11 @@ export interface AppConfig {
   suda_panel_toolbar: boolean
   /** 速达卡片/图标全局缩放档位（issue #37）：0.8 小 / 1.0 标准 / 1.2 大 / 1.4 特大；分区级可覆盖 */
   suda_icon_scale: number
+  /** 工作台「最近使用」卡片手动排序的资源 id 序（空 = 未拖过，按启动时间自动排）；
+   *  口径见 utils/recentOrder.ts，真卡与缩印预览共用 */
+  recent_manual_order: number[]
+  /** 最近一次手动排序的时刻（毫秒时间戳）：晚于它启动的条目算「新启动」插到手动序之前 */
+  recent_manual_at: number
   /** 记录剪贴板图片（默认开启） */
   clipboard_image_enabled: boolean
   /** 记录剪贴板文件（默认开启） */
@@ -1954,15 +1980,20 @@ export const tauriApi = {
   setCountdownCardVisible: (visible: boolean) =>
     invoke<void>('set_countdown_card_visible', { visible }),
   // ---- 剪贴板历史 ----
+  /** 列表项只是预览（content 前 200 字、无 html）；全文走 clipboardGet */
   clipboardList: (keyword?: string, limit?: number, offset?: number) =>
-    invoke<ClipboardItem[]>('clipboard_list', {
+    invoke<ClipboardListItem[]>('clipboard_list', {
       keyword: keyword ?? null,
       limit: limit ?? 50,
       offset: offset ?? 0,
     }),
+  /** 单条完整内容（含 html 与全文 content） */
+  clipboardGet: (id: number) => invoke<ClipboardItem>('clipboard_get', { id }),
+  /** 图片条目的列表缩略图绝对路径（无缓存时后端现生成）；展示用，复制/粘贴/导出仍走原图 */
+  clipboardThumb: (id: number) => invoke<string>('clipboard_thumb', { id }),
   clipboardCopy: (id: number) => invoke<void>('clipboard_copy', { id }),
   clipboardPaste: (id: number) => invoke<void>('clipboard_paste', { id }),
-  clipboardTogglePin: (id: number) => invoke<ClipboardItem>('clipboard_toggle_pin', { id }),
+  clipboardTogglePin: (id: number) => invoke<ClipboardListItem>('clipboard_toggle_pin', { id }),
   clipboardDelete: (id: number) => invoke<void>('clipboard_delete', { id }),
   clipboardClear: () => invoke<void>('clipboard_clear'),
   clipboardSetPaused: (paused: boolean) => invoke<void>('clipboard_set_paused', { paused }),

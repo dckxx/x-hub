@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, toRef, watch } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
-import { Eye, EyeOff, FolderOpen, ImageDown, ImagePlus, Link } from 'lucide-vue-next'
+import { Eye, EyeOff, FolderOpen, ImageDown, ImagePlus, Link } from '@lucide/vue'
 import { isTauri, tauriApi, type Resource } from '../api/tauri'
 import { categorize } from '../utils/categories'
 import { useFocusTrap } from '../composables/useFocusTrap'

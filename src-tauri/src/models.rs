@@ -552,6 +552,29 @@ pub struct ClipboardItem {
     pub updated_at: String,
 }
 
+/// 剪贴板历史列表项（浮层列表 / 滚动分页专用，2026-12-15 列表瘦身）：
+/// 与 `ClipboardItem` 的区别——**不带 html、content 只是前 `PREVIEW_LEN` 字符的预览**。
+/// 列表 UI 单行省略只看得到前几十字符，html 在列表里完全用不到（粘贴/复制走
+/// `clipboard_paste` / `clipboard_copy` 按 id 重新取整条）；此前每页 50 条把全量
+/// content（≤20000 字符）+ html（≤64 KiB）经 IPC 整体搬运，极端一页可达数 MB。
+/// 需要全文的动作（存为速记 / 加入提示词库）走 `clipboard_get(id)` 单独取整条。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardListItem {
+    pub id: i64,
+    /// 前 `repo::clipboard::PREVIEW_LEN` 字符的预览，**不是全文**
+    pub content: String,
+    pub source_app: Option<String>,
+    pub is_pinned: bool,
+    /// 条目类型：text / image / file
+    pub kind: String,
+    /// 图片快照文件路径（kind=image 时非空，位于 app_data_dir/clipboard/images/）
+    pub image_path: Option<String>,
+    /// 文件路径列表（kind=file 时非空）
+    pub file_paths: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 /// 笔记标签（builtin=1 的「剪藏」标签不可改名/删除）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tag {
@@ -590,6 +613,8 @@ pub struct Countdown {
 pub struct ChatSession {
     pub id: i64,
     pub title: String,
+    /// 会话选中的模型键：平台入口名（`chat::PLATFORM_ENTRY_NAME`）或自备模型**条目 id**
+    /// （老会话存的是模型名，`commands::pick_chat_model` 按 id → name 顺序解析）
     pub model_name: String,
     pub created_at: String,
     pub updated_at: String,

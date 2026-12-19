@@ -17,6 +17,9 @@ importers:
       '@internationalized/date':
         specifier: ^3.12.3
         version: 3.12.4
+      '@lucide/vue':
+        specifier: ^1.94.0
+        version: 1.94.0(vue@3.5.47(typescript@6.0.3))
       '@milkdown/crepe':
         specifier: ^7.22.1
         version: 7.25.0(@types/mdast@4.0.4)(micromark-util-types@2.0.3)(micromark@4.0.3)(prosemirror-model@1.25.13)(prosemirror-state@1.4.4)(prosemirror-view@1.44.4)(typescript@6.0.3)
@@ -27,10 +30,10 @@ importers:
         specifier: ^4.3.3
         version: 4.3.5(vite@8.4.4(@types/node@24.19.5)(jiti@2.7.0))
       '@tauri-apps/api':
-        specifier: ^2.11.1
+        specifier: ^2.13.0
         version: 2.13.0
       '@tauri-apps/plugin-dialog':
-        specifier: ^2.7.2
+        specifier: ^2.9.0
         version: 2.9.0
       '@univerjs/preset-sheets-core':
         specifier: ^1.2.0
@@ -44,9 +47,6 @@ importers:
       exceljs:
         specifier: ^4.4.0
         version: 4.4.0
-      lucide-vue-next:
-        specifier: ^0.577.0
-        version: 0.577.0(vue@3.5.47(typescript@6.0.3))
       marked:
         specifier: ^18.0.7
         version: 18.4.2
@@ -70,7 +70,7 @@ importers:
         version: 3.5.47(typescript@6.0.3)
     devDependencies:
       '@tauri-apps/cli':
-        specifier: ^2.11.4
+        specifier: ^2.13.1
         version: 2.13.1
       '@types/node':
         specifier: ^24.13.3
@@ -339,6 +339,11 @@ packages:
 
   '@lezer/yaml@1.1.0':
     resolution: {integrity: sha512-BQYEPmT/2aOJM5mJ0dwDmGp33CyQb9XBAEh389zSnsvO/4WgPx1HGNqz5ZwP8hYkZaDNf757XyHIjAf2gUu49w==}
+
+  '@lucide/vue@1.94.0':
+    resolution: {integrity: sha512-p5Zn9teNLyrZqF3hC5ZnynqXqOOmw+Ax5d1aZ8QgqvkU1tQ9sI+m2M3AQdz4q2JwGWnkY6sz1q0CpD2jsGIfZQ==}
+    peerDependencies:
+      vue: '>=3.0.1'
 
   '@marijn/find-cluster-break@1.0.4':
     resolution: {integrity: sha512-Wy0V7+SGUjnF9/TkiM1hKVDPj7jKXduPNboMVtHTA8dySMURWqfg/JZ9E2Sq8JgSJmkl7k7Qe9FLeMSrSraWmQ==}
@@ -2050,11 +2055,6 @@ packages:
   longest-streak@3.1.0:
     resolution: {integrity: sha512-9Ri+o0JYgehTaVBBDoMqIl8GXtbWg711O3srftcHhZ0dqnETqLaoIK0x17fUw9rFSlK/0NlsKe0Ahhyl5pXE2g==}
 
-  lucide-vue-next@0.577.0:
-    resolution: {integrity: sha512-py05bAfv9SHVJqscbiOnjcnLlEmOffA58a+7XhZuFxrs6txe1E8VoR1ngWGTYO+9aVKABAz8l3ee3PqiQN9QPA==}
-    peerDependencies:
-      vue: '>=3.0.1'
-
   lunar-typescript@1.8.8:
     resolution: {integrity: sha512-KMLiurfeDz0Bto8JteflZJocrp4wyDAtYn5hNUaU8PZ3EfIg+JBCev2NlkFxfd9g26Q7T7LS9sQMCpoUKrO6Bw==}
 
@@ -3493,6 +3493,10 @@ snapshots:
       '@lezer/common': 1.5.7
       '@lezer/highlight': 1.2.5
       '@lezer/lr': 1.4.14
+
+  '@lucide/vue@1.94.0(vue@3.5.47(typescript@6.0.3))':
+    dependencies:
+      vue: 3.5.47(typescript@6.0.3)
 
   '@marijn/find-cluster-break@1.0.4': {}
 
@@ -5455,10 +5459,6 @@ snapshots:
   long@5.3.2: {}
 
   longest-streak@3.1.0: {}
-
-  lucide-vue-next@0.577.0(vue@3.5.47(typescript@6.0.3)):
-    dependencies:
-      vue: 3.5.47(typescript@6.0.3)
 
   lunar-typescript@1.8.8: {}
 

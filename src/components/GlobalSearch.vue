@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, toRef, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { Search } from 'lucide-vue-next'
+import { Search } from '@lucide/vue'
 import {
   isTauri,
   tauriApi,

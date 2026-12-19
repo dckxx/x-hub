@@ -83,7 +83,7 @@
 | 层 | 技术 |
 | --- | --- |
 | 前端 | Vue 3（`<script setup>`）+ TypeScript + Tailwind CSS 4 + Vite 8 |
-| 图标 | lucide-vue-next（按需引入，颜色继承 currentColor） |
+| 图标 | @lucide/vue（按需引入，颜色继承 currentColor） |
 | 表单 | reka-ui 无头组件（DatePicker / TimeField / NumberField，样式自绘） |
 | 编辑器 | Milkdown Crepe（速记所见即所得，Markdown 为真相源） |
 | 后端 | Rust（Tauri 2）+ rusqlite（SQLite, WAL 模式）+ sysinfo（系统资源）+ 自绘右下角通知窗（跨 Win10/11 一致，见 notify.rs）+ reqwest（OpenAI 兼容 SSE 流式）+ keyring（API Key 系统钥匙串） |

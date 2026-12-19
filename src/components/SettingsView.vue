@@ -5,7 +5,7 @@
 // 于是先出现一段空白再显示内容。现在外壳 + 当前大类按需加载，切大类才取对应面板。
 // 样式统一在 ./settings/shared.css（规则带 .settings-view 前缀，避免外移后污染其它视图）。
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
-import { ChevronRight, Search, X } from 'lucide-vue-next';
+import { ChevronRight, Search, X } from '@lucide/vue';
 import { SETTINGS_INDEX } from './settingsIndex.generated';
 import {
   GROUPS,

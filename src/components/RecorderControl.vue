@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen } from '@tauri-apps/api/event'
-import { FolderOpen, Square, X } from 'lucide-vue-next'
+import { FolderOpen, Square, X } from '@lucide/vue'
 import { isTauri, tauriApi, type RecorderResult } from '../api/tauri'
 
 // 录制控制条窗口：悬浮计时 + 停止。

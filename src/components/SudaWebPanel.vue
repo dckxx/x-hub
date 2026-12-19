@@ -1,13 +1,15 @@
 <script setup lang="ts">
 // 速达「应用内打开网页」主窗内嵌面板（ADR 0011）：
 // 工具栏是本组件 DOM，网页内容区（.sw-content）是一块**空白位**——真正的页面由 Rust 侧
-// 预创建、隐藏常驻的子 webview（label suda-panel，见 suda_browser.rs）负责：
-// 挂载时按内容区矩形调 suda_panel_show（navigate + set_bounds + show），窗口缩放时经
-// ResizeObserver 上报新矩形（rAF 合并），卸载即 suda_panel_hide。单页无 tab、单实例，
-// 轻量 tab 条只属于独立浏览器窗口。
+// 的子 webview（label suda-panel，见 suda_browser.rs）负责，它**按需创建、用完即毁**
+// （2026-12-18）：挂载时按内容区矩形调 suda_panel_show（不存在则建 → navigate + set_bounds
+// + show），窗口缩放时经 ResizeObserver 上报新矩形（rAF 合并），卸载即 suda_panel_hide
+// （销毁 webview、释放 renderer）。首次打开多一次建窗 + 页面加载（100–300ms），其间露出
+// .sw-content 的实底色；show 完成前触发的 bounds 上报会被 Rust 以「面板未打开」拒绝，
+// 这里本就 .catch 吞掉。单页无 tab、单实例，轻量 tab 条只属于独立浏览器窗口。
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { listen } from '@tauri-apps/api/event'
-import { ArrowLeft, ArrowRight, ExternalLink, PictureInPicture2, RotateCw, X } from 'lucide-vue-next'
+import { ArrowLeft, ArrowRight, ExternalLink, PictureInPicture2, RotateCw, X } from '@lucide/vue'
 import { isTauri, tauriApi } from '../api/tauri'
 import { useStore } from '../stores/workbench'
 

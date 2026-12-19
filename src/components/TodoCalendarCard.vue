@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ArrowRight, CalendarDays, Check, ChevronLeft, ChevronRight } from 'lucide-vue-next'
+import { ArrowRight, CalendarDays, Check, ChevronLeft, ChevronRight } from '@lucide/vue'
 import { useStore } from '../stores/workbench'
 import type { Todo, TodoOccurrence } from '../api/tauri'
 import { calendarGrid, doneMetaLabel, dueBadge, isoKey, parseServerDate } from '../utils/todoSchedule'

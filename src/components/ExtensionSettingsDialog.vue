@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { FolderOpen, MessageSquare, RotateCw, Trash2, X } from 'lucide-vue-next'
+import { FolderOpen, MessageSquare, RotateCw, Trash2, X } from '@lucide/vue'
 import { useFocusTrap } from '../composables/useFocusTrap'
 import { accentOf, iconSrc } from '../composables/useResourceIcon'
 import { tauriApi, type ExtensionEntry } from '../api/tauri'

@@ -12,7 +12,7 @@
 //   移入子菜单不会触发父行 mouseleave，行 → 菜单的斜向移动天然不断链。
 // - 点击任意行即选中该路径——筛选含其子孙级（口径见 utils/subcategoryTree.ts）。
 import { computed, ref } from 'vue'
-import { ChevronRight } from 'lucide-vue-next'
+import { ChevronRight } from '@lucide/vue'
 import type { SubcatNode } from '../utils/subcategoryTree'
 
 const props = defineProps<{

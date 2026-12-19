@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ChevronLeft, ChevronRight, ExternalLink, ImageOff, MessageSquare, Package, PenLine, Reply, Shield, ShieldAlert, ShieldCheck, X } from 'lucide-vue-next'
+import { ChevronLeft, ChevronRight, ExternalLink, ImageOff, MessageSquare, Package, PenLine, Reply, Shield, ShieldAlert, ShieldCheck, X } from '@lucide/vue'
 import { useFocusTrap } from '../composables/useFocusTrap'
 import { isTauri, tauriApi, type ExtensionFeedback, type MarketExtension } from '../api/tauri'
 import { accentOf } from '../composables/useResourceIcon'
@@ -326,7 +326,9 @@ onBeforeUnmount(() => {
                 <span class="md-meta-label">安装次数</span>
                 <span class="md-meta-value">{{ installCountText(m!.installCount) }}</span>
               </div>
-              <div class="md-meta-item">
+              <!-- 官方扩展不显示作者（与市场卡片同口径：平台官方自营，署名没有信息量）；
+                   .md-meta 是 auto-fit 网格，少一项自动重排不留空位 -->
+              <div v-if="!isOfficialExt(m!)" class="md-meta-item">
                 <span class="md-meta-label">作者</span>
                 <span class="md-meta-value">{{ m!.author || '—' }}</span>
               </div>

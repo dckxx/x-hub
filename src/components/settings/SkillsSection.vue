@@ -7,7 +7,7 @@
 // 后端命令见 src-tauri/src/skills.rs。
 import { computed, inject, onMounted, ref } from 'vue';
 import { open } from '@tauri-apps/plugin-dialog';
-import { Download, FolderPlus, Lock, RefreshCw, Sparkles, Trash2 } from 'lucide-vue-next';
+import { Download, FolderPlus, Lock, RefreshCw, Sparkles, Trash2 } from '@lucide/vue';
 import { isTauri, tauriApi } from '../../api/tauri';
 import type { SkillOverview, SkillTarget } from '../../api/tauri';
 

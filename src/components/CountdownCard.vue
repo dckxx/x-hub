@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import type { Component } from 'vue'
-import { AlarmClock, CalendarDays, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock, Pause, PanelTopClose, Play, Plus, Repeat, Timer, Trash2, X } from 'lucide-vue-next'
+import { AlarmClock, CalendarDays, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock, Pause, PanelTopClose, Play, Plus, Repeat, Timer, Trash2, X } from '@lucide/vue'
 import {
   TimeFieldRoot,
   TimeFieldInput,

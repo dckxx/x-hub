@@ -1,4 +1,4 @@
-use crate::models::ClipboardItem;
+use crate::models::{ClipboardItem, ClipboardListItem};
 use crate::repo::now;
 use rusqlite::{params, Connection, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,6 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const MAX_ITEM_LEN: usize = 20000;
 /// 单条 html 片段最大长度（复制整页/大表格时 html 可能达数百 KB，超限丢弃 html 只留纯文本）
 pub const MAX_HTML_LEN: usize = 64 * 1024;
+/// 列表预览截断长度（字符数）：浮层列表单行省略只看得到前几十字符，tooltip 看个大概即可；
+/// 50 条 × 200 字符 ≈ 一万字符，比全量搬运（最多 50 × 20000 + 50 × 64 KiB）小两个数量级
+pub const PREVIEW_LEN: usize = 200;
+/// 缩略图文件后缀：与原图同目录、同 stem，`xxx.bmp` → `xxx.thumb.png`
+/// （asset 协议作用域对 clipboard/images 递归放行，同目录无需加白名单）
+pub const THUMB_SUFFIX: &str = ".thumb.png";
 /// 保留策略清理最小间隔：连续复制时每次入库都跑两个 DELETE（大表可能耗时数十 ms），
 /// 节流到至少间隔该时长才执行一次，避免高频复制时 UI/监听被锁拖慢。
 const CLEANUP_INTERVAL_MS: u64 = 60_000;
@@ -141,15 +147,25 @@ pub fn cleanup_with(conn: &Connection, max_items: i64, ttl_days: i64) -> Result<
         .format("%Y-%m-%d %H:%M:%S%.6f")
         .to_string();
 
-    // 删除前先收集将被清掉的图片快照路径，联动删除磁盘文件（防孤儿快照泄漏）
+    // 删除前先收集将被清掉的图片快照路径，联动删除磁盘文件（防孤儿快照泄漏）；
+    // 缩略图与快照同生共死，一并收集
     let mut doomed: Vec<String> = Vec::new();
+    let collect = |paths: Vec<String>, doomed: &mut Vec<String>| {
+        for p in paths {
+            if let Some(t) = thumb_path_of(&p) {
+                doomed.push(t.to_string_lossy().into_owned());
+            }
+            doomed.push(p);
+        }
+    };
     let mut stmt = conn.prepare(
         "SELECT image_path FROM clipboard_history
          WHERE is_pinned = 0 AND updated_at < ?1 AND kind = 'image' AND image_path IS NOT NULL",
     )?;
-    for p in stmt.query_map(params![cutoff], |r| r.get::<_, String>(0))? {
-        doomed.push(p?);
-    }
+    let expired: Vec<String> = stmt
+        .query_map(params![cutoff], |r| r.get::<_, String>(0))?
+        .collect::<Result<_>>()?;
+    collect(expired, &mut doomed);
     let mut stmt = conn.prepare(
         "SELECT image_path FROM clipboard_history WHERE id IN (
            SELECT id FROM clipboard_history
@@ -157,9 +173,10 @@ pub fn cleanup_with(conn: &Connection, max_items: i64, ttl_days: i64) -> Result<
            LIMIT -1 OFFSET ?1
          ) AND kind = 'image' AND image_path IS NOT NULL",
     )?;
-    for p in stmt.query_map(params![max_items], |r| r.get::<_, String>(0))? {
-        doomed.push(p?);
-    }
+    let overflow: Vec<String> = stmt
+        .query_map(params![max_items], |r| r.get::<_, String>(0))?
+        .collect::<Result<_>>()?;
+    collect(overflow, &mut doomed);
 
     conn.execute(
         "DELETE FROM clipboard_history WHERE is_pinned = 0 AND updated_at < ?1",
@@ -205,6 +222,50 @@ pub fn list(conn: &Connection, keyword: Option<&str>, limit: i64, offset: i64) -
     }
 }
 
+/// 浮层列表专用的瘦身查询（2026-12-15）：排序/搜索口径与 `list` 完全一致，但
+/// **不取 html、content 只取前 `PREVIEW_LEN` 个字符**（SQLite `substr` 对 TEXT 按字符
+/// 计数，不会切断多字节 UTF-8）。需要全文的调用方（agent 工具、全局搜索）仍走 `list`。
+pub fn list_preview(
+    conn: &Connection,
+    keyword: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<ClipboardListItem>> {
+    let kw = keyword.map(|k| k.trim()).filter(|k| !k.is_empty());
+    // 占位符显式编号（params! 按位置绑定 ?1/?2/…）：substr 的长度参数借用编号靠后的空位
+    let n = PREVIEW_LEN as i64;
+    if let Some(k) = kw {
+        let pattern = format!("%{}%", k);
+        let mut stmt = conn.prepare(
+            "SELECT id, substr(content, 1, ?4), source_app, is_pinned, kind, image_path, file_paths, created_at, updated_at
+             FROM clipboard_history
+             WHERE content LIKE ?1 OR html LIKE ?1 OR COALESCE(source_app,'') LIKE ?1
+             ORDER BY is_pinned DESC, updated_at DESC, id DESC LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(params![pattern, limit, offset, n], row_to_list_item)?;
+        rows.collect()
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT id, substr(content, 1, ?3), source_app, is_pinned, kind, image_path, file_paths, created_at, updated_at
+             FROM clipboard_history
+             ORDER BY is_pinned DESC, updated_at DESC, id DESC LIMIT ?1 OFFSET ?2",
+        )?;
+        let rows = stmt.query_map(params![limit, offset, n], row_to_list_item)?;
+        rows.collect()
+    }
+}
+
+/// 图片快照对应的缩略图路径（纯函数，存储层唯一约定）：去掉原图扩展名后拼 `THUMB_SUFFIX`。
+/// 非图片/无路径返回 None。删除快照时按此联动删缩略图，避免孤儿缩略图堆积。
+pub fn thumb_path_of(image_path: &str) -> Option<std::path::PathBuf> {
+    if image_path.trim().is_empty() {
+        return None;
+    }
+    let p = std::path::Path::new(image_path);
+    let stem = p.file_stem()?.to_string_lossy().into_owned();
+    Some(p.with_file_name(format!("{stem}{THUMB_SUFFIX}")))
+}
+
 pub fn get(conn: &Connection, id: i64) -> Result<ClipboardItem> {
     conn.query_row(
         "SELECT id, content, html, source_app, is_pinned, kind, image_path, file_paths, created_at, updated_at
@@ -214,12 +275,28 @@ pub fn get(conn: &Connection, id: i64) -> Result<ClipboardItem> {
     )
 }
 
-pub fn toggle_pin(conn: &Connection, id: i64) -> Result<ClipboardItem> {
+pub fn toggle_pin(conn: &Connection, id: i64) -> Result<ClipboardListItem> {
     conn.execute(
         "UPDATE clipboard_history SET is_pinned = CASE WHEN is_pinned = 1 THEN 0 ELSE 1 END, updated_at = ?1 WHERE id = ?2",
         params![now(), id],
     )?;
-    get(conn, id)
+    get(conn, id).map(to_list_item)
+}
+
+/// 全量条目 → 列表项：content 截到 `PREVIEW_LEN`、丢掉 html。供「单条写操作后回填列表」
+/// 的命令（置顶）使用，让列表里不会混进一条全量项
+pub fn to_list_item(item: ClipboardItem) -> ClipboardListItem {
+    ClipboardListItem {
+        content: item.content.chars().take(PREVIEW_LEN).collect(),
+        id: item.id,
+        source_app: item.source_app,
+        is_pinned: item.is_pinned,
+        kind: item.kind,
+        image_path: item.image_path,
+        file_paths: item.file_paths,
+        created_at: item.created_at,
+        updated_at: item.updated_at,
+    }
 }
 
 pub fn delete(conn: &Connection, id: i64) -> Result<()> {
@@ -261,6 +338,25 @@ fn row_to_item(row: &rusqlite::Row) -> Result<ClipboardItem> {
         file_paths,
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
+    })
+}
+
+/// `list_preview` 的行映射（列序与该查询的 SELECT 一致，无 html 列）
+fn row_to_list_item(row: &rusqlite::Row) -> Result<ClipboardListItem> {
+    let file_paths: Vec<String> = row
+        .get::<_, Option<String>>(6)?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    Ok(ClipboardListItem {
+        id: row.get(0)?,
+        content: row.get(1)?,
+        source_app: row.get(2)?,
+        is_pinned: row.get(3)?,
+        kind: row.get(4)?,
+        image_path: row.get(5)?,
+        file_paths,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
     })
 }
 
@@ -311,6 +407,42 @@ mod tests {
         let all = list(&conn, None, 50, 0).unwrap();
         assert_eq!(all[0].content.chars().count(), MAX_ITEM_LEN);
         assert!(all[0].html.is_none());
+    }
+
+    #[test]
+    fn list_preview_truncates_content_and_omits_html() {
+        let conn = setup();
+        let long: String = "中".repeat(PREVIEW_LEN + 50);
+        insert(&conn, &long, Some("<b>html</b>"), Some("编辑器")).unwrap();
+        insert(&conn, "short", None, None).unwrap();
+        // 不搜索：content 只带前 PREVIEW_LEN 个字符（多字节按字符截、不切断 UTF-8），排序与 list 一致
+        let page = list_preview(&conn, None, 50, 0).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].content, "short");
+        assert_eq!(page[1].content.chars().count(), PREVIEW_LEN);
+        assert_eq!(page[1].source_app.as_deref(), Some("编辑器"));
+        // 搜索态：LIKE 仍打在全字段 content/html 上——截断只影响返回值，不影响命中
+        let hit = list_preview(&conn, Some("html"), 50, 0).unwrap();
+        assert_eq!(hit.len(), 1, "html 命中照样返回");
+        assert_eq!(hit[0].content.chars().count(), PREVIEW_LEN);
+        // limit/offset 原样生效
+        let p2 = list_preview(&conn, None, 1, 1).unwrap();
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].content.chars().count(), PREVIEW_LEN);
+    }
+
+    #[test]
+    fn thumb_path_follows_convention() {
+        assert_eq!(
+            thumb_path_of("C:/data/clipboard/images/abc_123.bmp").unwrap(),
+            std::path::PathBuf::from("C:/data/clipboard/images/abc_123.thumb.png")
+        );
+        assert_eq!(
+            thumb_path_of("/data/x.png").unwrap(),
+            std::path::PathBuf::from("/data/x.thumb.png")
+        );
+        assert!(thumb_path_of("").is_none());
+        assert!(thumb_path_of("   ").is_none());
     }
 
     #[test]
@@ -407,6 +539,19 @@ mod tests {
         delete(&conn, item.id).unwrap();
         assert!(get(&conn, item.id).is_err());
         assert_eq!(count(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn toggle_pin_returns_list_item_not_full_item() {
+        let conn = setup();
+        let long: String = "y".repeat(PREVIEW_LEN + 10);
+        insert(&conn, &long, Some("<i>html</i>"), Some("浏览器")).unwrap();
+        let item = list(&conn, None, 50, 0).unwrap().remove(0);
+        let pinned = toggle_pin(&conn, item.id).unwrap();
+        // 置顶回填列表的返回值与列表项同口径：content 截到 PREVIEW_LEN，不夹带 html
+        assert!(pinned.is_pinned);
+        assert_eq!(pinned.content.chars().count(), PREVIEW_LEN);
+        assert_eq!(pinned.source_app.as_deref(), Some("浏览器"));
     }
 
     #[test]

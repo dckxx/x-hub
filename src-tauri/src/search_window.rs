@@ -150,6 +150,7 @@ fn build(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     .skip_taskbar(true)
     .visible(false)
     .additional_browser_args(crate::ADDITIONAL_BROWSER_ARGS)
+    .browser_accelerator_keys(false) // 关 F5 / Ctrl+R 等浏览器加速键，见 lib.rs lockdown_webview 注释
     .on_page_load(move |_win, payload| {
         if payload.event() == tauri::webview::PageLoadEvent::Finished {
             if let Ok(mut guard) = tx.lock() {

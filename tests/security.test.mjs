@@ -22,8 +22,10 @@ function loadModule(file, replacements, globals = {}, cache = new Map()) {
   const localRequire = (name) => {
     if (name in replacements) return replacements[name]
     if (name.startsWith('.')) {
-      const target = path.resolve(path.dirname(absolute), name)
-      return loadModule(`${target}.ts`, replacements, globals, cache)
+      const base = path.resolve(path.dirname(absolute), name)
+      // 带 .ts 扩展名的相对导入（供 node --test 原生类型剥离直接加载，如 utils/recentOrder.ts → './time.ts'）
+      // 原样解析；无扩展名的按惯例补 .ts。否则会拼出 time.ts.ts 读不到
+      return loadModule(name.endsWith('.ts') ? base : `${base}.ts`, replacements, globals, cache)
     }
     return require(name)
   }

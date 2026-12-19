@@ -191,7 +191,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub chat_window_mode: bool,
     /// 全局记住的 AI 对话模型选择（无会话态/新建会话使用；空串 = 未设置，回落默认模型）。
-    /// 会话内切模型同时写会话 model_name，打开旧会话仍跟随会话自己的模型
+    /// 值与会话 model_name 同口径：平台入口名或**模型条目 id**（同名模型靠 id 区分，见
+    /// commands::pick_chat_model）；会话内切模型同时写会话 model_name，打开旧会话仍跟随会话自己的模型
     #[serde(default)]
     pub chat_selected_model: String,
     /// AI 对话独立窗口宽度（逻辑 px，由窗口缩放拖拽记忆）
@@ -274,6 +275,15 @@ pub struct AppConfig {
     /// 分区级可经 resource_zones.scale 覆盖（null = 跟随此全局值）
     #[serde(default = "one")]
     pub suda_icon_scale: f64,
+    /// 工作台「最近使用」卡片的手动排序（资源 id 序，2026-12-16）：空 = 从未拖过，按启动
+    /// 时间自动排；非空 = 列表里的条目固定为此顺序。纯前端读写经 save_config 整体落盘
+    #[serde(default)]
+    pub recent_manual_order: Vec<i64>,
+    /// 「最近使用」最近一次手动排序的时刻（毫秒时间戳，与 recent_manual_order 配套）：
+    /// 排序后启动时间晚于它的条目算「新启动」，插到手动序之前；早于它的（拖拽时就没显示出来
+    /// 的旧条目）排在手动序之后。口径唯一实现在前端 utils/recentOrder.ts
+    #[serde(default)]
+    pub recent_manual_at: i64,
     /// 记录剪贴板图片（复制图片时落盘快照进历史，默认开启）
     #[serde(default = "default_true")]
     pub clipboard_image_enabled: bool,
@@ -304,7 +314,8 @@ pub struct AppConfig {
     pub note_editor_mode: String,
     /// 速记 AI 深度整理使用的模型（设置「功能 → 速记」）：''=自动（平台额度可用优先走平台，
     /// 否则默认模型）；`x-hub 平台`=平台负载切换；`platform:<模型名>`=指定平台模型；
-    /// 其余=自备模型名。失效（被删/下架）由 commands::resolve_note_ai_model 回落自动。
+    /// 其余=自备模型**条目 id**（老配置存的模型名仍按名字兼容）。失效（被删/下架）由
+    /// commands::resolve_note_ai_model 回落自动。
     #[serde(default)]
     pub note_ai_model: String,
     /// service 扩展运行时策略：auto（自动检测，默认）/ builtin（始终内置）/ system（始终系统）
@@ -651,6 +662,8 @@ impl Default for AppConfig {
             sys_monitor_metrics: Vec::new(),
             suda_panel_toolbar: false,
             suda_icon_scale: 1.0,
+            recent_manual_order: Vec::new(),
+            recent_manual_at: 0,
             clipboard_image_enabled: true,
             clipboard_file_enabled: true,
             font_scale: 1.0,

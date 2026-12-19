@@ -130,8 +130,9 @@ pub struct PinShotResult {
     pub height: u32,
 }
 
-/// 贴图窗口池：预创建 PIN_WINDOW_COUNT 个隐藏常驻（约定 41 运行期绝不建窗），
-/// 每张贴图占一个 slot，关闭即释放。全满时报错提示先关闭（不做自动回收最旧）。
+/// 贴图窗口池上限（slot 数）：贴图窗口**不预创建**（2026-11 内存优化，隐藏 renderer
+/// 每个约 20–40MB），每个 slot 首次钉屏时按需建（ensure_pin_window）、建好后隐藏常驻
+/// 复用，关闭贴图即释放 slot。全满时报错提示先关闭（不做自动回收最旧）。
 pub const PIN_WINDOW_COUNT: usize = 3;
 
 #[derive(Default)]
@@ -216,6 +217,9 @@ pub fn init(app: &AppHandle) {
         .visible(false)
         .shadow(false)
         .additional_browser_args(crate::ADDITIONAL_BROWSER_ARGS)
+        // 关浏览器加速键（F5 / Ctrl+R / Ctrl+P…）：tauri 2.13 官方开关，建窗时生效；
+        // 右键菜单 / DevTools 仍由 lockdown_webview 走 COM
+        .browser_accelerator_keys(false)
         .build()
         {
             Ok(win) => {
@@ -241,6 +245,9 @@ pub fn init(app: &AppHandle) {
         .visible(false)
         .shadow(false)
         .additional_browser_args(crate::ADDITIONAL_BROWSER_ARGS)
+        // 关浏览器加速键（F5 / Ctrl+R / Ctrl+P…）：tauri 2.13 官方开关，建窗时生效；
+        // 右键菜单 / DevTools 仍由 lockdown_webview 走 COM
+        .browser_accelerator_keys(false)
         .build()
         {
             Ok(win) => {
@@ -282,6 +289,7 @@ fn ensure_pin_window(app: &AppHandle, i: usize) -> Result<tauri::WebviewWindow, 
     .visible(false)
     .shadow(false)
     .additional_browser_args(crate::ADDITIONAL_BROWSER_ARGS)
+    .browser_accelerator_keys(false) // 关 F5 / Ctrl+R 等浏览器加速键，见 lib.rs lockdown_webview 注释
     .on_page_load(move |_win, payload| {
         if payload.event() == tauri::webview::PageLoadEvent::Finished {
             if let Ok(mut guard) = tx.lock() {

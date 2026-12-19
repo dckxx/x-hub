@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, ref, toRef, watch } from 'vue'
-import { RotateCcw, Save, Trash2, X } from 'lucide-vue-next'
+import { RotateCcw, Save, Trash2, X } from '@lucide/vue'
 import { useFocusTrap } from '../composables/useFocusTrap'
 import {
   DASHBOARD_LAYOUT_PRESET_NAME_MAX,

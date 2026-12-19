@@ -12,18 +12,18 @@ name: Release (macOS)
 #     冲突，所以入口必须是 workflow_dispatch 而不是 push tags；
 #   - 手动触发 = 你只在方便的时候占用 mac runner。
 #
-# ⚠️ 为什么只用 macos-13（Intel）却要出两种架构：
-#   实测（2026-12-09，本仓库 PUBLIC）`runs-on: macos-14` 直接被 GitHub 拒绝：
-#     The configuration 'macos-14-arm64-us-default' is not supported
-#   arm64 标准 runner 在当前账户/仓库下无法分配（不是 YAML 写法问题，是 GitHub 侧
-#   的内部分配配置名）。所以 arm64 只能在 Intel runner 上**交叉编译**：
+# ⚠️ 为什么用 macos-15-intel（Intel）并要出两种架构：
+#   GitHub 已于 2025-12 退役 macos-13（用该标签的 job 永远排队、不失败也不运行）；
+#   当前可用的 Intel 镜像是 macos-15-intel（最后一代 x86_64，支持到 2027-08）；
+#   arm64 标准 runner 是 macos-14 / macos-15 / macos-26（Apple Silicon，公开仓库免费）。
+#   沿用 Intel runner 原生编 x64 + 交叉编译 arm64（同一 job 出两架构）：
 #     rustup target add aarch64-apple-darwin
 #     tauri build --target aarch64-apple-darwin
 #   `--target` 会同时作用于 cargo 与 bundler，产物落在 target/<triple>/release/bundle/。
-#   若哪天 macos-14 可用，可把 arm64 那条改回原生 runner（更快，且不必交叉链接）。
+#   若将来要改 arm64 原生构建，可拆成两个 job（macos-15 / macos-26 原生编 arm64）。
 #
 # 用法：
-#   Actions → Release (macOS) → Run workflow → 选分支（如 feat/macos）→ Run
+#   Actions → Release (macOS) → Run workflow → 选分支（一般 master）→ Run
 #   产物在 run 页面底部 Artifacts（x-hub-macos）：
 #     x-hub-<ver>-mac-x64.app.zip / .dmg       ← Intel
 #     x-hub-<ver>-mac-arm64.app.zip / .dmg     ← Apple Silicon（交叉编译，失败不阻塞 x64）
@@ -45,7 +45,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-13 # Intel x64；arm64 标准 runner 本仓库被拒（见文件头）
+    runs-on: macos-15-intel # Intel x64；macos-13 已退役（2025-12），见文件头
     # 两种架构各要一次 Rust 全量编译，单架构约 20~30 分钟 ⇒ 留足余量
     timeout-minutes: 90
     concurrency:

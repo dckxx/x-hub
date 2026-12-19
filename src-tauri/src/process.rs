@@ -142,7 +142,7 @@ pub fn launch_program(path: &str, args: Option<&str>) -> Result<(), String> {
 
 /// 回收非 Windows 平台 `open` 等启动器子进程：只 spawn 不 wait 会留下僵尸进程
 #[cfg(not(target_os = "windows"))]
-fn reap_child(child: std::process::Child) {
+fn reap_child(mut child: std::process::Child) {
     std::thread::spawn(move || {
         let _ = child.wait();
     });

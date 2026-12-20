@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- 扩展内容在 macOS 上由本地 HTTP 服务承载：http://e-<hash>.localhost:<port>/...。
+         macOS 14+ 的 ATS 不再默认放行 IP 地址，且 NSAllowsLocalNetworking 不覆盖
+         fully-qualified 的 *.localhost 主机名。缺少下面这组例外时 WKWebView 会直接
+         拦掉扩展图标与 iframe（表现为侧栏自定义图标消失/退回通用拼图、扩展打不开）。
+         localhost 子域例外同时覆盖本地扩展内容；NSAllowsLocalNetworking 覆盖
+         service 扩展的后端代理 127.0.0.1:<port>。 -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>x-hub 需要访问本机扩展内容服务，以显示扩展图标和打开扩展页面。</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+        <key>NSExceptionDomains</key>
+        <dict>
+            <key>localhost</key>
+            <dict>
+                <key>NSIncludesSubdomains</key>
+                <true/>
+                <key>NSExceptionAllowsInsecureHTTPLoads</key>
+                <true/>
+            </dict>
+        </dict>
+    </dict>
+</dict>
+</plist>

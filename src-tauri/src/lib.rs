@@ -1158,14 +1158,6 @@ pub fn run() {
                 }
             });
 
-            // GIF 录制快捷键事件：唤起选区层（record 模式，框选后设帧率/时长再录）
-            let app_handle = app.handle().clone();
-            app.listen("recorder-shortcut", move |_| {
-                if let Err(e) = crate::recorder::open_overlay(&app_handle, crate::recorder::OverlayMode::Record) {
-                    log::warn!("[GIF 录制] 唤起选区层失败: {e}");
-                }
-            });
-
             // 选区层 Esc 快捷取消（全局热键动态注册，recorder.rs::register_esc_hotkey）：
             // 不依赖键盘焦点——SetForegroundWindow 前台锁定下 webview 可能收不到按键
             let app_handle = app.handle().clone();
@@ -1359,7 +1351,6 @@ pub fn run() {
             commands::set_chat_shortcut,
             commands::set_notes_shortcut,
             commands::set_shot_shortcut,
-            commands::set_recorder_shortcut,
             commands::set_shortcut_enabled,
             // 截图 / GIF 录屏（recorder.rs）：选区层 + 控制条 + 产物落盘
             recorder::recorder_open_overlay,
@@ -1372,6 +1363,7 @@ pub fn run() {
             // 贴图（盯住）：钉屏展示截图
             recorder::recorder_pin_shot,
             recorder::recorder_pin_take,
+            recorder::recorder_pin_reveal,
             recorder::recorder_pin_close,
             // 窗口自动识别：用户首次交互后停跟随
             recorder::recorder_hover_lock,

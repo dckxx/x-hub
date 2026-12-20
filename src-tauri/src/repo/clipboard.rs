@@ -224,37 +224,60 @@ pub fn list(conn: &Connection, keyword: Option<&str>, limit: i64, offset: i64) -
     }
 }
 
+/// 类型筛选归一化：只接受 text / image / file，空值/未知值一律当「全部」（返回空串）。
+fn normalize_kind(kind: Option<&str>) -> &str {
+    match kind.map(str::trim) {
+        Some(k @ ("text" | "image" | "file")) => k,
+        _ => "",
+    }
+}
+
 /// 浮层列表专用的瘦身查询（2026-12-15）：排序/搜索口径与 `list` 完全一致，但
 /// **不取 html、content 只取前 `PREVIEW_LEN` 个字符**（SQLite `substr` 对 TEXT 按字符
 /// 计数，不会切断多字节 UTF-8）。需要全文的调用方（agent 工具、全局搜索）仍走 `list`。
+/// `kind` 传 text / image / file 时只返回该类型；与 keyword 按 AND 组合。
 pub fn list_preview(
     conn: &Connection,
     keyword: Option<&str>,
+    kind: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<ClipboardListItem>> {
-    let kw = keyword.map(|k| k.trim()).filter(|k| !k.is_empty());
+    let kw = keyword.map(|k| k.trim()).unwrap_or("");
+    let pattern = format!("%{kw}%");
+    let kind = normalize_kind(kind);
     // 占位符显式编号（params! 按位置绑定 ?1/?2/…）：substr 的长度参数借用编号靠后的空位
     let n = PREVIEW_LEN as i64;
-    if let Some(k) = kw {
-        let pattern = format!("%{}%", k);
-        let mut stmt = conn.prepare(
-            "SELECT id, substr(content, 1, ?4), source_app, is_pinned, kind, image_path, file_paths, created_at, updated_at
-             FROM clipboard_history
-             WHERE content LIKE ?1 OR html LIKE ?1 OR COALESCE(source_app,'') LIKE ?1
-             ORDER BY is_pinned DESC, updated_at DESC, id DESC LIMIT ?2 OFFSET ?3",
-        )?;
-        let rows = stmt.query_map(params![pattern, limit, offset, n], row_to_list_item)?;
-        rows.collect()
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT id, substr(content, 1, ?3), source_app, is_pinned, kind, image_path, file_paths, created_at, updated_at
-             FROM clipboard_history
-             ORDER BY is_pinned DESC, updated_at DESC, id DESC LIMIT ?1 OFFSET ?2",
-        )?;
-        let rows = stmt.query_map(params![limit, offset, n], row_to_list_item)?;
-        rows.collect()
-    }
+    let mut stmt = conn.prepare(
+        "SELECT id, substr(content, 1, ?6), source_app, is_pinned, kind, image_path, file_paths, created_at, updated_at
+         FROM clipboard_history
+         WHERE (?1 = '' OR content LIKE ?2 OR html LIKE ?2 OR COALESCE(source_app,'') LIKE ?2)
+           AND (?3 = '' OR kind = ?3)
+         ORDER BY is_pinned DESC, updated_at DESC, id DESC LIMIT ?4 OFFSET ?5",
+    )?;
+    let rows = stmt.query_map(
+        params![kw, pattern, kind, limit, offset, n],
+        row_to_list_item,
+    )?;
+    rows.collect()
+}
+
+/// 与 `list_preview` 同筛选口径的命中总数（按类型分流后的分页总数）
+pub fn count_filtered(
+    conn: &Connection,
+    keyword: Option<&str>,
+    kind: Option<&str>,
+) -> Result<i64> {
+    let kw = keyword.map(|k| k.trim()).unwrap_or("");
+    let pattern = format!("%{kw}%");
+    let kind = normalize_kind(kind);
+    conn.query_row(
+        "SELECT COUNT(*) FROM clipboard_history
+         WHERE (?1 = '' OR content LIKE ?2 OR html LIKE ?2 OR COALESCE(source_app,'') LIKE ?2)
+           AND (?3 = '' OR kind = ?3)",
+        params![kw, pattern, kind],
+        |r| r.get(0),
+    )
 }
 
 /// 图片快照对应的缩略图路径（纯函数，存储层唯一约定）：去掉原图扩展名后拼 `THUMB_SUFFIX`。
@@ -418,19 +441,45 @@ mod tests {
         insert(&conn, &long, Some("<b>html</b>"), Some("编辑器")).unwrap();
         insert(&conn, "short", None, None).unwrap();
         // 不搜索：content 只带前 PREVIEW_LEN 个字符（多字节按字符截、不切断 UTF-8），排序与 list 一致
-        let page = list_preview(&conn, None, 50, 0).unwrap();
+        let page = list_preview(&conn, None, None, 50, 0).unwrap();
         assert_eq!(page.len(), 2);
         assert_eq!(page[0].content, "short");
         assert_eq!(page[1].content.chars().count(), PREVIEW_LEN);
         assert_eq!(page[1].source_app.as_deref(), Some("编辑器"));
         // 搜索态：LIKE 仍打在全字段 content/html 上——截断只影响返回值，不影响命中
-        let hit = list_preview(&conn, Some("html"), 50, 0).unwrap();
+        let hit = list_preview(&conn, Some("html"), None, 50, 0).unwrap();
         assert_eq!(hit.len(), 1, "html 命中照样返回");
         assert_eq!(hit[0].content.chars().count(), PREVIEW_LEN);
         // limit/offset 原样生效
-        let p2 = list_preview(&conn, None, 1, 1).unwrap();
+        let p2 = list_preview(&conn, None, None, 1, 1).unwrap();
         assert_eq!(p2.len(), 1);
         assert_eq!(p2[0].content.chars().count(), PREVIEW_LEN);
+    }
+
+    #[test]
+    fn list_preview_filters_by_kind_with_matching_total() {
+        let conn = setup();
+        insert(&conn, "text-note", None, None).unwrap();
+        insert_image(&conn, "img-key", "C:/tmp/x.bmp", None).unwrap();
+        insert_files(&conn, &["C:/tmp/a.txt".into()], None).unwrap();
+
+        assert_eq!(list_preview(&conn, None, None, 50, 0).unwrap().len(), 3);
+        assert_eq!(count_filtered(&conn, None, None).unwrap(), 3);
+
+        let texts = list_preview(&conn, None, Some("text"), 50, 0).unwrap();
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].kind, "text");
+        assert_eq!(count_filtered(&conn, None, Some("text")).unwrap(), 1);
+
+        let images = list_preview(&conn, None, Some("image"), 50, 0).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].kind, "image");
+        assert_eq!(count_filtered(&conn, None, Some("image")).unwrap(), 1);
+
+        // 关键词与类型是 AND 关系；未知类型当全部（不把未知值拼进 SQL）
+        assert_eq!(count_filtered(&conn, Some("tmp"), Some("file")).unwrap(), 1);
+        assert_eq!(count_filtered(&conn, Some("text"), Some("image")).unwrap(), 0);
+        assert_eq!(list_preview(&conn, None, Some("bogus"), 50, 0).unwrap().len(), 3);
     }
 
     #[test]

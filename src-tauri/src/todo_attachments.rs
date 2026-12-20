@@ -210,10 +210,16 @@ fn row_to_attachment(row: &rusqlite::Row) -> Result<TodoAttachment> {
     })
 }
 
-fn query_list(conn: &Connection, where_clause: &str, id: i64) -> Result<Vec<TodoAttachment>> {
+fn query_list(conn: &Connection, where_clause: &str, todo_id: Option<i64>) -> Result<Vec<TodoAttachment>> {
     let sql = format!("SELECT {ATTACH_COLS} FROM todo_attachments {where_clause} ORDER BY id ASC");
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![id], row_to_attachment)?;
+    // where_clause 为空（list_all）时 SQL 里没有 ?1，不能硬绑 id：rusqlite 会报
+    // 「Wrong number of parameters passed to query. Got 1, needed 0」，导致启动时
+    // refreshTodoAttachments 的 Promise 拒绝。只有带 WHERE 的查询才绑定参数。
+    let rows = match todo_id {
+        Some(id) => stmt.query_map(params![id], row_to_attachment)?,
+        None => stmt.query_map([], row_to_attachment)?,
+    };
     rows.collect()
 }
 
@@ -223,11 +229,11 @@ fn query_list(conn: &Connection, where_clause: &str, id: i64) -> Result<Vec<Todo
 /// 将来按需懒加载附件时直接可用。
 #[allow(dead_code)]
 pub fn list_for_todo(conn: &Connection, todo_id: i64) -> Result<Vec<TodoAttachment>> {
-    query_list(conn, "WHERE todo_id = ?1", todo_id)
+    query_list(conn, "WHERE todo_id = ?1", Some(todo_id))
 }
 
 pub fn list_all(conn: &Connection) -> Result<Vec<TodoAttachment>> {
-    query_list(conn, "", 0)
+    query_list(conn, "", None)
 }
 
 pub fn get(conn: &Connection, attachment_id: i64) -> Result<Option<TodoAttachment>> {
@@ -558,6 +564,21 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|a| a.todo_id == todo.id), "附件必须挂到新待办 id 下");
         assert_eq!(rows[1].mime, "application/msword", "mime 空时按扩展名补齐");
+    }
+
+    #[test]
+    fn list_all_does_not_bind_params_for_unfiltered_query() {
+        let conn = init_in_memory().unwrap();
+        let todo = crate::repo::todo::create(&conn, "附件全量", None, None).unwrap();
+        insert_image(&conn, todo.id, "aaa.png", "a.png", 3).unwrap();
+        insert_image(&conn, todo.id, "bbb.png", "b.png", 4).unwrap();
+
+        // 回归：list_all 的 SQL 无占位符，不能把 id 绑进去（曾报 Got 1, needed 0，
+        // 导致启动时 refreshTodoAttachments 的 Promise 未处理拒绝）
+        let all = list_all(&conn).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|a| a.todo_id == todo.id));
+        assert_eq!(list_for_todo(&conn, todo.id).unwrap().len(), 2);
     }
 
     #[test]

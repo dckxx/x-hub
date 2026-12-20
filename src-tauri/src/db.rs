@@ -68,6 +68,7 @@ fn migrate(conn: &Connection) -> Result<()> {
           category TEXT,
           icon TEXT,
           args TEXT,
+          is_command INTEGER NOT NULL DEFAULT 0,
           description TEXT,
           remark TEXT,
           remark_label TEXT,
@@ -445,6 +446,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("description", "TEXT"),
         ("remark", "TEXT"),
         ("remark_label", "TEXT"),
+        ("is_command", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         if !cols.iter().any(|c| c == col) {
             conn.execute(&format!("ALTER TABLE resources ADD COLUMN {col} {def}"), [])?;

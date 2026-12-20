@@ -238,6 +238,13 @@ const clipMaxItems = ref(500)
 const clipTtlDays = ref(7)
 const clipRetentionSaving = ref(false)
 
+/** 一键按天/按周：只是把「保留天数」设成 1 / 7 并沿用同一套保存+立即清理 */
+function setClipTtlPreset(days: number) {
+  if (clipTtlDays.value === days) return
+  clipTtlDays.value = days
+  commitClipRetention()
+}
+
 function commitClipRetention() {
   const maxItems = Math.round(clipMaxItems.value)
   const ttlDays = Math.round(clipTtlDays.value)
@@ -402,18 +409,43 @@ onMounted(() => {
           <div class="setting-row">
             <div class="setting-info">
               <span class="setting-name">保留天数</span>
-              <span class="setting-desc">非置顶记录超过 N 天自动清理（默认 7 天）</span>
+              <span class="setting-desc">非置顶记录超过 N 天自动清理（默认 7 天）；右侧「按天 / 按周」可一键设为 1 / 7 天</span>
             </div>
-            <div class="num-edit">
-              <input
-                v-model.number="clipTtlDays"
-                class="num-input"
-                type="number"
-                min="1"
-                max="365"
-                step="1"
-                @change="commitClipRetention"
-              />
+            <div class="clip-ttl-control">
+              <div class="num-edit">
+                <input
+                  v-model.number="clipTtlDays"
+                  class="num-input"
+                  type="number"
+                  min="1"
+                  max="365"
+                  step="1"
+                  aria-label="保留天数"
+                  @change="commitClipRetention"
+                />
+              </div>
+              <div class="clip-ttl-presets" role="group" aria-label="按天或按周清理">
+                <button
+                  type="button"
+                  class="clip-ttl-preset"
+                  :class="{ on: clipTtlDays === 1 }"
+                  :disabled="clipRetentionSaving"
+                  title="每天清理：保留 1 天"
+                  @click="setClipTtlPreset(1)"
+                >
+                  按天
+                </button>
+                <button
+                  type="button"
+                  class="clip-ttl-preset"
+                  :class="{ on: clipTtlDays === 7 }"
+                  :disabled="clipRetentionSaving"
+                  title="每周清理：保留 7 天"
+                  @click="setClipTtlPreset(7)"
+                >
+                  按周
+                </button>
+              </div>
             </div>
           </div>
 

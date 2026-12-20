@@ -140,6 +140,116 @@ pub fn launch_program(path: &str, args: Option<&str>) -> Result<(), String> {
     }
 }
 
+/// 拆分「整行命令」：把第一段程序名/带引号路径与其余参数分开（issue #57 的
+/// 单输入框兜底，如 `cmd /k ipconfig` → `cmd` + `/k ipconfig`）。其余文本原样保留，
+/// 不解释引号、管道等 shell 语法——它们随后原样交给目标程序/系统 Shell。
+#[cfg(target_os = "windows")]
+fn split_program_and_rest(input: &str) -> (String, Option<String>) {
+    let s = input.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            let program = &rest[..end];
+            let after = rest[end + 1..].trim();
+            return (
+                program.to_string(),
+                (!after.is_empty()).then(|| after.to_string()),
+            );
+        }
+    }
+    if let Some(idx) = s.find(char::is_whitespace) {
+        let (program, rest) = s.split_at(idx);
+        let rest = rest.trim();
+        return (
+            program.to_string(),
+            (!rest.is_empty()).then(|| rest.to_string()),
+        );
+    }
+    (s.to_string(), None)
+}
+
+/// 启动「命令」资源（issue #57）：仅 `is_command = true` 的 App 资源使用。
+/// Windows 走 ShellExecuteExW（open），与 launch_program 的差别：
+/// - `ncpa.cpl` / `services.msc` 按系统文件关联打开，不经过 cmd、不闪黑窗；
+/// - `cmd` + `/k ipconfig`、`powershell` 等控制台程序正常弹出可见窗口（不再套
+///   CREATE_NO_WINDOW 隐藏控制台）；
+/// - 参数不做 shell 词法拆分，引号、空格、管道等原样传递。
+/// 非 Windows 走 `sh -c "<命令> <参数>"`。
+pub fn launch_command(command: &str, args: Option<&str>) -> Result<(), String> {
+    let command = command.trim();
+    if command.is_empty() {
+        return Err("命令不能为空".into());
+    }
+    let explicit_args = args.map(str::trim).filter(|s| !s.is_empty());
+
+    #[cfg(target_os = "windows")]
+    {
+        // 用户没填「参数」、而是把整条命令写进「命令」框（如 cmd /k ipconfig）：
+        // 先拆第一段程序名与其余参数。完整带空格的本地路径若确实存在则不拆。
+        let (program, params) = if explicit_args.is_none()
+            && command.chars().any(char::is_whitespace)
+            && !std::path::Path::new(command).is_file()
+        {
+            let (p, rest) = split_program_and_rest(command);
+            (p, rest)
+        } else {
+            (command.to_string(), explicit_args.map(str::to_owned))
+        };
+        return shell_execute_command(&program, params.as_deref());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let line = match explicit_args {
+            Some(a) => format!("{command} {a}"),
+            None => command.to_string(),
+        };
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(line);
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("启动命令失败「{}」: {}", command, e))?;
+        reap_child(child);
+        Ok(())
+    }
+}
+
+/// ShellExecuteExW 打开命令/关联文件（见 launch_command）。失败时把 Windows
+/// 错误码原样上抛；错误 2（ERROR_FILE_NOT_FOUND）给出更像「命令不存在」的说明。
+#[cfg(target_os = "windows")]
+fn shell_execute_command(command: &str, args: Option<&str>) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let wide = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let file = wide(command);
+    let params = args.map(wide);
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = SEE_MASK_FLAG_NO_UI;
+    sei.lpFile = file.as_ptr();
+    sei.lpParameters = params.as_ref().map(|p| p.as_ptr()).unwrap_or(std::ptr::null());
+    sei.nShow = SW_SHOWNORMAL;
+    // SAFETY: sei 已完整初始化，file/params 都是存活的 NUL 结尾宽字符缓冲
+    if unsafe { ShellExecuteExW(&mut sei) } != 0 {
+        return Ok(());
+    }
+    let err = unsafe { GetLastError() };
+    if err == 2 {
+        Err(format!(
+            "找不到命令「{command}」（可能未安装或名称有误；系统内置命令请写成 cmd /c ...）"
+        ))
+    } else {
+        Err(format!("启动命令「{command}」失败: 错误码 {err}"))
+    }
+}
+
 /// 回收非 Windows 平台 `open` 等启动器子进程：只 spawn 不 wait 会留下僵尸进程
 #[cfg(not(target_os = "windows"))]
 fn reap_child(mut child: std::process::Child) {
@@ -626,6 +736,33 @@ mod tests {
         assert!(!looks_like_file_path("notepad"));
         assert!(!looks_like_file_path("notepad.exe"));
         assert!(!looks_like_file_path("  "));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn split_program_and_rest_handles_whole_command_line() {
+        // issue #57：命令框里直接写整行时，第一段程序名与余下参数原样分开
+        assert_eq!(
+            split_program_and_rest("cmd /k ipconfig"),
+            ("cmd".to_string(), Some("/k ipconfig".to_string()))
+        );
+        assert_eq!(
+            split_program_and_rest("ncpa.cpl"),
+            ("ncpa.cpl".to_string(), None)
+        );
+        // 带引号的含空格路径去引号；参数里的引号原样保留
+        assert_eq!(
+            split_program_and_rest(r#""C:\Program Files\App\app.exe" --flag "a b""#),
+            (
+                r"C:\Program Files\App\app.exe".to_string(),
+                Some(r#"--flag "a b""#.to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn launch_command_rejects_empty_command() {
+        assert!(launch_command("   ", None).is_err());
     }
 
     #[test]

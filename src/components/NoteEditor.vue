@@ -3212,13 +3212,13 @@ function onEditorAreaMouseDown(e: MouseEvent) {
   scrollbar-gutter: stable;
 }
 
-/* 正文溢出时常显滚动条滑块：全局滚动条是「悬停可滚动区域才显示」（App.vue 靠 pointermove
-   加 .scrollbar-hover），但滚轮读长文时指针不动，永远等不到那次 move——内容太长却全程
-   看不到滚动条。编辑器两个正文滚动容器（wysiwyg/预览的 .milkdown 与源码 textarea）
-   改为溢出即常显滑块，样式沿用全局滚动条同款（40% text-3 圆角胶囊）；悬停滑块提亮
-   （50%）与轨道悬停显底色仍走全局规则 */
-.crepe-root :deep(.milkdown)::-webkit-scrollbar-thumb,
-.md-source::-webkit-scrollbar-thumb {
+/* 正文滚动条默认隐藏，鼠标移到正文（wysiwyg/预览的 .milkdown 与源码 textarea）上时
+   才显示滑块；离开正文即隐藏。全局 `useScrollbarHover`（.scrollbar-hover）会做同一件事，
+   这里再给编辑器两个正文容器加一层 :hover，保证指针不移动时进入正文也能立即看到。
+   滑块沿用全局滚动条同款颜色（40% text-3 圆角胶囊），压到滑块上提亮（50%），
+   轨道悬停显底色仍走全局规则。 */
+.crepe-root :deep(.milkdown:hover)::-webkit-scrollbar-thumb,
+.md-source:hover::-webkit-scrollbar-thumb {
   background-color: color-mix(in srgb, var(--text-3) 40%, transparent);
 }
 .crepe-root :deep(.milkdown)::-webkit-scrollbar-thumb:hover,

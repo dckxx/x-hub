@@ -35,6 +35,10 @@ pub struct Resource {
     /// 备注自定义标签（如「账号密码」「解压密码」）；NULL = 默认「备注」
     #[serde(default)]
     pub remark_label: Option<String>,
+    /// 命令模式（仅 App，issue #57）：target 是系统命令、args 原样传给命令，
+    /// 启动走系统 Shell（不是磁盘上的程序路径）。false = 普通本地程序。
+    #[serde(default)]
+    pub is_command: bool,
 }
 
 /// 速达小类（ADR 0012）：大类（resources.kind）下单归属的小类，单归属、非多选标签。

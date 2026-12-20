@@ -319,7 +319,9 @@ let subDragState: {
 } | null = null
 
 function onSubDragStart(k: Todo, e: PointerEvent) {
-  if (e.button !== 0 || view.value !== 'pending') return
+  // view=pending 在待办视图默认混合态下也成立（未完成 + 已完成同屏）：已完成的子项
+  // 不是可拖拽项，补一道 k.done 拦截，避免把已完成行拖进未完成排序里
+  if (e.button !== 0 || view.value !== 'pending' || k.done || props.todo.done) return
   const target = e.target as HTMLElement | null
   // 勾选/删除等交互控件上按下不启动拖拽
   if (target?.closest('button, textarea, input, a, [data-no-drag]')) return

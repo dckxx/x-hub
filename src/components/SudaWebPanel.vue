@@ -61,6 +61,11 @@ async function showPanel() {
   if (!rect) return
   try {
     await tauriApi.sudaPanelShow(props.resourceId, rect.x, rect.y, rect.w, rect.h)
+    // 首次打开是异步按需建窗（升级 tauri 2.13 后 suda_panel_show 带 await）：建窗期间
+    // ResizeObserver 报上来的 bounds 会被后端以「面板未打开」拒绝；若这期间拖动了主窗，
+    // show 里的 set_panel_bounds 用的还是进入时的旧矩形，之后不会再有 resize 事件。
+    // 建好后按当前矩形补报一次（组件已卸载时 contentRect() 为 null，自动跳过）。
+    syncBounds()
   } catch (e) {
     showToast(`应用内打开失败：${String(e)}`)
     emit('close')

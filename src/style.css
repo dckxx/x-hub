@@ -910,11 +910,19 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .scrollbar-hover::-webkit-scrollbar-thumb {
   background-color: color-mix(in srgb, var(--text-3) 40%, transparent);
 }
-/* Firefox 滚动条支持：scrollbar-width 不继承（Applies to scrolling boxes），
-   必须作用于所有元素才能覆盖内部滚动容器；scrollbar-color 继承，root 声明即可 */
-html, body, * {
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
+/* Firefox 滚动条支持：仅在不支持 ::-webkit-scrollbar 的浏览器里走标准 scrollbar-* 属性。
+   ⚠️ 不能无条件写到 `html, body, *` 上：Chromium 121+ 里 computed scrollbar-color /
+   scrollbar-width 只要不是 auto（含继承值），该元素上的 ::-webkit-scrollbar 伪元素样式
+   会被整条忽略。曾经的无条件透明色把「hover 显隐」和编辑器常显滑块全部压成透明，
+   速记长文因此没有可见滚动条（issue #60）。 */
+@supports not selector(::-webkit-scrollbar) {
+  html, body, * {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+  }
+  .scrollbar-hover {
+    scrollbar-color: color-mix(in srgb, var(--text-3) 40%, transparent) transparent;
+  }
 }
 .card { background: var(--frost-surface); border: 1px solid var(--border-soft); border-radius: var(--radius-lg); box-shadow: var(--frost-edge), var(--shadow-card); }
 

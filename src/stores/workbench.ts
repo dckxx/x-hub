@@ -464,6 +464,8 @@ export function useStore() {
     description?: string | null
     remark?: string | null
     remarkLabel?: string | null
+    /** 仅 kind=app：命令模式（issue #57） */
+    isCommand?: boolean
   }) {
     const r = await tauriApi.createResource(payload)
     state.resources.push(r)
@@ -482,6 +484,8 @@ export function useStore() {
     description?: string | null
     remark?: string | null
     remarkLabel?: string | null
+    /** 仅 kind=app：命令模式；不传 = 后端保持原值 */
+    isCommand?: boolean
   }) {
     const r = await tauriApi.updateResource(payload)
     const idx = state.resources.findIndex((x) => x.id === r.id)
@@ -1771,14 +1775,6 @@ export function useStore() {
     return saved
   }
 
-  async function setRecorderShortcut(value: string) {
-    state.config.recorder_shortcut = value
-    if (!isTauri()) return value
-    const saved = await tauriApi.setRecorderShortcut(value)
-    state.config.recorder_shortcut = saved
-    return saved
-  }
-
   /** GIF 保存目录（空 = 默认 数据根\captures）；整体 saveConfig 落盘 */
   async function setRecorderSaveDir(value: string) {
     state.config.recorder_save_dir = value
@@ -1795,7 +1791,7 @@ export function useStore() {
 
   /** 启用/禁用某个全局快捷键：禁用 = 后端注销热键但保留键值（重开即恢复），失败回滚内存状态 */
   async function setShortcutEnabled(
-    kind: 'main' | 'clipboard' | 'search' | 'chat' | 'notes' | 'shot' | 'recorder',
+    kind: 'main' | 'clipboard' | 'search' | 'chat' | 'notes' | 'shot',
     enabled: boolean,
   ) {
     const key = (
@@ -1806,7 +1802,6 @@ export function useStore() {
         chat: 'chat_shortcut_enabled',
         notes: 'notes_shortcut_enabled',
         shot: 'shot_shortcut_enabled',
-        recorder: 'recorder_shortcut_enabled',
       } as const
     )[kind]
     const prev = state.config[key]
@@ -2487,7 +2482,6 @@ export function useStore() {
     setChatShortcut,
     setNotesShortcut,
     setShotShortcut,
-    setRecorderShortcut,
     setRecorderSaveDir,
     setRecorderFps,
     setShortcutEnabled,

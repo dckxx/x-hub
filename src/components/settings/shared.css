@@ -578,6 +578,46 @@
   min-width: 0;
   width: auto;
 }
+/* 剪贴板「自动清理」：保留天数数字框 + 按天/按周快捷两档 */
+.settings-view .clip-ttl-control{
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.settings-view .clip-ttl-presets{
+  display: inline-flex;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.settings-view .clip-ttl-preset{
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  font: inherit;
+  font-size: 0.75rem;
+  padding: 5px 9px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.settings-view .clip-ttl-preset + .clip-ttl-preset{
+  border-left: 1px solid var(--border-soft);
+}
+.settings-view .clip-ttl-preset:hover{
+  color: var(--text-1);
+  background: var(--bg-card-soft);
+}
+.settings-view .clip-ttl-preset:disabled{
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.settings-view .clip-ttl-preset.on{
+  color: var(--brand-500);
+  background: var(--brand-50);
+  font-weight: 600;
+}
 .settings-view .num-unit{
   flex-shrink: 0;
   font-size: 0.75rem;
@@ -656,6 +696,10 @@
   margin-top: -8px;
   font-size: 0.75rem;
   color: var(--c-red);
+}
+.settings-view .shot-gif-hint{
+  margin: 6px 0 0;
+  line-height: 1.5;
 }
 .settings-view .settings-foot{
   margin-top: 16px;

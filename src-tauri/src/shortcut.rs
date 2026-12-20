@@ -38,8 +38,8 @@ pub const DEFAULT_SHOT_SHORTCUT: &str = "CommandOrControl+Shift+A";
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULT_SHOT_SHORTCUT: &str = "Ctrl+Shift+A";
 
-/// GIF 录制默认快捷键：唤起全屏选区层，框选后设帧率/时长再录。
-/// 避开浏览器刷新（Ctrl+R/F5）与已有各键；与截图键同族（Shift+字母）便于记忆。
+/// 历史常量：GIF 录制已并入截图工具栏（issue #51），不再单独注册呼出快捷键；
+/// 仅留作旧配置 `recorder_shortcut` 缺省反序列化，保持 app.json 兼容。
 #[cfg(target_os = "macos")]
 pub const DEFAULT_RECORDER_SHORTCUT: &str = "CommandOrControl+Shift+G";
 #[cfg(not(target_os = "macos"))]
@@ -86,8 +86,9 @@ pub fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                         let _ = app.emit("recorder-overlay-esc", ());
                         return;
                     }
-                    // 按当前配置分发七个全局快捷键（搜索 / AI 对话事件由主窗前端监听处理，
-                    // 见 index.vue；剪贴板/主窗显隐/截图/GIF 录制由 lib.rs 的 app.listen 处理）
+                    // 按当前配置分发六个全局快捷键（搜索 / AI 对话事件由主窗前端监听处理，
+                    // 见 index.vue；剪贴板/主窗显隐/截图由 lib.rs 的 app.listen 处理）。
+                    // GIF 录制入口已并入截图工具栏，不再单独注册全局热键。
                     let cfg = crate::config::load();
                     if same_hotkey(&cfg.clipboard_shortcut, &pressed) {
                         let _ = app.emit("clipboard-toggle", ());
@@ -99,8 +100,6 @@ pub fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                         let _ = app.emit("notes-shortcut", ());
                     } else if same_hotkey(&cfg.shot_shortcut, &pressed) {
                         let _ = app.emit("shot-shortcut", ());
-                    } else if same_hotkey(&cfg.recorder_shortcut, &pressed) {
-                        let _ = app.emit("recorder-shortcut", ());
                     } else {
                         let _ = app.emit("global-shortcut-toggle", ());
                     }
@@ -154,18 +153,12 @@ pub fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         log::info!("[快捷键] 已注册截图快捷键: {}", config.shot_shortcut);
     }
-    if !config.recorder_shortcut_enabled {
-        log::info!("[快捷键] GIF 录制快捷键已禁用，跳过注册");
-    } else if let Err(e) = register_toggle_shortcut(&handle, &config.recorder_shortcut) {
-        log::warn!("[快捷键] 注册 GIF 录制快捷键失败: {}", e);
-    } else {
-        log::info!("[快捷键] 已注册 GIF 录制快捷键: {}", config.recorder_shortcut);
-    }
+    // GIF 录制入口已并入截图工具栏（issue #51），旧配置里的 recorder_shortcut 不再注册。
     Ok(())
 }
 
 /// 把「旧快捷键 → 新快捷键」的改绑一次做完：冲突预检、反注册旧的、注册新的，
-/// 注册失败时回滚旧键。七个可自定义快捷键（主窗/剪贴板/搜索/AI 对话/速记/截图/GIF 录制）
+/// 注册失败时回滚旧键。六个可自定义快捷键（主窗/剪贴板/搜索/AI 对话/速记/截图）
 /// 的 set_*_shortcut 命令共用这一份逻辑，只是各自读写配置里自己的字段。
 pub fn rebind_shortcut(app: &AppHandle, previous: &str, next: &str) -> Result<(), String> {
     if crate::shortcut::is_shortcut_registered(app, next) {

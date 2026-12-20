@@ -136,9 +136,18 @@ pub struct PinShotResult {
 pub const PIN_WINDOW_COUNT: usize = 3;
 
 #[derive(Default)]
+struct PinSlot {
+    /// 本 slot 的贴图文件（None = 空闲）
+    path: Option<String>,
+    /// 已完成定位、允许前端「图片已解码」信号真正 show（防前端初次取图早于
+    /// set_position/set_size 就把窗口显示在原位）。
+    armed: bool,
+}
+
+#[derive(Default)]
 pub struct PinState {
-    /// 每个 slot 的贴图文件路径（None = 空闲）
-    slots: Mutex<Vec<Option<String>>>,
+    /// 每个 slot 的贴图文件路径与显示就绪位（None = 空闲）
+    slots: Mutex<Vec<PinSlot>>,
 }
 
 /// GIF 录制会话状态（全局托管）
@@ -655,23 +664,30 @@ pub async fn recorder_pin_shot(
     let state = app.state::<PinState>();
     let mut slots = state.slots.lock().map_err(|e| e.to_string())?;
     if slots.len() < PIN_WINDOW_COUNT {
-        slots.resize_with(PIN_WINDOW_COUNT, || None);
+        slots.resize_with(PIN_WINDOW_COUNT, PinSlot::default);
     }
-    let Some(slot) = slots.iter().position(|s| s.is_none()) else {
+    let Some(slot) = slots.iter().position(|s| s.path.is_none()) else {
         return Err(format!("贴图已达 {PIN_WINDOW_COUNT} 张上限，先关闭一些再试"));
     };
 
-    // 落盘 pins（asset 协议渲染源；关闭贴图时删除）
+    // 落盘 pins（asset 协议渲染源；关闭贴图时删除）。文件名带毫秒：同一秒内关闭后
+    // 立刻重钉同一 slot 不能复用同一个路径——前端按路径判断「同一张图不重载」，
+    // 复用路径会读到旧文件的缓存。另加尝试序号兜底同毫秒碰撞。
     let pins_dir = crate::paths::data_root().join("captures").join("pins");
     std::fs::create_dir_all(&pins_dir).map_err(|e| format!("创建贴图目录失败: {e}"))?;
-    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let path = pins_dir.join(format!("pin_{stamp}_{slot}.png"));
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f").to_string();
+    let mut path = pins_dir.join(format!("pin_{stamp}_{slot}.png"));
+    let mut seq = 1u32;
+    while path.exists() {
+        path = pins_dir.join(format!("pin_{stamp}_{slot}_{seq}.png"));
+        seq += 1;
+    }
     std::fs::write(&path, &png_bytes).map_err(|e| format!("写入贴图文件失败: {e}"))?;
 
     // 定位窗口到选区原位置（物理像素；resizable(false) 的 set_size 钳制坑同选区层）
     let label = format!("{}{}", PIN_LABEL_PREFIX, slot);
     let path_str = path.to_string_lossy().into_owned();
-    slots[slot] = Some(path_str.clone());
+    slots[slot] = PinSlot { path: Some(path_str.clone()), armed: false };
     // 建窗可能耗几百毫秒（页面加载还要等），先放锁，别把 PinState 锁在窗口创建期间
     drop(slots);
     let win = match ensure_pin_window(&app, slot) {
@@ -681,8 +697,8 @@ pub async fn recorder_pin_shot(
             let st = app.state::<PinState>();
             if let Ok(mut slots) = st.slots.lock() {
                 if let Some(s) = slots.get_mut(slot) {
-                    if s.as_deref() == Some(path_str.as_str()) {
-                        *s = None;
+                    if s.path.as_deref() == Some(path_str.as_str()) {
+                        *s = PinSlot::default();
                     }
                 }
             }
@@ -698,18 +714,25 @@ pub async fn recorder_pin_shot(
     let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(width, height)));
     let _ = win.set_resizable(false);
 
+    // 定位完成才 armed：新窗构建期间页面就可能执行 onMounted 取图，前端过早的
+    // reveal 会等这里把所有几何设完，避免在原位以外的位置/旧尺寸闪一下。
+    {
+        let st = app.state::<PinState>();
+        if let Ok(mut slots) = st.slots.lock() {
+            if let Some(s) = slots.get_mut(slot) {
+                if s.path.as_deref() == Some(path_str.as_str()) {
+                    s.armed = true;
+                }
+            }
+        };
+    }
     crate::webview_mem::on_shown(&app, &label);
-    crate::win_taskbar::show(&win);
-    // 贴图窗同样走「解锁→设尺寸→锁回→show」，重挂 DWM 透明防黑底（同选区层）
-    reapply_dwm_transparent(&win);
-    // 钉住是用户主动动作：给焦点让贴图能直接收 Esc 关闭（点别处焦点自然让出，不影响对照录入）
-    let _ = win.set_focus();
-    crate::webview_focus::focus_webview(&app, &label);
-    // 通知组件拉取本 slot 的图（窗口复用、组件只在启动时挂载一次，**必须**靠事件
-    // 触发重新拉取——onMounted 里的初次拉取发生在启动时，slot 还是空的）
+    // 关键顺序：先让隐藏的贴图窗口取图并在前端解码，完成后再调 recorder_pin_reveal
+    // 真正 show 窗口。旧流程是 show 之后才 emit 事件，事件里还先清空 src 再设新图——
+    // 窗口会先露出空帧/上一张旧图，过一两帧才换成新图，这就是「钉住时闪一下」。
     let _ = app.emit_to(&label, "pin-shot-shown", ());
     log::info!(
-        "[贴图] 已钉屏 slot {slot}: {}x{} @ ({},{}) {:.1} KB",
+        "[贴图] 已准备 slot {slot}（待图片就绪后显示）: {}x{} @ ({},{}) {:.1} KB",
         width,
         height,
         pinned.x,
@@ -722,6 +745,54 @@ pub async fn recorder_pin_shot(
         width,
         height,
     })
+}
+
+/// 贴图图片加载/解码完成（PinShotWindow 的 img @load 调）：此时才真正 show 窗口。
+/// 若前端新窗的初次取图早于定位完成（armed=false），异步等待 recorder_pin_shot 的
+/// 几何定位与 armed 标记，最多等 4s（与 ensure_pin_window 的 3s 兜底相邻）。
+#[tauri::command]
+pub async fn recorder_pin_reveal(window: tauri::WebviewWindow) -> Result<(), String> {
+    let app = window.app_handle().clone();
+    let slot = window
+        .label()
+        .strip_prefix(PIN_LABEL_PREFIX)
+        .and_then(|s| s.parse::<usize>().ok())
+        .ok_or_else(|| format!("窗口 {} 不是贴图窗口", window.label()))?;
+    if slot >= PIN_WINDOW_COUNT {
+        return Err("贴图序号越界".into());
+    }
+    let mut ready = false;
+    for _ in 0..400 {
+        {
+            let state = app.state::<PinState>();
+            let slots = state.slots.lock().map_err(|e| e.to_string())?;
+            match slots.get(slot) {
+                // 已关闭/回滚：不要显示
+                None | Some(PinSlot { path: None, .. }) => return Ok(()),
+                Some(s) if s.armed => {
+                    ready = true;
+                }
+                Some(_) => {}
+            }
+        }
+        if ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if !ready {
+        return Ok(());
+    }
+    let label = window.label().to_string();
+    // show 前后的窗口操作会冲掉 tao 建窗时的 DWM 透明，show 后再重挂一次；
+    // show 前也先挂一次，尽量压掉首帧可能的黑底。
+    reapply_dwm_transparent(&window);
+    crate::webview_mem::on_shown(&app, &label);
+    crate::win_taskbar::show(&window);
+    reapply_dwm_transparent(&window);
+    let _ = window.set_focus();
+    crate::webview_focus::focus_webview(&app, &label);
+    Ok(())
 }
 
 /// 贴图窗口取图：PinShotWindow 挂载后按自己的窗口拉取（拉取模式防 emit 早于监听）。
@@ -743,8 +814,7 @@ pub async fn recorder_pin_take(window: tauri::WebviewWindow) -> Result<String, S
     let slots = state.slots.lock().map_err(|e| e.to_string())?;
     let path = slots
         .get(slot)
-        .cloned()
-        .unwrap_or_default()
+        .and_then(|s| s.path.clone())
         .ok_or("该贴图窗口没有待显示的图")?;
     drop(slots);
     Ok(path)
@@ -764,8 +834,11 @@ pub async fn recorder_pin_close(window: tauri::WebviewWindow) -> Result<(), Stri
     };
     let state = app.state::<PinState>();
     let mut slots = state.slots.lock().map_err(|e| e.to_string())?;
-    if let Some(Some(path)) = slots.get_mut(slot).map(|s| s.take()) {
-        let _ = std::fs::remove_file(&path);
+    if let Some(s) = slots.get_mut(slot) {
+        s.armed = false;
+        if let Some(path) = s.path.take() {
+            let _ = std::fs::remove_file(&path);
+        }
     }
     drop(slots);
     let _ = window.hide();

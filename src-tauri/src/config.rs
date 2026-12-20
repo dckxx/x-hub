@@ -223,7 +223,8 @@ pub struct AppConfig {
     /// 截图呼出快捷键（默认 Ctrl+Shift+A，可配置，全局注册；唤起选区层，框选松手直接出图）
     #[serde(default = "default_shot_shortcut")]
     pub shot_shortcut: String,
-    /// GIF 录制呼出快捷键（默认 Ctrl+Shift+G，可配置，全局注册；唤起选区层，框选后设参数再录）
+    /// 历史兼容字段：GIF 录制入口已并入截图调整态工具栏（issue #51），不再单独注册热键；
+    /// 保留字段只让旧版 app.json 反序列化不丢数据。
     #[serde(default = "default_recorder_shortcut")]
     pub recorder_shortcut: String,
     /// GIF 保存目录（设置 → 功能可选；空 = 默认 数据根\captures，失效时自动回退默认）
@@ -246,6 +247,7 @@ pub struct AppConfig {
     pub notes_shortcut_enabled: bool,
     #[serde(default = "default_true")]
     pub shot_shortcut_enabled: bool,
+    /// 历史兼容字段（GIF 录制已并入截图工具栏，不再有独立开关）
     #[serde(default = "default_true")]
     pub recorder_shortcut_enabled: bool,
     /// 剪贴板历史最大条数（含置顶；置顶豁免自动清理但计入上限）
@@ -466,7 +468,7 @@ fn default_shot_shortcut() -> String {
     crate::shortcut::DEFAULT_SHOT_SHORTCUT.to_string()
 }
 
-/// GIF 录制呼出快捷键默认值（与 shortcut.rs 的 DEFAULT_RECORDER_SHORTCUT 同源）
+/// 历史字段默认值（与 shortcut.rs 的 DEFAULT_RECORDER_SHORTCUT 同源；不再注册热键）
 fn default_recorder_shortcut() -> String {
     crate::shortcut::DEFAULT_RECORDER_SHORTCUT.to_string()
 }

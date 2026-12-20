@@ -36,6 +36,7 @@ import {
 import TodoRow from './TodoRow.vue'
 import TodoEditDialog from './TodoEditDialog.vue'
 import ConfirmDialog from './ConfirmDialog.vue'
+import AppSelect from './AppSelect.vue'
 
 /**
  * 待办视图：宽窗左右同屏（列表 40% + 日历 60%），窄窗切单栏 + 双维工具栏。
@@ -83,8 +84,40 @@ const HORIZONS: Array<{ key: Horizon; label: string }> = [
 
 const allTags = computed(() => store.state.todoTags)
 
-/** 未完成 + 已完成分开：视图默认只看未完成（已完成走列表底部折叠区） */
-const showDone = ref(false)
+/** 完成状态筛选：默认 = 未完成 + 已完成（横线分隔），另可选只看未完成 / 只看已完成。
+ *  单按钮下拉（AppSelect），默认显示「默认」。 */
+type DoneFilter = 'all' | 'pending' | 'done'
+const DONE_FILTER_OPTIONS: { value: DoneFilter; label: string }[] = [
+  { value: 'all', label: '默认' },
+  { value: 'pending', label: '未完成' },
+  { value: 'done', label: '已完成' },
+]
+const DONE_FILTER_TEXT: Record<DoneFilter, string> = {
+  all: '未完成 + 已完成',
+  pending: '未完成',
+  done: '已完成',
+}
+const doneFilter = ref<DoneFilter>('all')
+function onDoneFilterChange(value: string) {
+  if (value === 'all' || value === 'pending' || value === 'done') doneFilter.value = value
+}
+
+const topTodos = computed(() =>
+  store.state.todos.filter((t) => t.parent_id == null),
+)
+
+const pendingVisible = computed(() =>
+  topTodos.value.filter((t) => !t.done && hasTag(t) && inHorizon(t, horizon.value, today.value)),
+)
+const doneVisible = computed(() =>
+  topTodos.value.filter((t) => t.done && hasTag(t) && inDoneHorizon(t, horizon.value, today.value)),
+)
+/** 当前完成状态筛选下展示的条目（默认两者拼接：未完成在前，已完成在后） */
+const visible = computed(() => {
+  if (doneFilter.value === 'pending') return pendingVisible.value
+  if (doneFilter.value === 'done') return doneVisible.value
+  return [...pendingVisible.value, ...doneVisible.value]
+})
 
 /** 标签命中（OR 语义：选中多个标签时任一命中即显示）。tagFilter 为空 = 不过滤。
  *  列表、日历真实条目、周期虚拟实例共用同一判定，保证两侧口径一致 */
@@ -98,59 +131,75 @@ function hasTag(t: Todo): boolean {
   return hasAnyTag(t.id)
 }
 
-/** 当前形态下的范围命中：未完成与已完成用**同一个时间锚**（有截止按截止，没截止按
- *  创建时间，见 todoSchedule.scopeAnchorOf），差别只在未完成多了置顶/逾期常显保障。
- *  与标签筛选（hasTag，OR 语义）叠加。 */
-function inScope(t: Todo): boolean {
-  return showDone.value
-    ? inDoneHorizon(t, horizon.value, today.value)
-    : inHorizon(t, horizon.value, today.value)
-}
-
-/** 每个标签挂着的待办数（跟随当前形态与范围：chip 计数 = 点它会筛出多少条）：
+/** 每个标签挂着的待办数（跟随当前完成状态、范围：chip 计数 = 点它会筛出多少条）：
  *  chip 上直接给计数，让「点标签 = 查待办」这件事一眼可见 */
 const tagCounts = computed(() => {
   const map = new Map<number, number>()
-  for (const t of topTodos.value) {
-    if (showDone.value ? !t.done : t.done) continue
-    if (!inScope(t)) continue
+  for (const t of visible.value) {
     for (const id of store.todoTagIds(t.id)) map.set(id, (map.get(id) ?? 0) + 1)
   }
   return map
 })
 
-const topTodos = computed(() =>
-  store.state.todos.filter((t) => t.parent_id == null),
-)
-
-const visible = computed(() =>
-  topTodos.value.filter((t) => (showDone.value ? t.done : !t.done) && hasTag(t) && inScope(t)),
-)
-
 /** 各范围档的命中数（与 visible 同一过滤基底，只换范围档）。范围切换只影响「未来日期」
  *  的条目——置顶/逾期在任何范围下都常显（inHorizon 的既定口径），待办多是这几类时
  *  列表肉眼无变化，容易被当成「切了没反应」；按钮上直接给计数，让筛选生效看得见。
- *  已完成形态换 inDoneHorizon（同一时间锚、无常显例外），各档计数同样分档变化 */
+ *  已完成换 inDoneHorizon（同一时间锚、无常显例外），按 doneFilter 决定把哪一类算进来 */
 const horizonCounts = computed(() => {
   const map = new Map<Horizon, number>()
   for (const h of HORIZONS) {
     map.set(
       h.key,
-      topTodos.value.filter((t) => (showDone.value ? t.done : !t.done) && hasTag(t) && (showDone.value ? inDoneHorizon(t, h.key, today.value) : inHorizon(t, h.key, today.value))).length,
+      topTodos.value.filter((t) => {
+        if (!hasTag(t)) return false
+        if (doneFilter.value !== 'done' && !t.done && inHorizon(t, h.key, today.value)) return true
+        if (doneFilter.value !== 'pending' && t.done && inDoneHorizon(t, h.key, today.value)) return true
+        return false
+      }).length,
     )
   }
   return map
 })
 
-/** 分组：置顶 → 逾期 → 今天 → 本周 → 本月 → 以后 → 无日期（按截止日，无截止进「无日期」；
- *  未完成/已完成同一套分组，组内按手动排序/创建时间） */
-const groups = computed(() => {
+/** 把一个集合按时间桶分组（置顶 → 逾期 → 今天 → 本周 → 本月 → 以后 → 无日期） */
+function groupTodos(items: Todo[]) {
   const buckets: Todo[][] = VIEW_GROUP_META.map(() => [])
-  for (const t of visible.value) buckets[viewGroupOf(t, today.value)].push(t)
+  for (const t of items) buckets[viewGroupOf(t, today.value)].push(t)
   return VIEW_GROUP_META.map((meta, i) => ({
     label: meta.label,
     items: buckets[i].slice().sort(compareByOrder),
   })).filter((g) => g.items.length > 0)
+}
+
+const pendingGroups = computed(() => groupTodos(pendingVisible.value))
+const doneGroups = computed(() => groupTodos(doneVisible.value))
+
+/** 列表分段：默认态未完成段 → 横线分隔 → 已完成段；单选时只有对应一段且不显分隔线 */
+const listSections = computed(() => {
+  const sections: Array<{
+    key: 'pending' | 'done'
+    divider: string
+    groups: ReturnType<typeof groupTodos>
+  }> = []
+  if (doneFilter.value !== 'done' && pendingGroups.value.length) {
+    sections.push({ key: 'pending', divider: '', groups: pendingGroups.value })
+  }
+  if (doneFilter.value !== 'pending' && doneGroups.value.length) {
+    sections.push({
+      key: 'done',
+      divider: doneFilter.value === 'all' ? '已完成' : '',
+      groups: doneGroups.value,
+    })
+  }
+  return sections
+})
+
+/** 当前列表/象限空态文案：跟着完成状态筛选说清为什么空 */
+const emptyText = computed(() => {
+  if (tagFilter.value.length) return '没有符合所选标签的待办'
+  if (doneFilter.value === 'done') return '这个范围里没有已完成的待办'
+  if (doneFilter.value === 'pending') return '这个范围里没有未完成的待办'
+  return '这个范围里没有待办'
 })
 
 const kidsOf = computed(() => {
@@ -204,7 +253,8 @@ let quadStartX = 0
 let quadStartY = 0
 
 function onQuadRowPointerdown(t: Todo, e: PointerEvent) {
-  if (e.button !== 0) return
+  // 已完成条目在默认混合/已完成视图里只读展示，不参与象限间拖动
+  if (e.button !== 0 || t.done) return
   const el = e.target as HTMLElement
   if (el.closest('button, input, textarea, a')) return
   quadDragId.value = t.id
@@ -591,8 +641,9 @@ async function removeTodo(t: Todo) {
 provide('todoOpenSchedule', (t: Todo) => openEdit(t))
 provide('todoRemoveTodo', removeTodo)
 provide('todoChildren', kidsOf)
-/** 当前展示的是未完成还是已完成（子待办拖拽仅在未完成视图开放，同卡片约束） */
-const todoViewRef = computed<'pending' | 'done'>(() => (showDone.value ? 'done' : 'pending'))
+/** 当前展示的是未完成还是已完成（子待办拖拽仅在未完成视图开放，同卡片约束）。
+ *  默认混合态下按「未完成」处理拖拽能力，已完成行由 TodoRow / 下面的包装函数逐个拦掉 */
+const todoViewRef = computed<'pending' | 'done'>(() => (doneFilter.value === 'done' ? 'done' : 'pending'))
 provide('todoView', todoViewRef)
 provide('todoRowConfirm', (todo: Todo, kids: number, onConfirm: () => void) => {
   rowConfirm.value = { todo, kids, onConfirm }
@@ -603,13 +654,15 @@ const bodyRef = ref<HTMLElement | null>(null)
 const {
   dragId: rowDragId,
   lineTop: dragLineTop,
-  onRowPointerDown: onRowDragStart,
+  onRowPointerDown: onRowDragStartRaw,
 } = useTodoDrag({
   bodyRef,
-  groups,
+  // 拖拽只在未完成集合里发生：默认混合态下也要忽略排在后面的已完成行；
+  // 只传 pendingGroups 就天然把落点限制在未完成分组内
+  groups: pendingGroups,
   labelOf: (t) => VIEW_GROUP_META[viewGroupOf(t, today.value)].label,
-  // 已完成视图里顺序没有意义（分组也是按完成状态来的），不开放拖拽
-  enabled: () => !showDone.value,
+  // 已完成单独视图里顺序没有意义（分组也是按完成状态来的），不开放拖拽
+  enabled: () => doneFilter.value !== 'done',
   reorder: (ids) => void store.reorderTodos(ids),
   // 一级拖到另一条中部 = 变为其子待办（有子待办的一级不可整体改挂，保持纯排序）
   childIdsOf: (pid) => kidsOf.value.get(pid)?.map((t) => t.id) ?? [],
@@ -627,6 +680,11 @@ const {
       .catch(() => showToast('移动失败，请重试'))
   },
 })
+/** 默认混合态下已完成行也在列表里：拖拽入口按行拦掉 done，只让未完成行参与排序 */
+function onRowDragStart(t: Todo, e: PointerEvent) {
+  if (t.done) return
+  onRowDragStartRaw(t, e)
+}
 provide('todoDragStart', onRowDragStart)
 provide('todoDragId', rowDragId)
 
@@ -834,6 +892,25 @@ function allExportGroups(): { groups: Array<{ label: string; items: TodoExportIt
   return { groups, count: undone.length + done.length }
 }
 
+/** 当前筛选下的导出分组：与列表同分段。默认态 = 未完成（按时间桶）+ 已完成（每桶前缀
+ *  「已完成 ·」），与屏幕上的「横线分隔两段」保持一份口径；单选时沿用原分组标签 */
+function currentExportGroups(): Array<{ label: string; items: TodoExportItem[] }> {
+  const out: Array<{ label: string; items: TodoExportItem[] }> = []
+  const push = (gs: ReturnType<typeof groupTodos>, prefix = '') => {
+    for (const g of gs) {
+      out.push({
+        label: prefix ? `${prefix} · ${g.label}` : g.label,
+        items: g.items.map((t) => toExportItem(t)),
+      })
+    }
+  }
+  if (doneFilter.value !== 'done') push(pendingGroups.value)
+  if (doneFilter.value !== 'pending') {
+    push(doneGroups.value, doneFilter.value === 'all' ? '已完成' : '')
+  }
+  return out
+}
+
 /**
  * 导出为 Markdown → 保存对话框选路径 → 落盘。
  * `all = true`：全量导出（未完成 + 已完成，忽略范围/标签/形态筛选）；
@@ -875,14 +952,14 @@ async function runExport(all: boolean) {
     total = built.count
   } else {
     scopeLabel = HORIZONS.find((h) => h.key === horizon.value)?.label ?? '全部'
-    filters = [showDone.value ? '已完成' : '未完成']
+    filters = [DONE_FILTER_TEXT[doneFilter.value]]
     if (tagFilter.value.length) {
       const names = allTags.value
         .filter((t) => tagFilter.value.includes(t.id))
         .map((t) => t.name)
       if (names.length) filters.push(`标签：${names.join('、')}`)
     }
-    exportGroups = groups.value.map((g) => ({ label: g.label, items: g.items.map((t) => toExportItem(t)) }))
+    exportGroups = currentExportGroups()
     total = visible.value.length
   }
 
@@ -1144,9 +1221,15 @@ function onVirtualDown(e: PointerEvent) {
             </button>
           </div>
           <span class="tv-spacer"></span>
-          <button type="button" class="tv-ghost" :class="{ on: showDone }" @click="showDone = !showDone">
-            {{ showDone ? '看未完成' : '看已完成' }}
-          </button>
+          <!-- 完成状态：单按钮下拉（默认 / 未完成 / 已完成），不再做三连按钮 -->
+          <AppSelect
+            class="tv-status-select"
+            compact
+            :model-value="doneFilter"
+            :options="DONE_FILTER_OPTIONS"
+            aria-label="待办完成状态"
+            @update:model-value="onDoneFilterChange"
+          />
           <!-- 左槽形态段选（宽窄窗都显示）：宽窗 = 列表/四象限二选一（右栏日历恒定）；
               窄窗单栏 = 列表/日历/四象限三选一 -->
           <div class="tv-seg">
@@ -1186,22 +1269,30 @@ function onVirtualDown(e: PointerEvent) {
 
         <!-- data-todo-list：子待办拖到本容器内的空白处 = 升为顶级（TodoRow 升挂落点判定范围） -->
         <div ref="bodyRef" class="tv-scroll" data-todo-list>
-          <p v-if="!groups.length" class="tv-empty">
-            {{ tagFilter.length ? '没有符合所选标签的待办' : showDone ? '这个范围里没有已完成的待办' : '这个范围里没有待办' }}
-          </p>
-          <div v-for="g in groups" :key="g.label" class="tv-group" :data-group="g.label">
-            <div
-              class="tv-group-h"
-              :class="{ pinned: g.label === '置顶', overdue: g.label === '逾期' }"
-            >
-              <span>{{ g.label }}</span>
-              <span class="cnt">{{ g.items.length }}</span>
-              <span class="line"></span>
+          <p v-if="!visible.length" class="tv-empty">{{ emptyText }}</p>
+          <template v-for="section in listSections" :key="section.key">
+            <div v-if="section.divider" class="tv-done-divider" role="separator">
+              <span>{{ section.divider }}</span>
             </div>
-            <!-- 行渲染复用 TodoRow（与卡片/浮窗同一份）：优先级圆点、标签、周期徽标、
-                 子待办、行内编辑、删除+撤销、组内拖拽排序全在组件内，视图只提供宿主能力 -->
-            <TodoRow v-for="t in g.items" :key="t.id" :todo="t" />
-          </div>
+            <div
+              v-for="g in section.groups"
+              :key="section.key + ':' + g.label"
+              class="tv-group"
+              :data-group="g.label"
+            >
+              <div
+                class="tv-group-h"
+                :class="{ pinned: g.label === '置顶', overdue: g.label === '逾期' }"
+              >
+                <span>{{ g.label }}</span>
+                <span class="cnt">{{ g.items.length }}</span>
+                <span class="line"></span>
+              </div>
+              <!-- 行渲染复用 TodoRow（与卡片/浮窗同一份）：优先级圆点、标签、周期徽标、
+                   子待办、行内编辑、删除+撤销、组内拖拽排序全在组件内，视图只提供宿主能力 -->
+              <TodoRow v-for="t in g.items" :key="t.id" :todo="t" />
+            </div>
+          </template>
           <!-- 组内拖拽的插入指示线（由 useTodoDrag 定位） -->
           <div v-if="dragLineTop != null" class="tv-drag-line" :style="{ top: dragLineTop + 'px' }" />
         </div>
@@ -1210,8 +1301,8 @@ function onVirtualDown(e: PointerEvent) {
       <!-- 四象限（左槽紧凑矩阵）：勾选走 applyToggleTodo 同语义、圆点点击循环、双击开编辑弹层、
            指针拖拽跨象限改归置；子待办以缩进行随父参与（可单独拖拽/勾选） -->
       <section v-show="mode === 'quadrant'" class="card tv-quad">
-        <!-- 视图头/工具栏/标签行与列表卡同构：读写同一份状态（horizon/showDone/tagFilter/...），
-             仅模板重复——用户要求四象限上方保留这一块（2026-11-29）。「看已完成」在象限里
+        <!-- 视图头/工具栏/标签行与列表卡同构：读写同一份状态（horizon/doneFilter/tagFilter/...），
+             仅模板重复——用户要求四象限上方保留这一块（2026-11-29）。状态筛选在象限里
              同样生效（quadrantGroups 取自 visible，同一筛选口径） -->
         <header class="tv-head">
           <div class="tv-title">
@@ -1257,9 +1348,15 @@ function onVirtualDown(e: PointerEvent) {
             </button>
           </div>
           <span class="tv-spacer"></span>
-          <button type="button" class="tv-ghost" :class="{ on: showDone }" @click="showDone = !showDone">
-            {{ showDone ? '看未完成' : '看已完成' }}
-          </button>
+          <!-- 完成状态：单按钮下拉（默认 / 未完成 / 已完成），与列表卡同一控件 -->
+          <AppSelect
+            class="tv-status-select"
+            compact
+            :model-value="doneFilter"
+            :options="DONE_FILTER_OPTIONS"
+            aria-label="待办完成状态"
+            @update:model-value="onDoneFilterChange"
+          />
           <!-- 左槽形态段选（宽窄窗都显示）：宽窗 = 列表/四象限二选一（右栏日历恒定）；
               窄窗单栏 = 列表/日历/四象限三选一 -->
           <div class="tv-seg">
@@ -1318,14 +1415,14 @@ function onVirtualDown(e: PointerEvent) {
               <template v-for="t in g.items" :key="t.id">
                 <div
                   class="tq-row"
-                  :class="{ dragging: quadDragId === t.id }"
+                  :class="{ dragging: quadDragId === t.id, done: t.done }"
                   @pointerdown="onQuadRowPointerdown(t, $event)"
                 >
                   <button
                     class="tq-check"
                     type="button"
-                    title="标记完成"
-                    aria-label="标记完成"
+                    :title="t.done ? '取消完成' : '标记完成'"
+                    :aria-label="t.done ? '取消完成' : '标记完成'"
                     @click.stop="toggleQuadTodo(t)"
                   >
                     <Check :size="10" :stroke-width="2.6" />
@@ -1855,6 +1952,16 @@ function onVirtualDown(e: PointerEvent) {
   gap: 8px;
   flex-wrap: wrap;
 }
+/* 完成状态下拉：沿用工具栏 ghost 按钮的尺寸语言（AppSelect compact 默认更小一号） */
+.tv-toolbar :deep(.tv-status-select) {
+  padding: 4px 8px;
+  gap: 4px;
+  font-size: 0.72rem;
+}
+.tv-toolbar :deep(.tv-status-select .app-select-chevron) {
+  width: 12px;
+  height: 12px;
+}
 .tv-seg {
   display: inline-flex;
   border: 1px solid var(--border-soft);
@@ -1993,6 +2100,24 @@ function onVirtualDown(e: PointerEvent) {
   font-size: 0.76rem;
   color: var(--text-4);
   text-align: center;
+}
+/* 默认态「未完成 + 已完成」之间的分隔：两侧细线 + 居中「已完成」标签 */
+.tv-done-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 2px 9px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--text-3);
+  letter-spacing: 0.03em;
+}
+.tv-done-divider::before,
+.tv-done-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border-soft);
 }
 .tv-group {
   margin-bottom: 10px;
@@ -2650,6 +2775,16 @@ function onVirtualDown(e: PointerEvent) {
 }
 .tq-row.dragging {
   opacity: 0.35;
+}
+.tq-row.done .tq-check {
+  background: var(--brand-500);
+  border-color: var(--brand-500);
+  color: #fff;
+}
+.tq-row.done .tq-label {
+  text-decoration: line-through;
+  opacity: 0.55;
+  color: var(--text-3);
 }
 .tq-check {
   flex-shrink: 0;

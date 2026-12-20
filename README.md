@@ -10,7 +10,7 @@
 ![TypeScript](https://img.shields.io/badge/TypeScript-6.x-3178c6?logo=typescript&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-1.77+-dea584?logo=rust&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-local-003b57?logo=sqlite&logoColor=white)
-![Version](https://img.shields.io/badge/version-0.11.0-blue)
+![Version](https://img.shields.io/badge/version-0.11.1-blue)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 </div>
@@ -72,11 +72,10 @@
 | `Ctrl + Shift + K` | 唤起 / 收起 AI 对话 |
 | `Ctrl + \`` | 唤起剪贴板历史浮层 |
 | `Ctrl + Shift + N` | 唤起主窗并切到速记 |
-| `Ctrl + Shift + A` | 截图（框选 / 选窗口，复制到剪贴板，可标注、可钉在屏幕） |
-| `Ctrl + Shift + G` | 录制 GIF（框选区域，可选帧率与时长） |
+| `Ctrl + Shift + A` | 截图（框选 / 选窗口，复制到剪贴板，可标注、可钉在屏幕；工具条内可切 GIF 录制） |
 | `Esc` | 关闭弹窗 |
 
-七个全局快捷键均可在设置中自定义改键，或单独禁用。
+六个全局快捷键均可在设置中自定义改键，或单独禁用。
 
 ## 🛠️ 技术栈
 

@@ -2,7 +2,7 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "x-hub",
   "mainBinaryName": "x-hub",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "identifier": "com.xhub.app",
   "build": {
     "frontendDist": "../dist",
@@ -66,7 +66,8 @@
     "shortDescription": "本地个人效率工作台",
     "longDescription": "时钟 / 倒计时 / 便签 / 待办 / 速记 / 速达 / AI 对话 / 剪贴板历史，所有数据本地存储、不上云端。",
     "macOS": {
-      "minimumSystemVersion": "11.0"
+      "minimumSystemVersion": "11.0",
+      "signingIdentity": "-"
     },
     "android": {
       "debugApplicationIdSuffix": ".debug"

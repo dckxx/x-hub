@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.11.0"
+version = "0.11.1"
 description = "本地个人效率工作台"
 authors = ["you"]
 license = ""
@@ -124,3 +124,11 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# tao 0.38.0 在 Windows 上把 WindowState::dragging 变成防重入锁，但只在 WM_EXITSIZEMOVE
+# 里复位。快速单击标题栏（IPC 到达时左键已抬起）或在最大化窗口上开始 resize 时，
+# Windows 不会进入模态移动/缩放循环，该标志永远为 true——此后所有 startDragging /
+# startResizeDragging 都被静默忽略（「窗口拖不动了」，tao #1470）。已把上游修复
+# PR #1472 的改动打到 vendor/tao；等含修复的 tao 正式版发布后删除本段与 vendor/tao。
+[patch.crates-io]
+tao = { path = "vendor/tao" }

@@ -20,6 +20,8 @@ export interface Resource {
   remark: string | null
   /** 备注自定义标签（如「账号密码」「解压密码」）；null = 默认「备注」 */
   remark_label: string | null
+  /** 命令模式（仅 app，issue #57）：target/args 交给系统 Shell 执行，不是程序文件路径 */
+  is_command: boolean
 }
 
 /** 工作台「自定义速达」槽位内容配置（槽位 id 固定 suda1..suda4，同便签 1/2 池子模式） */
@@ -319,6 +321,15 @@ export interface ClipboardListItem {
   updated_at: string
 }
 
+/** 剪贴板列表类型筛选（不传/空串 = 全部） */
+export type ClipboardListKind = 'text' | 'image' | 'file'
+
+/** `clipboardList` 的一页：items 当前页，total 为同搜索词+类型条件的命中总数 */
+export interface ClipboardListPage {
+  items: ClipboardListItem[]
+  total: number
+}
+
 export interface ClipboardInfo {
   paused: boolean
   max_items: number
@@ -432,7 +443,7 @@ export interface AppConfig {
   notes_shortcut: string
   /** 截图呼出快捷键（默认 Ctrl+Shift+A）：唤起选区层，框选松手直接出图 */
   shot_shortcut: string
-  /** GIF 录制呼出快捷键（默认 Ctrl+Shift+G）：唤起选区层，框选后设帧率/时长再录 */
+  /** 历史兼容字段：GIF 录制入口已并入截图调整态工具条，不再单独注册热键 */
   recorder_shortcut: string
   /** GIF 保存目录（空 = 默认 数据根/captures；失效时后端自动回退默认） */
   recorder_save_dir: string
@@ -445,6 +456,7 @@ export interface AppConfig {
   chat_shortcut_enabled: boolean
   notes_shortcut_enabled: boolean
   shot_shortcut_enabled: boolean
+  /** 历史兼容字段（GIF 录制已并入截图工具栏，不再有独立开关） */
   recorder_shortcut_enabled: boolean
   /** 剪贴板历史最大条数（含置顶） */
   clipboard_max_items: number
@@ -1404,6 +1416,8 @@ export const tauriApi = {
     description?: string | null
     remark?: string | null
     remarkLabel?: string | null
+    /** 仅 kind=app：命令模式（target/args 走系统 Shell，issue #57） */
+    isCommand?: boolean
   }) => invoke<Resource>('create_resource', {
     kind: payload.kind,
     name: payload.name,
@@ -1415,6 +1429,7 @@ export const tauriApi = {
     description: payload.description ?? null,
     remark: payload.remark ?? null,
     remarkLabel: payload.remarkLabel ?? null,
+    isCommand: payload.isCommand ?? null,
   }),
   updateResource: (payload: {
     id: number
@@ -1428,6 +1443,8 @@ export const tauriApi = {
     description?: string | null
     remark?: string | null
     remarkLabel?: string | null
+    /** 仅 kind=app：命令模式；不传 = 保持原值（避免扩展/内部写入误清标记） */
+    isCommand?: boolean
   }) => invoke<Resource>('update_resource', {
     id: payload.id,
     kind: payload.kind,
@@ -1440,6 +1457,7 @@ export const tauriApi = {
     description: payload.description ?? null,
     remark: payload.remark ?? null,
     remarkLabel: payload.remarkLabel ?? null,
+    isCommand: payload.isCommand ?? null,
   }),
   deleteResource: (id: number) => invoke<void>('delete_resource', { id }),
   getResourceRemark: (resourceId: number) =>
@@ -1788,7 +1806,6 @@ export const tauriApi = {
   setChatShortcut: (value: string) => invoke<string>('set_chat_shortcut', { value }),
   setNotesShortcut: (value: string) => invoke<string>('set_notes_shortcut', { value }),
   setShotShortcut: (value: string) => invoke<string>('set_shot_shortcut', { value }),
-  setRecorderShortcut: (value: string) => invoke<string>('set_recorder_shortcut', { value }),
   /** 启用/禁用某个可自定义全局快捷键（禁用保留键值，只注销热键） */
   setShortcutEnabled: (
     kind: 'main' | 'clipboard' | 'search' | 'chat' | 'notes' | 'shot' | 'recorder',
@@ -1807,6 +1824,8 @@ export const tauriApi = {
     invoke<PinShotResult>('recorder_pin_shot', { region, annotations }),
   /** 贴图窗口拉取自己的截图 asset URL（挂载后调用） */
   recorderPinTake: () => invoke<string>('recorder_pin_take'),
+  /** 贴图图片解码完成：通知后端此时才真正 show 窗口（避免先露空窗/旧图再换图） */
+  recorderPinReveal: () => invoke<void>('recorder_pin_reveal'),
   /** 关闭贴图：清 slot + 删 pins 文件 + 收窗 */
   recorderPinClose: () => invoke<void>('recorder_pin_close'),
   /** 用户开始手动交互：停掉窗口自动识别跟随（选框交还用户） */
@@ -1995,12 +2014,13 @@ export const tauriApi = {
   setCountdownCardVisible: (visible: boolean) =>
     invoke<void>('set_countdown_card_visible', { visible }),
   // ---- 剪贴板历史 ----
-  /** 列表项只是预览（content 前 200 字、无 html）；全文走 clipboardGet */
-  clipboardList: (keyword?: string, limit?: number, offset?: number) =>
-    invoke<ClipboardListItem[]>('clipboard_list', {
+  /** 列表项只是预览（content 前 200 字、无 html）；全文走 clipboardGet；kind 为空 = 全部类型 */
+  clipboardList: (keyword?: string, limit?: number, offset?: number, kind?: ClipboardListKind) =>
+    invoke<ClipboardListPage>('clipboard_list', {
       keyword: keyword ?? null,
       limit: limit ?? 50,
       offset: offset ?? 0,
+      kind: kind ?? null,
     }),
   /** 单条完整内容（含 html 与全文 content） */
   clipboardGet: (id: number) => invoke<ClipboardItem>('clipboard_get', { id }),

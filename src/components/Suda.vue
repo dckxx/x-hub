@@ -202,7 +202,8 @@ const RUNNING_ACTIVE_MS = 5000
 const RUNNING_IDLE_MS = 15000
 
 function isRunning(r: Resource): boolean {
-  if (r.kind !== 'app' || !r.target) return false
+  // 命令模式不是具名程序（cmd/powershell 的进程绿点没有可归属意义），不显示运行中
+  if (r.kind !== 'app' || r.is_command || !r.target) return false
   const file = r.target.split(/[\\/]/).pop()?.toLowerCase()
   return !!file && runningNames.value.has(file)
 }
@@ -817,6 +818,7 @@ async function onDeleteResource(r: Resource) {
         args: r.args,
         // 所属分区可能已被删除：按现存分区兜底，避免恢复时因分区不存在而失败
         zoneId: store.state.zones.some((z) => z.id === r.zone_id) ? r.zone_id : null,
+        isCommand: r.is_command,
       })
       showToast('已恢复')
     },
@@ -889,6 +891,7 @@ async function doBatchDelete() {
             icon: r.icon,
             args: r.args,
             zoneId: store.state.zones.some((z) => z.id === r.zone_id) ? r.zone_id : null,
+            isCommand: r.is_command,
           })
           restored++
         } catch {
@@ -968,12 +971,13 @@ async function onResourceContext(e: MouseEvent, r: Resource) {
   if (batchMode.value) return
   const items: ContextMenuItem[] = [{ label: '打开', onClick: () => onOpen(r) }]
   const isApp = r.kind === 'app'
-  // UAC 提权是 Windows 专属（PowerShell Start-Process -Verb RunAs）；macOS 无对应语义，不显示
-  if (isApp && !IS_MAC) {
+  // UAC 提权是 Windows 专属（PowerShell Start-Process -Verb RunAs）；macOS 无对应语义，不显示。
+  // 命令模式（issue #57）不走「程序 + shell 参数」的提权链路，不显示。
+  if (isApp && !r.is_command && !IS_MAC) {
     items.push({ label: '以管理员身份运行', onClick: () => void onOpenAsAdmin(r) })
   }
-  // 「打开文件所在位置」只对本地路径型资源有意义（程序/文件），网页没有所在目录
-  if (r.kind !== 'web') {
+  // 「打开文件所在位置」只对本地路径型资源有意义（程序/文件），网页与命令没有所在目录
+  if (r.kind !== 'web' && !r.is_command) {
     // 平台用语：Windows 是资源管理器的「打开文件所在位置」，macOS 是访达的「在访达中显示」
     items.push({ label: IS_MAC ? '在访达中显示' : '打开文件所在位置', onClick: () => void onRevealInExplorer(r) })
   }
@@ -1106,6 +1110,7 @@ async function onFormSubmit(payload: {
   description?: string | null
   remark?: string | null
   remarkLabel?: string | null
+  isCommand?: boolean
 }) {
   try {
     if (payload.id != null) {
@@ -1243,6 +1248,7 @@ async function onScanImported(items: ScanItem[], cleanShortcuts = false) {
 function kindLabel(r: Resource): string {
   // 有小类显示小类名（应用/网页/文件统一），否则回退大类名；
   // 层级小类（书签导入的「开发/前端」）只显示末级，完整路径放卡片 title 里备查
+  if (r.is_command && !r.category) return '命令'
   return r.category
     ? subcatLeaf(r.category)
     : r.kind === 'app'

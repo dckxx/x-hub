@@ -109,6 +109,14 @@ jobs:
               echo "::warning::缺少 $kind 产物：$app"
               return 0
             fi
+            # issue #61：未配置 signingIdentity 时 Tauri 静默跳过 codesign，只留下链接器
+            # 打在主二进制上的 ad-hoc 印记但没有 bundle 级 _CodeSignature → 下载后报
+            # 「已损坏 / code has no resources…」。tauri.conf.json 已固定 "signingIdentity": "-"，
+            # 这里强制复验：不通过就让 CI 红，绝不把坏包挂到 Release。
+            if ! codesign --verify --deep --strict --verbose=2 "$app"; then
+              echo "::error::$kind .app 代码签名校验失败，拒绝发布（issue #61）"
+              return 1
+            fi
             # .app 是目录，Release 资产必须是文件 ⇒ ditto 保留包内权限/符号链接
             ditto -c -k --sequesterRsrc --keepParent "$app" "x-hub-${VER}-mac-${arch}.app.zip"
             local dmg

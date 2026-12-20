@@ -102,9 +102,15 @@ pub fn create_resource(
     description: Option<String>,
     remark: Option<String>,
     remark_label: Option<String>,
+    // 命令模式（issue #57，仅 app 类型）：target/args 走系统 Shell，不作为程序路径
+    is_command: Option<bool>,
 ) -> Result<Resource, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let kind = parse_kind(&kind)?;
+    let is_command = is_command.unwrap_or(false);
+    if is_command && !matches!(kind, crate::models::ResourceKind::App) {
+        return Err("只有「应用」类型支持命令模式".into());
+    }
     if let Some(zid) = zone_id {
         if !zone::exists(&conn, zid).map_err(err_str)? {
             return Err(format!("NOT_FOUND: 分区 {zid} 不存在"));
@@ -125,6 +131,11 @@ pub fn create_resource(
         remark_label.as_deref(),
     )
     .map_err(err_str)?;
+    let res = if is_command {
+        resource::set_command(&conn, res.id, true).map_err(err_str)?
+    } else {
+        res
+    };
     log::info!(
         "添加资源: {} ({:?}) category={:?}",
         res.name,
@@ -173,9 +184,14 @@ pub fn update_resource(
     description: Option<String>,
     remark: Option<String>,
     remark_label: Option<String>,
+    // None = 保持原值（扩展等调用方不传时不丢命令模式）；Some(true/false) 显式改
+    is_command: Option<bool>,
 ) -> Result<Resource, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let kind = parse_kind(&kind)?;
+    if is_command == Some(true) && !matches!(kind, crate::models::ResourceKind::App) {
+        return Err("只有「应用」类型支持命令模式".into());
+    }
     if let Some(zid) = zone_id {
         if !zone::exists(&conn, zid).map_err(err_str)? {
             return Err(format!("NOT_FOUND: 分区 {zid} 不存在"));
@@ -196,6 +212,10 @@ pub fn update_resource(
         remark_label.as_deref(),
     )
     .map_err(err_str)?;
+    let res = match is_command {
+        Some(flag) => resource::set_command(&conn, id, flag).map_err(err_str)?,
+        None => res,
+    };
     log::info!("更新资源: id={} {} ({:?})", res.id, res.name, res.kind);
     Ok(res)
 }
@@ -270,6 +290,21 @@ pub fn launch_resource_inner(state: &State<'_, DbState>, id: i64) -> Result<(), 
     let res = resource::get(&conn, id).map_err(err_str)?;
     match res.kind {
         ResourceKind::App => {
+            // 命令模式（issue #57）：target/args 交给系统 Shell，不做 exe 存在性校验、
+            // 不按程序路径 spawn、也不走 activate_existing（命令窗口可以同时开多个）。
+            if res.is_command {
+                return match process::launch_command(&res.target, res.args.as_deref()) {
+                    Ok(()) => {
+                        let _ = resource::touch(&conn, id);
+                        log::info!("执行速达命令: {} ({})", res.name, res.target);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        log::error!("执行速达命令失败: {} ({}) -> {}", res.name, res.target, e);
+                        Err(e)
+                    }
+                };
+            }
             // 程序已在运行且有可见（含最小化）窗口 → 只把已有窗口调度到前台，不再拉起第二个
             // 实例。窗口全隐藏（托盘挂后台，如微信/WorkBuddy）时 activate_existing 返回 false，
             // 照常启动 exe——应用自带的单实例逻辑会把主窗正规唤起（外部 SW_SHOW 隐藏窗只会
@@ -328,6 +363,9 @@ pub fn launch_resource_as_admin(state: State<'_, DbState>, id: i64) -> Result<()
     let res = resource::get(&conn, id).map_err(err_str)?;
     match res.kind {
         ResourceKind::App => {
+            if res.is_command {
+                return Err("命令类型不支持以管理员身份运行".into());
+            }
             // 打包应用（shell:AppsFolder\<AUMID>）没有提权语义：Start-Process -Verb RunAs
             // 对 shell: URI 直接失败且 PS 子进程照常 spawn 成功，会「报成功但没反应」
             if process::is_shell_app_target(&res.target) {
@@ -350,6 +388,9 @@ pub fn reveal_resource_in_explorer(state: State<'_, DbState>, id: i64) -> Result
     let res = resource::get(&conn, id).map_err(err_str)?;
     if matches!(res.kind, ResourceKind::Web) {
         return Err("网页资源没有所在目录".to_string());
+    }
+    if res.is_command {
+        return Err("命令资源没有所在目录".to_string());
     }
     process::reveal_in_explorer(&res.target).map_err(|e| {
         log::warn!("打开文件所在位置失败: {} ({}) -> {}", res.name, res.target, e);
@@ -2346,7 +2387,6 @@ enum ConfiguredShortcut {
     Chat,
     Notes,
     Shot,
-    Recorder,
 }
 
 impl ConfiguredShortcut {
@@ -2358,7 +2398,6 @@ impl ConfiguredShortcut {
             ConfiguredShortcut::Chat => &mut cfg.chat_shortcut,
             ConfiguredShortcut::Notes => &mut cfg.notes_shortcut,
             ConfiguredShortcut::Shot => &mut cfg.shot_shortcut,
-            ConfiguredShortcut::Recorder => &mut cfg.recorder_shortcut,
         }
     }
 
@@ -2370,7 +2409,6 @@ impl ConfiguredShortcut {
             ConfiguredShortcut::Chat => "AI 对话",
             ConfiguredShortcut::Notes => "速记",
             ConfiguredShortcut::Shot => "截图",
-            ConfiguredShortcut::Recorder => "GIF 录制",
         }
     }
 
@@ -2383,7 +2421,6 @@ impl ConfiguredShortcut {
             ConfiguredShortcut::Chat => cfg.chat_shortcut_enabled,
             ConfiguredShortcut::Notes => cfg.notes_shortcut_enabled,
             ConfiguredShortcut::Shot => cfg.shot_shortcut_enabled,
-            ConfiguredShortcut::Recorder => cfg.recorder_shortcut_enabled,
         }
     }
 
@@ -2395,7 +2432,6 @@ impl ConfiguredShortcut {
             ConfiguredShortcut::Chat => cfg.chat_shortcut_enabled = value,
             ConfiguredShortcut::Notes => cfg.notes_shortcut_enabled = value,
             ConfiguredShortcut::Shot => cfg.shot_shortcut_enabled = value,
-            ConfiguredShortcut::Recorder => cfg.recorder_shortcut_enabled = value,
         }
     }
 
@@ -2422,11 +2458,6 @@ impl ConfiguredShortcut {
             (ConfiguredShortcut::Chat, cfg.chat_shortcut.clone(), "AI 对话"),
             (ConfiguredShortcut::Notes, cfg.notes_shortcut.clone(), "速记"),
             (ConfiguredShortcut::Shot, cfg.shot_shortcut.clone(), "截图"),
-            (
-                ConfiguredShortcut::Recorder,
-                cfg.recorder_shortcut.clone(),
-                "GIF 录制",
-            ),
         ];
         others
             .into_iter()
@@ -2493,7 +2524,6 @@ fn config_field(cfg: &crate::config::AppConfig, which: &ConfiguredShortcut) -> S
         ConfiguredShortcut::Chat => cfg.chat_shortcut.clone(),
         ConfiguredShortcut::Notes => cfg.notes_shortcut.clone(),
         ConfiguredShortcut::Shot => cfg.shot_shortcut.clone(),
-        ConfiguredShortcut::Recorder => cfg.recorder_shortcut.clone(),
     }
 }
 
@@ -2521,12 +2551,6 @@ pub fn set_shot_shortcut(app: tauri::AppHandle, value: String) -> Result<String,
     set_configured_shortcut(app, value, ConfiguredShortcut::Shot)
 }
 
-/// 更新 GIF 录制呼出快捷键（唤起选区层，框选后设参数再录）
-#[tauri::command]
-pub fn set_recorder_shortcut(app: tauri::AppHandle, value: String) -> Result<String, String> {
-    set_configured_shortcut(app, value, ConfiguredShortcut::Recorder)
-}
-
 /// 启用/禁用某个可自定义全局快捷键：禁用 = 注销该热键但保留键值；启用 = 按当前键值重新注册。
 /// 与 set_*_shortcut 分开：这里只切开关，不动键值本身。
 #[tauri::command]
@@ -2542,7 +2566,6 @@ pub fn set_shortcut_enabled(
         "chat" => ConfiguredShortcut::Chat,
         "notes" => ConfiguredShortcut::Notes,
         "shot" => ConfiguredShortcut::Shot,
-        "recorder" => ConfiguredShortcut::Recorder,
         _ => return Err("未知的快捷键类型".into()),
     };
     let _guard = crate::config::lock();
@@ -6119,27 +6142,40 @@ pub struct ClipboardInfo {
     pub shortcut: String,
 }
 
+/// 历史列表页：items 为当前页，total 为同一搜索/类型筛选条件下的命中总数
+/// （浮层用它显示「N 条」并判断是否还能继续分页）。
+#[derive(serde::Serialize)]
+pub struct ClipboardListPage {
+    pub items: Vec<ClipboardListItem>,
+    pub total: i64,
+}
+
 /// 历史列表：Q8 异步加载，首次唤起只拉最近 50 条；滚动到底按 offset 续拉；搜索时传 keyword。
 /// 2026-12-15 列表瘦身：改走 `repo::clipboard::list_preview`——不带 html、content 只取前
 /// `PREVIEW_LEN` 字符（列表单行省略只看得到前几十字符，html 在列表里完全用不到），
 /// 每页 IPC 载荷从「最多 50 × 20000 字符 + 50 × 64 KiB」降到约一万字符。
 /// 粘贴/复制按 id 走 `clipboard_paste` / `clipboard_copy`（内部重新取整条），不受影响；
 /// 需要全文的界面动作（存为速记 / 加入提示词库）走 `clipboard_get`。
+/// kind = text / image / file 可只列该类型（空 = 全部），与关键词按 AND 组合。
 #[tauri::command]
 pub fn clipboard_list(
     state: State<'_, DbState>,
     keyword: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
-) -> Result<Vec<ClipboardListItem>, String> {
+    kind: Option<String>,
+) -> Result<ClipboardListPage, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
-    clipboard::list_preview(
+    let items = clipboard::list_preview(
         &conn,
         keyword.as_deref(),
+        kind.as_deref(),
         limit.unwrap_or(50),
         offset.unwrap_or(0),
     )
-    .map_err(err_str)
+    .map_err(err_str)?;
+    let total = clipboard::count_filtered(&conn, keyword.as_deref(), kind.as_deref()).map_err(err_str)?;
+    Ok(ClipboardListPage { items, total })
 }
 
 /// 单条完整内容（含 html 与全文 content）：列表项只是预览，需要全文的动作经此取整条

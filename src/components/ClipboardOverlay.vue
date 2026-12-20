@@ -5,7 +5,7 @@ import { convertFileSrc } from '@tauri-apps/api/core'
 import { save } from '@tauri-apps/plugin-dialog'
 import { emit, listen } from '@tauri-apps/api/event'
 import { Boxes, Copy, Download, FileText, Pin, PinOff, Search, Trash2, X, ZoomIn } from '@lucide/vue'
-import { isTauri, tauriApi, type ClipboardInfo, type ClipboardListItem } from '../api/tauri'
+import { isTauri, tauriApi, type ClipboardInfo, type ClipboardListKind, type ClipboardListItem, type ClipboardListPage } from '../api/tauri'
 import { useShellThemeConfig } from '../composables/useShellThemeConfig'
 import { useScrollbarHover } from '../composables/useScrollbarHover'
 import { parseTimestamp } from '../utils/time'
@@ -22,6 +22,16 @@ useScrollbarHover()
 
 const appWindow = isTauri() ? getCurrentWindow() : null
 const keyword = ref('')
+type KindFilter = 'all' | ClipboardListKind
+const KIND_FILTERS: { value: KindFilter; label: string }[] = [
+  { value: 'all', label: '全部' },
+  { value: 'text', label: '文本' },
+  { value: 'image', label: '图片' },
+  { value: 'file', label: '文件' },
+]
+const kindFilter = ref<KindFilter>('all')
+/** 当前搜索词 + 类型条件命中的总条数（后端同口径 count，分页判据与徽标都用它） */
+const listTotal = ref(0)
 const items = ref<ClipboardListItem[]>([])
 const selected = ref(0)
 const loading = ref(false)
@@ -29,10 +39,10 @@ const info = ref<ClipboardInfo>({ paused: false, max_items: 500, ttl_days: 7, to
 const listRef = ref<HTMLElement | null>(null)
 const toasts = ref<{ id: number; text: string }[]>([])
 
-// 滚动分页：徽标显示的是 DB 总条数（info.total），列表按页续拉
+// 滚动分页：徽标显示「关键词 + 类型筛选」后的命中总数（listTotal），列表按页续拉
 const PAGE_SIZE = 50
 const loadingMore = ref(false)
-const pageFull = ref(true) // 搜索态没有总数可判，用「上一页是否拉满」推断还有更多
+const pageFull = ref(true) // 上一页是否拉满；结合 listTotal 判断还有没有下一页
 
 // 右键菜单状态
 const ctx = ref<{ x: number; y: number; item: ClipboardListItem } | null>(null)
@@ -46,14 +56,15 @@ let toastId = 0
 // 浮层根标记：透明窗口只渲染卡片本体
 document.documentElement.dataset.clipboardWindow = ''
 
-const countText = computed(() => {
-  if (!keyword.value.trim()) return `${info.value.total} 条`
-  return pageFull.value ? `${items.value.length}+ 条` : `${items.value.length} 条`
-})
+const countText = computed(() => `${listTotal.value} 条`)
 
-const hasMore = computed(() =>
-  keyword.value.trim() ? pageFull.value : items.value.length < info.value.total,
-)
+const hasMore = computed(() => pageFull.value && items.value.length < listTotal.value)
+
+const emptyText = computed(() => {
+  if (keyword.value.trim()) return '没有匹配的记录'
+  if (kindFilter.value === 'all') return '暂无剪贴板记录'
+  return `暂无${KIND_FILTERS.find((f) => f.value === kindFilter.value)?.label ?? ''}记录`
+})
 
 const hasPinned = computed(() => items.value.some((i) => i.is_pinned))
 
@@ -75,22 +86,37 @@ function firstLine(text: string): string {
 // （按 id 去重拦不住：新列表 id 集合不含旧页 id），列表混入不匹配/重复条目
 let requestEpoch = 0
 
+/** 后端 `clipboard_list` 的返回归一化：新接口是 `{items,total}`；开发态前端热更新时
+ *  Rust 进程可能还是旧版（返回裸数组）。此时退回「items=数组、total=本页条数」，
+ *  至少不把 items 写成 undefined 导致模板永久停在「加载中…」——重启应用后类型筛选恢复 */
+function normalizeClipboardPage(raw: unknown): ClipboardListPage {
+  if (Array.isArray(raw)) return { items: raw as ClipboardListItem[], total: raw.length }
+  const page = raw as Partial<ClipboardListPage> | null | undefined
+  if (page && Array.isArray(page.items)) {
+    return { items: page.items, total: typeof page.total === 'number' ? page.total : page.items.length }
+  }
+  return { items: [], total: 0 }
+}
+
 async function loadList() {
   if (!isTauri()) return
   const ep = ++requestEpoch
   loading.value = true
   try {
     const kw = keyword.value.trim()
-    const list = await tauriApi.clipboardList(kw || undefined, PAGE_SIZE, 0)
+    const kind = kindFilter.value === 'all' ? undefined : kindFilter.value
+    const raw = await tauriApi.clipboardList(kw || undefined, PAGE_SIZE, 0, kind)
+    const page = normalizeClipboardPage(raw)
     if (ep !== requestEpoch) return // 已被更新的请求作废
-    items.value = list
+    items.value = page.items
+    listTotal.value = page.total
     pageFull.value = items.value.length >= PAGE_SIZE
     selected.value = 0
     requestThumbs()
     await nextTick()
     if (listRef.value) listRef.value.scrollTop = 0
   } catch {
-    // 拉取失败：清掉首拉满页标记，避免搜索态残留「N+ 条」假徽标
+    // 拉取失败：清掉拉满标记，避免按旧总数继续无休止翻页
     pageFull.value = false
   } finally {
     loading.value = false
@@ -104,13 +130,16 @@ async function loadMore() {
   loadingMore.value = true
   try {
     const kw = keyword.value.trim()
-    const page = await tauriApi.clipboardList(kw || undefined, PAGE_SIZE, items.value.length)
+    const kind = kindFilter.value === 'all' ? undefined : kindFilter.value
+    const raw = await tauriApi.clipboardList(kw || undefined, PAGE_SIZE, items.value.length, kind)
+    const page = normalizeClipboardPage(raw)
     if (ep !== requestEpoch || kw !== keyword.value.trim()) return // 请求已被作废
-    pageFull.value = page.length >= PAGE_SIZE
-    if (page.length > 0) {
+    pageFull.value = page.items.length >= PAGE_SIZE
+    listTotal.value = page.total
+    if (page.items.length > 0) {
       // 分页期间若来了新复制记录，offset 窗口会整体平移导致跨页重复，按 id 去重
       const seen = new Set(items.value.map((i) => i.id))
-      items.value = [...items.value, ...page.filter((p) => !seen.has(p.id))]
+      items.value = [...items.value, ...page.items.filter((p) => !seen.has(p.id))]
       requestThumbs()
     }
   } catch {
@@ -188,6 +217,8 @@ onMounted(async () => {
       preview.value = null
       ctx.value = null
       keyword.value = ''
+      kindFilter.value = 'all'
+      listTotal.value = 0
       selected.value = 0
       // 停掉缩略图队列：隐藏后还在飞的任务完成后不再写回、不再启动队列下一项；
       // 已排队的整页任务直接丢弃（否则收起浮层后仍在后台连续解码几十张 4K 截图）
@@ -294,6 +325,7 @@ async function onDelete(item: ClipboardListItem) {
     items.value = items.value.filter((i) => i.id !== item.id)
     delete thumbUrls.value[item.id]
     info.value.total = Math.max(0, info.value.total - 1)
+    listTotal.value = Math.max(0, listTotal.value - 1)
     ctx.value = null
     toast('已删除')
   } catch (e) {
@@ -339,6 +371,7 @@ async function onClear() {
     thumbQueue.length = 0
     pageFull.value = false
     info.value.total = 0
+    listTotal.value = 0
     toast('历史已清空')
   } catch (e) {
     toast(`清空失败：${String(e)}`)
@@ -360,6 +393,15 @@ async function onTogglePause() {
 function onSearchInput() {
   if (searchTimer) clearTimeout(searchTimer)
   searchTimer = setTimeout(() => void loadList(), 300)
+}
+
+/** 顶部类型分区：切换后重置游标并从第一页按「关键词 + 类型」重拉 */
+function setKindFilter(value: KindFilter) {
+  if (kindFilter.value === value) return
+  kindFilter.value = value
+  ctx.value = null
+  selected.value = 0
+  void loadList()
 }
 
 // 窗口拖动：整个顶部搜索栏（含输入框空白处，仍避开按钮）按下后指针发生实际位移才启动拖动，
@@ -604,6 +646,22 @@ function fileName(item: ClipboardListItem): string {
         <span class="cb-count">{{ countText }}</span>
       </div>
 
+      <!-- 类型分区：全部 / 文本 / 图片 / 文件（与搜索词按 AND 组合） -->
+      <div class="cb-kinds" role="tablist" aria-label="按类型筛选剪贴板">
+        <button
+          v-for="t in KIND_FILTERS"
+          :key="t.value"
+          class="cb-kind-tab"
+          :class="{ active: kindFilter === t.value }"
+          type="button"
+          role="tab"
+          :aria-selected="kindFilter === t.value"
+          @click="setKindFilter(t.value)"
+        >
+          {{ t.label }}
+        </button>
+      </div>
+
       <!-- 列表 -->
       <div ref="listRef" class="cb-list" @scroll="onListScroll">
         <template v-if="items.length">
@@ -665,7 +723,7 @@ function fileName(item: ClipboardListItem): string {
           </div>
         </template>
         <div v-else-if="loading" class="cb-empty">加载中…</div>
-        <div v-else class="cb-empty">{{ keyword.trim() ? '没有匹配的记录' : '暂无剪贴板记录' }}</div>
+        <div v-else class="cb-empty">{{ emptyText }}</div>
       </div>
 
       <!-- 底部栏 -->
@@ -819,6 +877,37 @@ function fileName(item: ClipboardListItem): string {
   color: var(--text-3);
   flex: none;
   font-variant-numeric: tabular-nums;
+}
+
+/* 类型分区 */
+.cb-kinds {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-soft);
+  flex-shrink: 0;
+}
+.cb-kind-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  font: inherit;
+  font-size: 0.6875rem;
+  line-height: 1.2;
+  padding: 5px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: color 0.12s, background 0.12s;
+}
+.cb-kind-tab:hover {
+  color: var(--text-1);
+  background: var(--bg-card-soft);
+}
+.cb-kind-tab.active {
+  color: var(--brand-500);
+  background: var(--brand-50);
+  font-weight: 600;
 }
 
 /* 列表 */

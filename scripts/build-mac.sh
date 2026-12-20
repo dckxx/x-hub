@@ -60,6 +60,13 @@ case "$MODE" in
   *)
     echo "==> 构建 macOS 安装包（.app + .dmg）=="
     npm run tauri:build
+    # issue #61：无签名/坏密封的 arm64 .app 会被 macOS 判「已损坏」。tauri.conf.json
+    # 已固定 ad-hoc signingIdentity "-"；本机构建也立即复验，不通过就别拿去分发。
+    APP="src-tauri/target/release/bundle/macos/x-hub.app"
+    if [ -d "$APP" ]; then
+      codesign --verify --deep --strict --verbose=2 "$APP"
+      echo "[✓] ad-hoc 签名密封校验通过"
+    fi
     # 版本号从 package.json 动态读取（跟随上游同步，勿在此写死）
     VER=$(node -p "require('./package.json').version")
     echo ""

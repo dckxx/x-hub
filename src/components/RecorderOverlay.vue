@@ -304,7 +304,7 @@ const toolbarStyle = computed(() => {
   const vw = window.innerWidth
   const vh = window.innerHeight
   const tbH = 44
-  const tbW = 300 // 图标钮 + 时长档位（录制面板更宽）的估算宽
+  const tbW = 360 // 图标钮（画笔/形状/钉住/GIF/确认等）+ 时长档位（录制面板更宽）的估算宽
   let top = y1 + 10
   if (top + tbH > vh) top = Math.max(y0 - tbH - 10, 4)
   let left = x0
@@ -391,6 +391,24 @@ function onDblClick(e: MouseEvent) {
       height: mon.value.height,
     })
   }
+}
+
+/**
+ * 截图工具栏的「录 GIF」入口（issue #51 反向合并）：沿用当前已调整好的选区切到录制模式，
+ * 由录制面板选最长时长后再开始录。截图标注不参与 GIF 合成，且其预览会被选区层画面录进去，
+ * 所以切换时一并清掉；adjusting 保留为 true，选区把手与录制面板共用同一个调整态。
+ */
+function enterRecordFromShot() {
+  if (mode.value !== 'shot' || recording.value || capturing.value) return
+  if (!toPhysicalRegion()) {
+    errorMsg.value = '请先框选录制区域'
+    return
+  }
+  mode.value = 'record'
+  tool.value = 'none'
+  annotations.value = []
+  currentShape.value = null
+  errorMsg.value = ''
 }
 
 async function startRecord() {
@@ -668,6 +686,9 @@ onBeforeUnmount(() => {
       <button class="ro-tool ro-pin" type="button" title="钉住：截图钉在屏幕原位置置顶显示，同时复制剪贴板" :disabled="capturing" @click="pinShot()">
         <Pin :size="15" :stroke-width="2" aria-hidden="true" />
       </button>
+      <button class="ro-tool ro-gif" type="button" title="录 GIF：用当前选区录制动图（下一步选最长时长再开始）" :disabled="capturing" @click="enterRecordFromShot">
+        <Clapperboard :size="15" :stroke-width="2" aria-hidden="true" />
+      </button>
       <button class="ro-tool ro-confirm" type="button" title="确认截图：复制到剪贴板" :disabled="capturing" @click="captureShot()">
         <Check :size="15" :stroke-width="2.4" aria-hidden="true" />
       </button>
@@ -937,6 +958,13 @@ onBeforeUnmount(() => {
   color: #f5a045;
 }
 .ro-pin:hover {
+  background: rgba(245, 160, 69, 0.18);
+}
+/* 截图工具栏的「录 GIF」入口：与钉住同用暖色，但取图标原有的场记板含义 */
+.ro-gif {
+  color: #f5a045;
+}
+.ro-gif:hover {
   background: rgba(245, 160, 69, 0.18);
 }
 .ro-error--toolbar {

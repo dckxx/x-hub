@@ -50,7 +50,9 @@ export function resolveChildDrop(
   kidCountOf: (parentId: number) => number,
 ): ChildDropHit | null {
   const under = document.elementFromPoint(clientX, clientY) as HTMLElement | null
-  const row = under?.closest<HTMLElement>('.todo-row:not(.sub)') ?? null
+  // 已完成行不作为改挂/插入落点：待办视图默认混合态下未完成与已完成同屏，
+  // 拖未完成项划过已完成行时不能把它当成父待办；各宿主的历史行为也不依赖命中已完成行
+  const row = under?.closest<HTMLElement>('.todo-row:not(.sub):not(.done)') ?? null
   const pidRaw = row?.dataset.todoId
   if (!row || !pidRaw) return null
   const parentId = Number(pidRaw)

@@ -111,10 +111,10 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 ### 常见 macOS 注意事项
 
-1. **首启网关**：未签名 / ad-hoc 签名的本地构建首次打开会提示「无法验证开发者」——在系统设置 → 隐私与安全性 →「仍要打开」，或 `xattr -dr com.apple.quarantine /path/to/x-hub.app`。
+1. **首启网关**：已配置 ad-hoc 签名（`bundle.macOS.signingIdentity: "-"`）——Tauri 会为 `.app` 产出完整的 `_CodeSignature` 密封，`codesign --verify --deep --strict` 应通过；因为没有 Apple Developer ID，首次打开仍提示「未识别开发者」，到 系统设置 → 隐私与安全性 →「仍要打开」即可。若看到「已损坏，无法打开」那是签名密封坏了（issue #61 的根因：此前未配 signingIdentity，Tauri 跳过签名，arm64 主二进制只剩链接器 ad-hoc 印记、没有 bundle 级资源密封），不是正常的首次打开提示。
 2. **全局快捷键/剪贴板**：首次会请求「辅助功能」/「输入监控」权限，需到 系统设置 → 隐私与安全性 里勾选 x-hub。
 3. **自启动**：已按用户要求移除（2026-10-31）；启动时会自动清理历史残留的 `~/Library/LaunchAgents/com.xhub.app.plist`。
-4. **签名/公证**：若要分发给他人的 `.dmg`，需配置 Apple Developer ID 签名 + notarization（本项目 `bundle.macOS` 未配签名，交付的本地构建适合自用/内网）。
+4. **签名/公证**：ad-hoc 签名（`signingIdentity: "-"`）只保证包结构有效、能通过本机验证，没有 Apple Developer ID 身份、也没有公证；若要分发并避免「未识别开发者」警告，仍需配置 Developer ID 签名 + notarization（见 Tauri macOS signing 文档）。
 5. **「天翼云电脑」剪贴板同步干扰（环境因素，非本应用缺陷）**：云桌面客户端开着时会双向同步剪贴板，把本机内容经云端 Windows（GBK 代码页）回写——中文文本会被改写成 GBK 字节、多文件列表被展平成只留第一个。实测铁证：同进程写入后立即读回码点完全正确，300ms 后跨进程读被改成 GBK。排查剪贴板问题时先关云客户端对照，勿误判为应用 bug。
 6. **截图/GIF 录屏需要「屏幕录制」权限**（上游 v0.9.6 功能）：首次按 Cmd+Shift+A/G 时系统弹「"x-hub"想要录制屏幕」，需在 系统设置 → 隐私与安全性 → 屏幕录制 里勾选 x-hub；拒绝后采集报错（选区层无画面）。每次重新构建换装后签名变化，系统可能要求重新授权，勾选后需重启应用。已知 mac 缺项：GIF 内不叠加鼠标光标、选区层无「光标下窗口自动识别高亮」（上游均为 Windows 分支，需时再移植）；选区层坐标已统一物理口径（2026-11-01 修复，见一、表格 recorder.rs 行），混合 DPI 多屏布局有已知换算误差，同 scale 布局不受影响
 
@@ -147,7 +147,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ### D. 剩余待移植 backlog（按建议优先级）
 
 1. **使用说明**：内联渲染的 docs/user-guide.md 是 Windows 手册（教 UAC/资源管理器等）——需内容级 mac 适配
-2. **工程化**：mac 构建已有独立 `release-macos.yml`（arm64 + x64 交叉编译，产出 .dmg）；分发仍需 Developer ID 签名 + 公证；更新链路（COS + Ed25519）的 mac 安装/替换路径未实现——updater 在 mac 上统一按「无更新」处理（清单出现 darwin 键也暂不消费，避免「能下载、装不上」）
+2. **工程化**：mac 构建已有独立 `release-macos.yml`（arm64 + x64 交叉编译，产出 .dmg）；ad-hoc 签名（issue #61）已落地，工作流打包前用 `codesign --verify --deep --strict` 强制复验，坏包不让发；免警告分发仍需 Developer ID 签名 + 公证；更新链路（COS + Ed25519）的 mac 安装/替换路径未实现——updater 在 mac 上统一按「无更新」处理（清单出现 darwin 键也暂不消费，避免「能下载、装不上」）
 3. ~~**速达裁剪/本地化**~~ **已取消（2026-12-09 用户决定：速达仍然需要，保留与 Windows 版的一致性）**：本轮已把三个扫描能力（已安装应用 / 桌面 / 浏览器书签，外加 Safari 源）的 macOS 实现补齐，见第一节表格。后续同步上游速达相关改动时**不得**再以「mac 有访达、速达价值不大」为由裁剪、隐藏或置灰速达功能——平台语义确实不存在的能力（UAC 提权、任务栏 API 等）除外，那些按既有做法在 mac 上隐藏并注明原因。
 
 > AI生成

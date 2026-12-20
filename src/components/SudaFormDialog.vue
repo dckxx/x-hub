@@ -43,11 +43,15 @@ const emit = defineEmits<{
       description?: string | null
       remark?: string | null
       remarkLabel?: string | null
+      /** kind=app 时为 true：命令模式（target/args 走系统 Shell，issue #57） */
+      isCommand?: boolean
     },
   ): void
 }>()
 
 const kind = ref<'app' | 'web' | 'file'>('app')
+/** kind=app 的两种模式：普通本地程序 / 系统命令（仍以 kind app 存储，issue #57） */
+const isCommand = ref(false)
 const name = ref('')
 const target = ref('')
 const args = ref('')
@@ -110,17 +114,20 @@ const zoneValue = computed<string>({
 const isExtractedIcon = computed(() => /\.(png|jpg|jpeg|ico|gif|webp)$/i.test(icon.value))
 const targetLabel = computed(() => {
   if (kind.value === 'file') return isDir.value ? '文件夹路径' : '文件路径'
-  if (kind.value === 'app') return '程序路径'
+  if (kind.value === 'app') return isCommand.value ? '命令' : '程序路径'
   return '网址'
 })
 
 const targetPlaceholder = computed(() => {
   if (kind.value === 'file') return isDir.value ? '文件夹路径' : '文件路径'
-  if (kind.value === 'app')
+  if (kind.value === 'app') {
+    if (isCommand.value)
+      return IS_MAC ? '如：open -a Calculator（可连参数一起填）' : '如：ncpa.cpl、services.msc、cmd、powershell'
     // mac 的应用是 .app 包（选择后经系统 open 启动）；也支持命令行工具/shell 脚本
     return IS_MAC
       ? '如：/Applications/Visual Studio Code.app，也可选命令行工具或脚本'
       : '如：C:\\Program Files\\...\\code.exe；Store 应用填 shell:AppsFolder\\包名!应用ID'
+  }
   return '如：github.com、https://… 或 smb://nas/share、ftp://…'
 })
 
@@ -137,6 +144,7 @@ watch(
     showRemark.value = false
     if (props.editing) {
       kind.value = props.editing.kind === 'file' ? 'file' : props.editing.kind
+      isCommand.value = props.editing.kind === 'app' && props.editing.is_command === true
       name.value = props.editing.name
       target.value = props.editing.target
       args.value = props.editing.args ?? ''
@@ -160,6 +168,7 @@ watch(
       isDir.value = props.editing.category === '文件夹'
     } else {
       kind.value = 'app'
+      isCommand.value = false
       name.value = ''
       target.value = ''
       args.value = ''
@@ -195,6 +204,7 @@ watch(
 
 async function pickTarget() {
   if (!isTauri()) return
+  if (kind.value === 'app' && isCommand.value) return
   if (kind.value === 'file') {
     try {
       const file = await open({
@@ -271,7 +281,7 @@ function submit() {
   }
   if (!trimmedTarget) {
     if (kind.value === 'file') error.value = '请选择文件或文件夹'
-    else if (kind.value === 'app') error.value = '请输入程序路径'
+    else if (kind.value === 'app') error.value = isCommand.value ? '请输入命令' : '请输入程序路径'
     else error.value = '请输入网址'
     return
   }
@@ -292,6 +302,7 @@ function submit() {
     // 备注不 trim：密码里的空格可能是有意义的内容
     remark: remark.value || null,
     remarkLabel: remarkLabel.value.trim() || null,
+    isCommand: kind.value === 'app' && isCommand.value,
   })
   // 不在此处 emit('close')：保存成败由父组件决定关窗（失败时输入保留可重试）
 }
@@ -302,8 +313,9 @@ function normalizeWebTarget() {
   if (!icon.value.trim()) icon.value = deriveFaviconUrl(target.value) ?? ''
 }
 
-function onKindChange(nextKind: 'app' | 'web' | 'file') {
+function onKindChange(nextKind: 'app' | 'web' | 'file', command = false) {
   kind.value = nextKind
+  isCommand.value = nextKind === 'app' && command
   // 小类归属随大类切换重置为该大类的默认小类（小类库各大类独立）
   category.value = defaultCategoryFor(nextKind)
   if (nextKind === 'web' && target.value.trim() && !icon.value.trim()) normalizeWebTarget()
@@ -340,10 +352,17 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
           <div class="kind-switch">
             <button
               class="kind-pill"
-              :class="{ active: kind === 'app' }"
+              :class="{ active: kind === 'app' && !isCommand }"
               @click="onKindChange('app')"
             >
               本地程序
+            </button>
+            <button
+              class="kind-pill"
+              :class="{ active: kind === 'app' && isCommand }"
+              @click="onKindChange('app', true)"
+            >
+              命令
             </button>
             <button
               class="kind-pill"
@@ -371,7 +390,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
                 class="field-input"
                 type="text"
                 maxlength="80"
-                :placeholder="kind === 'file' ? '自动取文件名' : '如：VS Code / GitHub'"
+                :placeholder="kind === 'file' ? '自动取文件名' : kind === 'app' && isCommand ? '如：网络连接 / 服务' : '如：VS Code / GitHub'"
                 @keydown="onKeydown"
               />
             </div>
@@ -410,6 +429,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
               @blur="normalizeWebTarget"
             />
             <button
+              v-if="!(kind === 'app' && isCommand)"
               class="input-btn"
               :title="kind === 'web' ? '自动抓取图标' : '选择'"
               @click="pickTarget"
@@ -437,16 +457,19 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
             </button>
           </div>
 
-          <!-- 启动参数（仅 app） -->
+          <!-- 启动参数（仅 app；命令模式与程序模式共用参数框） -->
           <template v-if="kind === 'app'">
-            <label class="field-label">启动参数（可选）</label>
+            <label class="field-label">{{ isCommand ? '参数（可选）' : '启动参数（可选）' }}</label>
             <input
               v-model="args"
               class="field-input"
               type="text"
-              placeholder="如：--new-window"
+              :placeholder="isCommand ? '如：/k ipconfig（引号、空格原样传递）' : '如：--new-window'"
               @keydown="onKeydown"
             />
+            <p v-if="isCommand" class="link-hint">
+              按系统 Shell 执行：如「命令」填 cmd、「参数」填 /k ipconfig；也可把 ncpa.cpl、services.msc 直接填在「命令」里
+            </p>
           </template>
 
           <!-- 小类（ADR 0012）：各大类一套小类库；带层级的小类以「祖先 / 叶名」展示；编辑时可选「未归类」清空归属 -->

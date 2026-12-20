@@ -7,9 +7,9 @@ import { X } from '@lucide/vue'
 import { isTauri, tauriApi } from '../api/tauri'
 
 // 贴图窗口（盯住功能）：截图钉在屏幕上置顶展示，可拖动、随时参考。
-// 窗口由 Rust 预创建复用（recorder.rs::init，pin-shot-{0..2}），每次贴图：
-// 后端定位 + 物理尺寸 + show → 本组件挂载后 recorderPinTake 拉取 asset URL 显示；
-// 点 × 关闭 = 后端清 slot + 删 pins 文件 + hide（运行期只显隐，约定 41）。
+// 窗口由 Rust 按需创建 / 隐藏常驻复用（recorder.rs::ensure_pin_window，pin-shot-{0..2}），
+// 每次贴图：后端定位 → 通知取图 → 本组件图片解码完成后调 recorderPinReveal 才 show
+// （先 show 再加载会露出空窗或上一张旧图，闪一下）；点 × 关闭 = 后端清 slot + 删 pins 文件 + hide。
 document.documentElement.dataset.pinShot = ''
 
 const appWindow = isTauri() ? getCurrentWindow() : null
@@ -37,18 +37,56 @@ async function close() {
   }
 }
 
-/** 拉取本窗口的贴图（pin-shot-shown 事件触发；窗口复用、组件只挂载一次，
- *  onMounted 时的初次拉取发生在启动时、slot 还是空的，必须靠事件驱动） */
+/** 本次窗口当前加载的贴图路径：事件重复通知同一张图时不重置 src（避免闪一帧空白） */
+let currentPath = ''
+/** 已向后端发出 show 请求（同一张图解码只发一次；换图时复位） */
+let revealRequested = false
+
+/** 图片解码完成后再让后端真正 show 窗口——窗口先 show 再换图会先露空帧/上一张旧图 */
+async function revealPin() {
+  if (revealRequested) return
+  revealRequested = true
+  try {
+    await tauriApi.recorderPinReveal()
+  } catch {
+    revealRequested = false
+  }
+}
+
+async function onImgLoad(e: Event) {
+  const img = e.target as HTMLImageElement
+  try {
+    await img.decode()
+  } catch {
+    // 解码兜底失败仍继续 reveal，让后续 onerror/兜底窗负责呈现
+  }
+  void revealPin()
+}
+
+function onImgError() {
+  src.value = ''
+  loadFailed.value = true
+  void revealPin()
+}
+
+/** 拉取本窗口的贴图（pin-shot-shown 事件触发；窗口复用、组件只挂载一次。
+ *  新窗 onMounted 的初取与后端「已定位」事件都会进来：按路径幂等，重复通知同一张图不清 src） */
 async function fetchPin() {
   if (!isTauri()) return
   try {
     const path = await tauriApi.recorderPinTake()
-    // 换图先清旧 src，避免上一张的残影闪现
+    // 新窗构建时 onMounted 初取和 Rust 定位后的 pin-shot-shown 会各通知一次：
+    // 同一路径已在显示/加载中就直接不管，别先清空 src 再设回来
+    if (path === currentPath && src.value && !loadFailed.value) return
+    currentPath = path
+    revealRequested = false
+    // 换图先清旧 src，避免上一张的残影闪现（此刻窗口仍隐藏，新图解码完才 reveal）
     src.value = ''
     loadFailed.value = false
     src.value = convertFileSrc(path)
   } catch {
     loadFailed.value = true
+    void revealPin()
   }
 }
 
@@ -87,7 +125,7 @@ onBeforeUnmount(() => {
     @mouseenter="hovered = true"
     @mouseleave="hovered = false"
   >
-    <img v-if="src" class="ps-img" :src="src" draggable="false" alt="贴图" />
+    <img v-if="src" class="ps-img" :src="src" draggable="false" alt="贴图" @load="onImgLoad" @error="onImgError" />
     <div v-else-if="loadFailed" class="ps-fallback">贴图加载失败</div>
     <button v-show="hovered" class="ps-close" type="button" title="关闭贴图" @click="close">
       <X :size="13" :stroke-width="2.2" />

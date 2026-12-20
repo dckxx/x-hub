@@ -2,8 +2,8 @@
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { marked, Renderer } from 'marked'
 import DOMPurify from 'dompurify'
-import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { Check, ChevronDown, CircleOff, Copy, MessageSquare, PanelRightClose, Plus, Send, Settings2, Square, X, Zap } from '@lucide/vue'
+import { emit as emitTauri, listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { BookmarkPlus, Check, ChevronDown, CircleOff, Copy, MessageSquare, PanelRightClose, Plus, Send, Settings2, Square, X, Zap } from '@lucide/vue'
 import { PLATFORM_ENTRY_NAME, isPlatformModel, isTauri, tauriApi, type AccountStatus, type AgentApprovalAsk, type AppConfig, type ChatMessage, type ChatModelConfig, type ChatSession, type ChatStreamEvent } from '../api/tauri'
 import AppSelect from './AppSelect.vue'
 
@@ -868,6 +868,96 @@ function mdHtml(m: ChatMessage): string {
 // ---- 消息复制钮：默认隐藏、悬停对应消息才浮现；点击复制原文，短暂变主题色对勾 ----
 const copiedMsgId = ref<number | null>(null)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
+
+// ---- 收录为剪藏：单条消息 / 当前整个对话 → 速记内置「剪藏」文件夹 + 「剪藏」标签 ----
+const clippedMsgId = ref<number | null>(null)
+let clippedTimer: ReturnType<typeof setTimeout> | null = null
+const clipSavingId = ref<number | null>(null)
+const clipSavingConversation = ref(false)
+
+/** 取消息正文首行做剪藏标题：剥掉 Markdown 装饰与代码块，避免标题里出现 ### / ** / 反引号 */
+function clipTitleOf(content: string, role: string): string {
+  const plain = content
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, '')
+    .replace(/[`*_~]/g, '')
+  const line = plain
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .find(Boolean)
+  return (line || (role === 'assistant' ? 'AI 回复' : '对话摘录')).slice(0, 60)
+}
+
+/** 把当前对话里可见的问答按时间顺序拼成 Markdown，作为一份剪藏文档 */
+function conversationClipMarkdown(): string {
+  return messages.value
+    .filter((m) => m.role !== 'tool' && !m.tool_calls && m.content.trim())
+    .map((m) => `## ${m.role === 'user' ? '我' : 'AI'}\n\n${m.content.trim()}`)
+    .join('\n\n---\n\n')
+}
+
+/** 写入速记：每次都重新解析内置文件夹/标签（轻量对话窗没有全局 store，直接走命令） */
+async function saveToClip(title: string, content: string): Promise<boolean> {
+  const text = content.trim()
+  if (!text) return false
+  if (!isTauri()) {
+    showToast('仅桌面端支持收录为剪藏')
+    return false
+  }
+  try {
+    const [folders, tags] = await Promise.all([tauriApi.listNoteFolders(), tauriApi.listTags()])
+    let folder =
+      folders.find((f) => f.builtin && f.name === '剪藏') ??
+      folders.find((f) => f.parent_id == null && f.name === '剪藏')
+    if (!folder) folder = await tauriApi.createNoteFolder('剪藏', null)
+    let tag = tags.find((t) => t.builtin && t.name === '剪藏') ?? tags.find((t) => t.name === '剪藏')
+    if (!tag) tag = await tauriApi.createTag('剪藏')
+    const note = await tauriApi.createNoteIn(title || 'AI 对话摘录', text, folder.id, '')
+    await tauriApi.setNoteTags(note.id, [tag.id])
+    await emitTauri('notes-changed')
+    showToast(`已收录到剪藏：${note.title}`)
+    return true
+  } catch (e) {
+    showToast(`收录失败：${String(e)}`)
+    return false
+  }
+}
+
+async function saveMessageClip(m: ChatMessage) {
+  if (!m.content.trim() || clipSavingId.value === m.id) return
+  clipSavingId.value = m.id
+  try {
+    const ok = await saveToClip(clipTitleOf(m.content, m.role), m.content)
+    if (ok) {
+      clippedMsgId.value = m.id
+      if (clippedTimer) clearTimeout(clippedTimer)
+      clippedTimer = setTimeout(() => {
+        clippedMsgId.value = null
+      }, 1500)
+    }
+  } finally {
+    clipSavingId.value = null
+  }
+}
+
+async function saveConversationClip() {
+  if (clipSavingConversation.value) return
+  const markdown = conversationClipMarkdown()
+  if (!markdown) {
+    showToast('当前对话没有可收录的内容')
+    return
+  }
+  clipSavingConversation.value = true
+  try {
+    await saveToClip(currentTitle.value, markdown)
+  } finally {
+    clipSavingConversation.value = false
+  }
+}
+
 async function copyMessage(m: ChatMessage) {
   const text = m.content
   if (!text) return
@@ -1049,6 +1139,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   cancelStreamRender()
+  if (copiedTimer) clearTimeout(copiedTimer)
+  if (clippedTimer) clearTimeout(clippedTimer)
   unlistenModelsChanged?.()
   window.removeEventListener('click', onWindowClick)
   window.removeEventListener('keydown', onWindowKeydown)
@@ -1129,6 +1221,17 @@ defineExpose({
         剩余 {{ creditRemaining }} 积分
       </button>
       <div class="cp-spacer"></div>
+      <button
+        v-if="messages.length"
+        class="cp-hbtn"
+        type="button"
+        title="把当前对话收录为剪藏文档"
+        aria-label="把当前对话收录为剪藏文档"
+        :disabled="clipSavingConversation"
+        @click="saveConversationClip"
+      >
+        <BookmarkPlus :size="15" />
+      </button>
       <!-- 视图形态：新建/切换会话在左栏列表，这里不再放第二个入口 -->
       <button
         v-if="!isView"
@@ -1186,17 +1289,31 @@ defineExpose({
               <div class="bubble-col">
                 <div v-if="m.role === 'assistant'" class="bubble md" v-html="mdHtml(m)"></div>
                 <div v-else class="bubble">{{ m.content }}</div>
-                <button
-                  class="msg-copy"
-                  :class="{ copied: copiedMsgId === m.id }"
-                  type="button"
-                  :title="copiedMsgId === m.id ? '已复制' : '复制内容'"
-                  :aria-label="copiedMsgId === m.id ? '已复制' : '复制这条消息内容'"
-                  @click="copyMessage(m)"
-                >
-                  <Check v-if="copiedMsgId === m.id" :size="12" :stroke-width="2.6" />
-                  <Copy v-else :size="12" :stroke-width="2" />
-                </button>
+                <div class="msg-actions">
+                  <button
+                    class="msg-copy"
+                    :class="{ copied: clippedMsgId === m.id }"
+                    type="button"
+                    :title="clippedMsgId === m.id ? '已收录到剪藏' : '收录为剪藏文档'"
+                    :aria-label="clippedMsgId === m.id ? '已收录到剪藏' : '把这条消息收录为剪藏文档'"
+                    :disabled="clipSavingId === m.id"
+                    @click="saveMessageClip(m)"
+                  >
+                    <Check v-if="clippedMsgId === m.id" :size="12" :stroke-width="2.6" />
+                    <BookmarkPlus v-else :size="12" :stroke-width="2" />
+                  </button>
+                  <button
+                    class="msg-copy"
+                    :class="{ copied: copiedMsgId === m.id }"
+                    type="button"
+                    :title="copiedMsgId === m.id ? '已复制' : '复制内容'"
+                    :aria-label="copiedMsgId === m.id ? '已复制' : '复制这条消息内容'"
+                    @click="copyMessage(m)"
+                  >
+                    <Check v-if="copiedMsgId === m.id" :size="12" :stroke-width="2.6" />
+                    <Copy v-else :size="12" :stroke-width="2" />
+                  </button>
+                </div>
               </div>
             </div>
           </template>
@@ -1859,7 +1976,12 @@ defineExpose({
 .bubble-col .bubble {
   max-width: 100%;
 }
-/* 复制钮：默认隐藏，悬停对应消息行才浮现；点击后短暂变主题色对勾 */
+.msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+/* 复制 / 剪藏钮：默认隐藏，悬停对应消息行才浮现；点后短暂变主题色对勾 */
 .msg-copy {
   display: inline-flex;
   align-items: center;

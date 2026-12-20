@@ -55,7 +55,7 @@ pub fn create(
 
 pub fn get(conn: &Connection, id: i64) -> Result<Resource> {
     conn.query_row(
-        "SELECT id, kind, name, target, category, icon, args, sort_order, last_launched_at, created_at, updated_at, zone_id, description, remark, remark_label FROM resources WHERE id = ?1",
+        "SELECT id, kind, name, target, category, icon, args, sort_order, last_launched_at, created_at, updated_at, zone_id, description, remark, remark_label, is_command FROM resources WHERE id = ?1",
         params![id],
         row_to_resource,
     )
@@ -63,7 +63,7 @@ pub fn get(conn: &Connection, id: i64) -> Result<Resource> {
 
 pub fn list_all(conn: &Connection) -> Result<Vec<Resource>> {
     let mut stmt = conn.prepare(
-        "SELECT id, kind, name, target, category, icon, args, sort_order, last_launched_at, created_at, updated_at, zone_id, description, remark, remark_label FROM resources ORDER BY sort_order ASC, id ASC",
+        "SELECT id, kind, name, target, category, icon, args, sort_order, last_launched_at, created_at, updated_at, zone_id, description, remark, remark_label, is_command FROM resources ORDER BY sort_order ASC, id ASC",
     )?;
     let rows = stmt.query_map([], row_to_resource)?;
     rows.collect()
@@ -267,7 +267,7 @@ pub fn reorder_zoned(conn: &Connection, entries: &[(i64, Option<i64>)]) -> Resul
 pub fn search(conn: &Connection, keyword: &str) -> Result<Vec<Resource>> {
     let pattern = format!("%{}%", keyword);
     let mut stmt = conn.prepare(
-        "SELECT id, kind, name, target, category, icon, args, sort_order, last_launched_at, created_at, updated_at, zone_id, description, remark, remark_label FROM resources WHERE name LIKE ?1 ORDER BY sort_order ASC",
+        "SELECT id, kind, name, target, category, icon, args, sort_order, last_launched_at, created_at, updated_at, zone_id, description, remark, remark_label, is_command FROM resources WHERE name LIKE ?1 ORDER BY sort_order ASC",
     )?;
     let rows = stmt.query_map(params![pattern], row_to_resource)?;
     rows.collect()
@@ -305,7 +305,20 @@ pub fn row_to_resource(row: &rusqlite::Row) -> Result<Resource> {
         // remark_plaintext 按需解密进编辑弹窗，不散进资源列表/搜索结果
         remark: None,
         remark_label: row.get(14)?,
+        // 命令模式（issue #57）：旧库补列前默认 0，映射为 false
+        is_command: row.get(15)?,
     })
+}
+
+/// 仅改写「命令模式」标记（issue #57）：kind / 其它字段与 updated_at 不动，
+/// 让 create_resource / update_resource 的旧写入路径不必为这个可选模式扩签名。
+/// 返回更新后的整行，调用方直接回传前端。
+pub fn set_command(conn: &Connection, id: i64, is_command: bool) -> Result<Resource> {
+    conn.execute(
+        "UPDATE resources SET is_command = ?1 WHERE id = ?2",
+        params![is_command as i64, id],
+    )?;
+    get(conn, id)
 }
 
 /// 备注列原值（DPAPI 密文或旧明文）原样读出：扩展桥「全对象写」透传写回用
@@ -340,6 +353,22 @@ mod tests {
         assert_eq!(r.name, "VS Code");
         assert_eq!(r.kind, ResourceKind::App);
         assert_eq!(r.sort_order, 1);
+    }
+
+    #[test]
+    fn create_marks_command_resource_by_default_false() {
+        let conn = setup();
+        let r = create(&conn, ResourceKind::App, "README", "cmd", Some("常用"), None, Some("/k ipconfig"), None, None, None, None).unwrap();
+        assert!(!r.is_command);
+        // issue #57：命令模式标记读写往返；get / list_all / search 三处 SELECT 列序一致
+        let marked = set_command(&conn, r.id, true).unwrap();
+        assert!(marked.is_command);
+        assert!(get(&conn, r.id).unwrap().is_command);
+        assert!(list_all(&conn).unwrap().iter().any(|x| x.id == r.id && x.is_command));
+        assert!(search(&conn, "READ").unwrap().iter().any(|x| x.id == r.id && x.is_command));
+        let cleared = set_command(&conn, r.id, false).unwrap();
+        assert!(!cleared.is_command);
+        assert!(!get(&conn, r.id).unwrap().is_command);
     }
 
     #[test]

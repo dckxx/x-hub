@@ -1228,6 +1228,7 @@ pub fn run() {
             sync::commands::sync_revoke_device,
             sync::commands::sync_disable,
             sync::commands::sync_change_passphrase,
+            sync::commands::sync_rebuild_from_local,
             commands::list_resources,
             commands::create_resource,
             commands::update_resource,

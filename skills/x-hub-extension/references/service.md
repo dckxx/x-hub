@@ -33,8 +33,8 @@ server.listen(port, '127.0.0.1', () => console.log('listening', server.address()
 
 宿主会把 AI 助手的调用转发到本扩展的固定端点 `POST /xhub/agent-tool`：
 body 为 `{"tool": "<工具名>", "args": {...}}`，请求头 `X-XHub-Ext-Id` 是本扩展 id（日志溯源用）。
-**2xx 响应体（任意 JSON）就是工具结果**，会原文交给模型；失败返回非 2xx，把原因写进 body 的
-`error` 或 `message` 字段。响应体上限 256 KB，大清单在工具内分页/截断。
+**2xx 响应体（任意 JSON）就是工具结果**，会交给模型（超过约 2000 字的部分被截断，见 `manifest.md` 的约定）；失败返回非 2xx，把原因写进 body 的
+`error` 或 `message` 字段。响应体上限 256 KB、单次调用超时 20 秒，大清单在工具内分页/截断。
 
 ```js
 // 挂在 createServer 的回调里，与业务路由并列

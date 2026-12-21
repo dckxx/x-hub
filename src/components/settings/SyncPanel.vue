@@ -7,16 +7,19 @@
 import { computed, inject, onBeforeUnmount, onMounted, ref } from 'vue';
 import QRCode from 'qrcode';
 import {
+  KeyRound,
   Lock,
   Monitor,
   RefreshCw,
   Smartphone,
   QrCode as QrCodeIcon,
+  TriangleAlert,
   X,
 } from '@lucide/vue';
 import { isTauri, tauriApi } from '../../api/tauri';
 import type { SyncDeviceInfo, SyncStatus } from '../../api/tauri';
 import { useStore } from '../../stores/workbench';
+import { useFocusTrap } from '../../composables/useFocusTrap';
 
 const store = useStore();
 const showToast = inject<(msg: string) => void>('showToast', () => {});
@@ -59,17 +62,21 @@ const strengthHint = computed(() => {
 
 async function enable() {
   if (!isTauri() || enabling.value) return;
-  if (passphrase.value.trim().length < 8) {
+  // 口令口径 = 去掉首尾空白后的值：长度校验、两次比对、派生密钥三者必须用同一个字符串。
+  // 后端拿什么就按什么派生，若把带首尾空格的原值传过去，本机钥匙就和手机端手输同一口令
+  // 派生出的对不上（password 框里根本看不出多了个空格）。
+  const pw = passphrase.value.trim();
+  if (pw.length < 8) {
     showToast('口令至少 8 位');
     return;
   }
-  if (passphrase.value !== passphrase2.value) {
+  if (pw !== passphrase2.value.trim()) {
     showToast('两次输入的口令不一致');
     return;
   }
   enabling.value = true;
   try {
-    await tauriApi.syncEnable(passphrase.value);
+    await tauriApi.syncEnable(pw);
     passphrase.value = '';
     passphrase2.value = '';
     showEnable.value = false;
@@ -173,21 +180,24 @@ function cancelRotate() {
 }
 
 async function changePassphrase() {
-  if (rotating.value) return
-  const pw = newPassphrase.value.trim()
+  if (rotating.value) return;
+  // 校验、两次比对、派生密钥用同一个 trim 后的值（原因见 enable()）
+  const pw = newPassphrase.value.trim();
   if (pw.length < 8) {
-    showToast('新口令至少 8 位')
-    return
+    showToast('新口令至少 8 位');
+    return;
   }
-  if (newPassphrase.value !== newPassphrase2.value) {
-    showToast('两次输入的新口令不一致')
-    return
+  if (pw !== newPassphrase2.value.trim()) {
+    showToast('两次输入的新口令不一致');
+    return;
   }
-  rotating.value = true
+  rotating.value = true;
   try {
-    const r = await tauriApi.syncChangePassphrase(newPassphrase.value)
+    const r = await tauriApi.syncChangePassphrase(pw);
+    // 图片数只在真有时才提（空空间换口令不该出现「图片 0 张」的噪音）
+    const imgNote = r.assetsReencrypted > 0 ? `、图片 ${r.assetsReencrypted} 张` : '';
     showToast(
-      `口令已更换（密钥版本 ${r.keyVersion}，重加密 ${r.reencrypted} 条）——` +
+      `口令已更换（密钥版本 ${r.keyVersion}，重加密 ${r.reencrypted} 条${imgNote}）——` +
         '其它设备需要重新输入新口令才能继续同步',
     )
     cancelRotate()
@@ -197,6 +207,78 @@ async function changePassphrase() {
     showToast(`换口令失败：${String(e)}`)
   } finally {
     rotating.value = false
+  }
+}
+
+// ---- 重建云端（删旧空间 → 建新空间 → 本机全量重推）----
+// 兜底能力：云端存在本机解不开的记录时，拉取永远失败，而这些行本机没有 uid 也没有墓碑，
+// 全量重推覆盖不掉——只有清空云端重建才能消灭。不可逆，所以走弹窗 + 两遍口令确认。
+const rebuildOpen = ref(false)
+const rebuilding = ref(false)
+const rebuildPw = ref('')
+const rebuildPw2 = ref('')
+const rebuildStage = ref('')
+// 焦点陷阱：与其它弹窗同一口径（Tab 循环留在弹窗内、打开即聚焦口令框、关闭归还焦点）。
+// useFocusTrap 只管 Tab，Esc 关闭要自己监听；重建中不可关，走 cancelRebuild 同一道守卫。
+const rebuildCardRef = ref<HTMLElement | null>(null)
+const rebuildPwRef = ref<HTMLElement | null>(null)
+useFocusTrap(rebuildOpen, rebuildCardRef, rebuildPwRef)
+
+function onRebuildKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && rebuildOpen.value) cancelRebuild()
+}
+
+function cancelRebuild() {
+  if (rebuilding.value) return
+  rebuildOpen.value = false
+  rebuildPw.value = ''
+  rebuildPw2.value = ''
+}
+
+async function confirmRebuild() {
+  if (rebuilding.value) return
+  // 口令口径与 enable()/changePassphrase() 一致：trim 后的值参与校验、比对、派生
+  const pw = rebuildPw.value.trim()
+  if (pw.length < 8) {
+    showToast('口令至少 8 位')
+    return
+  }
+  if (pw !== rebuildPw2.value.trim()) {
+    showToast('两次输入的口令不一致')
+    return
+  }
+  rebuilding.value = true
+  rebuildStage.value = '正在拉取其它设备的最新改动…'
+  try {
+    // 先尽力拉一轮：把其它设备已推上来、本机还不知道的改动先收下来。
+    // 失败不阻断——云端有解不开的记录时拉取本就会卡住，而那正是要重建的原因。
+    await tauriApi.syncNow().catch(() => {})
+    rebuildStage.value = '正在删除旧空间并重建…'
+    const r = await tauriApi.syncRebuildFromLocal(pw)
+    const s = r.sync
+    // 首轮按批循环有上限：没推完的留在 outbox，由下一轮「立即同步」/自动同步接着推，不丢数据
+    const rejected = s.rejected ?? 0
+    const allPushed = s.pushed >= r.marked && s.failed === 0 && rejected === 0
+    const parts = [
+      allPushed
+        ? `云端已重建：本机 ${r.marked} 条已重新加密上传`
+        : `云端已重建：首轮上传 ${s.pushed}/${r.marked} 条`,
+    ]
+    if (!allPushed && s.failed > 0) parts.push('其余点「立即同步」继续上传')
+    if (rejected > 0) parts.push(`${rejected} 条因体积超限未能上传（不会自动重试）`)
+    // 这句话必须说：不重新配对的手机会一直报错，用户不知道为什么
+    parts.push('手机需重新扫码配对，并输入刚才设置的口令')
+    showToast(parts.join('；'))
+    rebuildOpen.value = false
+    rebuildPw.value = ''
+    rebuildPw2.value = ''
+    await loadStatus()
+  } catch (e) {
+    showToast(`重建失败：${String(e)}`)
+    // 失败后端可能已把本机重置为「未开启」，刷新状态让界面如实反映
+    await loadStatus()
+  } finally {
+    rebuilding.value = false
   }
 }
 
@@ -352,11 +434,13 @@ function fmtLastSync(): string {
 
 onMounted(() => {
   void loadStatus();
+  window.addEventListener('keydown', onRebuildKeydown);
 });
 
 onBeforeUnmount(() => {
   // 二维码是一次性凭据：离开面板就收掉，不留拍照窗口
   void stopPairingUi();
+  window.removeEventListener('keydown', onRebuildKeydown);
   if (confirmOffTimer) clearTimeout(confirmOffTimer);
   if (revokeTimer) clearTimeout(revokeTimer);
 });
@@ -511,16 +595,18 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- 换口令：默认收起，避免误触。展开后是「新口令 + 确认」两栏，
-           与首次设置口令同一套校验（≥8 位、两次一致）。 -->
+      <!-- 换口令：默认收起，避免误触。入口是居中的实心按钮——纯文字没人知道能点。
+           展开后是「新口令 + 确认」两栏，与首次设置口令同一套校验（≥8 位、两次一致）。
+           「确认更换」只在重加密期间禁用：校验不通过时照样可点、由 toast 说明原因——
+           用 disabled 挡校验 = 点了没有任何反应（裸按钮又看不出 disabled，用户只觉得坏了）。 -->
       <div class="sync-rotate">
         <button
           v-if="!rotateOpen"
-          class="sync-link-btn"
+          class="pill-btn sync-rotate-open"
           type="button"
-          :disabled="rotating"
           @click="rotateOpen = true"
         >
+          <KeyRound :size="14" :stroke-width="2" />
           更换同步口令
         </button>
         <div v-else class="sync-enable">
@@ -536,6 +622,7 @@ onBeforeUnmount(() => {
               autocomplete="new-password"
               placeholder="新同步口令（至少 8 位）"
               :disabled="rotating"
+              @keydown.enter="changePassphrase"
             />
           </div>
           <div class="sync-field">
@@ -546,23 +633,104 @@ onBeforeUnmount(() => {
               autocomplete="new-password"
               placeholder="再输一次确认"
               :disabled="rotating"
+              @keydown.enter="changePassphrase"
             />
           </div>
           <div class="sync-actions">
-            <button
-              class="btn btn-primary"
-              type="button"
-              :disabled="rotating || newPassphrase.trim().length < 8 || newPassphrase !== newPassphrase2"
-              @click="changePassphrase"
-            >
-              {{ rotating ? '正在重加密…' : '确认更换' }}
-            </button>
-            <button class="btn" type="button" :disabled="rotating" @click="cancelRotate">
+            <button class="ghost-btn" type="button" :disabled="rotating" @click="cancelRotate">
               取消
+            </button>
+            <button class="pill-btn" type="button" :disabled="rotating" @click="changePassphrase">
+              {{ rotating ? '正在重加密…' : '确认更换' }}
             </button>
           </div>
         </div>
       </div>
+
+      <!-- 重建云端：危险兜底，入口比「更换同步口令」低一级（描边红字），别和日常操作抢眼 -->
+      <div class="sync-rotate">
+        <button
+          class="ghost-btn data-btn danger sync-rebuild-open"
+          type="button"
+          :disabled="rebuilding"
+          @click="rebuildOpen = true"
+        >
+          <TriangleAlert :size="14" :stroke-width="2" />
+          用本机数据重建云端
+        </button>
+      </div>
+
+      <Teleport to="body">
+        <Transition name="mask">
+          <div
+            v-if="rebuildOpen"
+            class="modal-mask"
+            role="presentation"
+            @click.self="cancelRebuild"
+          >
+            <div
+              ref="rebuildCardRef"
+              class="modal-card sync-rebuild-card"
+              role="dialog"
+              aria-modal="true"
+              aria-label="用本机数据重建云端"
+            >
+              <h3 class="sr-title">
+                <TriangleAlert :size="16" :stroke-width="2" class="sr-warn-icon" aria-hidden="true" />
+                用本机数据重建云端
+              </h3>
+              <p class="sr-desc">
+                会<strong>删除云端全部数据</strong>，再用本机的速记、待办、提示词、书签重新加密上传。
+                适用于云端存在本机解不开的记录、拉取一直失败的情况。
+              </p>
+              <ul class="sr-warn-list">
+                <li>旧云端的密文与图片会被清空，<strong>不可恢复</strong></li>
+                <li>其它设备需要<strong>重新扫码配对</strong>，并输入下面设置的口令</li>
+                <li>其它设备尚未同步到本机的改动会丢失（确认时会先尽力拉取一轮）</li>
+              </ul>
+              <div class="sync-field">
+                <input
+                  ref="rebuildPwRef"
+                  v-model="rebuildPw"
+                  class="sync-input"
+                  type="password"
+                  autocomplete="new-password"
+                  placeholder="重建后的同步口令（至少 8 位）"
+                  :disabled="rebuilding"
+                />
+              </div>
+              <div class="sync-field">
+                <input
+                  v-model="rebuildPw2"
+                  class="sync-input"
+                  type="password"
+                  autocomplete="new-password"
+                  placeholder="再输一次确认"
+                  :disabled="rebuilding"
+                  @keydown.enter="confirmRebuild"
+                />
+              </div>
+              <p v-if="rebuilding" class="sr-stage" role="status">
+                <RefreshCw :size="12" :stroke-width="2" class="spinning" aria-hidden="true" />
+                {{ rebuildStage }}
+              </p>
+              <footer class="sr-footer">
+                <button class="ghost-btn" type="button" :disabled="rebuilding" @click="cancelRebuild">
+                  取消
+                </button>
+                <button
+                  class="pill-btn sr-confirm"
+                  type="button"
+                  :disabled="rebuilding"
+                  @click="confirmRebuild"
+                >
+                  {{ rebuilding ? '重建中…' : '删除并重建' }}
+                </button>
+              </footer>
+            </div>
+          </div>
+        </Transition>
+      </Teleport>
 
       <p class="settings-foot sync-foot">
         <Lock :size="12" :stroke-width="2" class="settings-lock" aria-hidden="true" />
@@ -620,6 +788,92 @@ onBeforeUnmount(() => {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 4px;
+}
+
+/* 换口令入口：这一块唯一的操作，居中放实心按钮；展开态的面板要撑满整行，别被 flex 压成内容宽 */
+.sync-rotate {
+  display: flex;
+  justify-content: center;
+}
+.sync-rotate > .sync-enable {
+  width: 100%;
+}
+.sync-rotate-open {
+  margin: 6px 0 10px;
+  padding: 8px 22px;
+}
+/* 重建入口紧挨在换口令按钮下面，上方间距由 .sync-rotate-open 的下边距负责 */
+.sync-rebuild-open {
+  margin: 0 0 10px;
+}
+
+/* 重建确认弹窗：Teleport 到 body，不在 .settings-view 子树里，只能靠 scoped 命中 */
+.sync-rebuild-card {
+  width: 480px;
+  max-width: calc(100vw - 48px);
+}
+.sr-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--text-1);
+}
+.sr-warn-icon {
+  flex: none;
+  color: var(--c-red);
+}
+.sr-desc {
+  margin: 0 0 10px;
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+.sr-warn-list {
+  margin: 0 0 14px;
+  padding: 10px 12px 10px 30px;
+  font-size: 0.75rem;
+  line-height: 1.7;
+  color: var(--c-red-ink);
+  background: var(--c-red-soft);
+  border-radius: var(--radius-md);
+}
+.sr-warn-list strong {
+  font-weight: 700;
+}
+.sr-stage {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 10px;
+  font-size: 0.75rem;
+  color: var(--text-3);
+}
+.sr-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+/* 确认按钮用警示色：这是整个面板里唯一不可逆的操作 */
+.sr-confirm {
+  background: var(--c-red);
+}
+.sr-confirm:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--c-red) 85%, #000);
+}
+
+/* 弹窗遮罩过渡 */
+.mask-enter-active,
+.mask-leave-active {
+  transition: opacity 0.18s ease-out;
+}
+.mask-enter-from,
+.mask-leave-to {
+  opacity: 0;
 }
 
 /* 二维码卡片 */

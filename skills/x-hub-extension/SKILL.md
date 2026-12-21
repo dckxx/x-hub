@@ -23,7 +23,7 @@ description: "Generate an x-hub extension (扩展 / 插件): manifest.json + ent
 | `references/bridge-api.md` | 要用宿主数据 / 存储 / 配置 / 事件 / 导出文件时——**先确认 API 是否存在、要什么权限** |
 | `references/theming.md` | **写任何 CSS 之前**——变量表、壁纸态、双声明 fallback |
 | `references/surfaces.md` | 定形态、或写 `module` 多形态入口时 |
-| `references/service.md` | 扩展带 Node 后端时；要在 manifest 里声明 `agent.tools` 给内置 AI 助手调用时也读这里的「AI 工具端点」节 |
+| `references/service.md` | 扩展带 Node 后端时；**让 AI 助手能查本扩展数据时（Step 2）必读**这里的「AI 工具端点」节 |
 | `references/convert-html.md` | 改造现成网页时——去 CDN / 主题映射 / 存储迁移 |
 | `references/debug-deploy.md` | 代码写完要跑起来、报交付清单、用户提到发布上架时 |
 | `references/pitfalls.md` | 写代码前扫一眼、交付前逐条对一遍（24 条实机踩坑） |
@@ -113,6 +113,19 @@ skill 的使用者手里通常只有**装好的 x-hub 应用** + 这个 skill �
 > 数据是自动抓取，还是你手动贴进来？
 > A. 自动抓取（推荐/或按需）——需要 service 后端，第一次用要等宿主准备 Node 运行时
 > B. 手动粘贴——纯前端，零依赖，装上就能用
+
+**运行时是 `service` 时，顺带定一件事：要不要让内置 AI 助手能查这个扩展的数据**（manifest `agent.tools`，仅 service 扩展可声明）。定了它，才知道 manifest 与后端要不要各多写一块。**能推断就别问，改成一句声明**：
+
+- 扩展存了用户的记录、清单、历史（记账 / 笔记 / 进度 / 统计）→ 按**要**：`我会让 AI 助手能直接查询这些数据。`
+- 纯工具型、没什么可查的（翻译 / 格式化 / 换算）→ 按**不要**：`这个扩展没什么可查的数据，不声明 AI 工具。`
+
+**拿不准才问**（资讯 / 行情这类有内容但不是用户数据的），**且不单独占一轮**——并入同一轮的清单（上面问了运行时就并进这一轮；运行时是推断出来的就并进 Step 3 的追问清单）：
+
+> 要不要让 x-hub 内置的 AI 助手能查这个扩展的数据？
+> A. 要（存了用户数据时推荐）——在 AI 助手里直接问它就能查，不用先打开扩展
+> B. 不要——数据只在扩展页面里看
+
+定了「要」，动手前读 `references/manifest.md`「AI 助手工具」与 `service.md`「AI 工具端点」。**AI 工具跑在后端**：后端没有桥，拿不到页面经 `xhub.storage` 存的数据——要让 AI 查得到，这份数据得由后端自己管（扩展目录的 `.data/`，页面经 `service.request` 读写）或来自外部源；数据只在 `xhub.storage` 里、又不想挪的，如实告诉用户「这部分 AI 查不到」，别硬做。
 
 ### Step 3 · 形态：**多选，一次问完**
 
@@ -208,6 +221,7 @@ skill 的使用者手里通常只有**装好的 x-hub 应用** + 这个 skill �
 7. 脚本直接调 `window.xhub.*`，**不要 import 任何 xhub 包**（桥由宿主注入）。
 8. **不要引用任何 CDN**。
 9. **代码里用到的每一项权限都要写进 `manifest.permissions`**——发布预检会静态扫源码对账，用到了没声明直接是 error 挡住发布；声明了没用到的会 warn。清单见 `references/debug-deploy.md` 的「平台关卡会查什么」。
+10. **service 模板预置了 AI 工具的占位，不要原样交付**（`manifest.service.json` 的 `agent` 段、`service.index.js` 的 `/xhub/agent-tool` 端点与 `get_info`）：按 Step 2 的决策处理——选了要，把 `get_info` 换成真实的数据查询，manifest 每声明一个工具、后端就有一个同名 handler，`level` 按真实影响标；选了不要，两处整段删掉。
 
 ### Step 6 · 校验 + 交给用户真机跑
 
@@ -224,6 +238,7 @@ skill 的使用者手里通常只有**装好的 x-hub 应用** + 这个 skill �
 - 生成的目录与文件清单；
 - **运行时与形态的选择理由**（一句一条，让用户能反驳）；
 - **声明的权限及用途**；
+- **给 AI 助手暴露的工具及档位**：`agent.tools` 每个工具一句话用途 + `read` / `write` / `dangerous`；没暴露就写明「未声明 AI 工具」。用户可在 扩展中心 → 该扩展的设置弹窗「AI 助手」区块核对或单独关掉；
 - 上面那段真机调试指引；
 - **明确说清哪些是占位**：自己编的名字 / 图标 / 示例数据，让用户知道去哪改（**例外**：Step 3 已确认的模块标题与形态名不是占位，要照原话写进 `manifest.name` / `moduleVariants[].name`）；
 - 若用户想上架：先要有发布者身份（设置 →「账号」登录 → 兑换邀请码 → 申请开发者 → 过审），再走扩展中心「**发布**」按钮（机器关卡 + 人工审核），并提醒准备 1~3 张截图。

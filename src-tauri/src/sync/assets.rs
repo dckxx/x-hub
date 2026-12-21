@@ -70,8 +70,9 @@ fn images_dir() -> PathBuf {
     crate::paths::data_root().join("notes").join("images")
 }
 
-/// 读一张待上传的图片字节；文件不存在（已被手动清理）返回 None，不算错误
-fn read_asset_bytes(id: &str) -> Option<Vec<u8>> {
+/// 读一张待上传的图片字节；文件不存在（已被手动清理）返回 None，不算错误。
+/// 换口令的资产重加密（commands::sync_change_passphrase）也走这里取原图。
+pub fn read_asset_bytes(id: &str) -> Option<Vec<u8>> {
     if !is_asset_id(id) {
         return None;
     }

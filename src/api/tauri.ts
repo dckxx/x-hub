@@ -2227,11 +2227,19 @@ export const tauriApi = {
   syncPairingCancel: (pairingId: string) => invoke<void>('sync_pairing_cancel', { pairingId }),
   /** 一次完整同步轮（pull → push）；应用过远端数据则后端广播 sync-applied */
   syncNow: () => invoke<SyncNowResult>('sync_now'),
-  /** 更换同步口令：全量解密 → 新钥匙重加密 → repush → 换服务端 salt。
+  /** 更换同步口令：全量解密 → 新钥匙重加密（记录 + 图片资产）→ repush → 换服务端 salt。
    *  失败时后端保证空间未被改动（不会留下新旧钥匙混存的状态）。 */
   syncChangePassphrase: (newPassphrase: string) =>
-    invoke<{ keyVersion: number; reencrypted: number; total: number }>('sync_change_passphrase', {
-      newPassphrase,
+    invoke<{ keyVersion: number; reencrypted: number; total: number; assetsReencrypted: number }>(
+      'sync_change_passphrase',
+      { newPassphrase },
+    ),
+  /** 用本机数据重建云端：删旧空间 → 建新空间（新盐）→ 本地重置 → 首推全量。
+   *  ⚠️ 不可逆：旧空间密文与图片全删、其它设备需重新扫码、它们未同步到本机的改动会丢失。
+   *  调用前必须让用户二次确认并输入重建后的口令（≥8 位，两遍）。marked = 本次标脏待推的本机行数。 */
+  syncRebuildFromLocal: (passphrase: string) =>
+    invoke<{ spaceId: string; marked: number; sync: SyncNowResult }>('sync_rebuild_from_local', {
+      passphrase,
     }),
   /** 设备列表（本空间的活跃设备）；limits = 生效的绑定上限（后台可按账号调整，旧服务端无此字段） */
   syncDeviceList: () => invoke<{ devices: SyncDeviceInfo[]; limits?: { desktop: number; mini: number } }>('sync_device_list'),

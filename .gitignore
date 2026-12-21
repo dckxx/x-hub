@@ -70,3 +70,6 @@ browse/
 # 扩展解包诊断临时目录（本地调试产物，不入库）
 .tmp-extdiag/
 dist-test/
+
+# DSH 生图工具落盘的生成图（本地产物，不入库）
+dsh-image-gen/

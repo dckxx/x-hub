@@ -146,6 +146,19 @@ pub fn mark_all_dirty_if_first_push(conn: &Connection) -> rusqlite::Result<usize
     Ok(total)
 }
 
+/// 重建云端（删旧空间 → 建新空间）之前的本地重置：清空 outbox 与墓碑、删掉「首推已标脏」
+/// 标记，再把当前全部可同步行重新标脏，让首推把本机数据整份推上空白的云端。
+///
+/// 墓碑必须清：它们记的是「在**旧**空间里删掉的 uid」，新空间里根本没有这些记录，
+/// 推上去只是多余上传；旧空间的删除历史对新空间没有任何意义。
+/// `sync_uid` 列**保留**：ULID 与空间无关，沿用即可。
+pub fn reset_for_full_repush(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute("DELETE FROM sync_outbox", [])?;
+    conn.execute("DELETE FROM sync_tombstones", [])?;
+    repo::meta_del(conn, META_INITIAL_PUSHED)?;
+    mark_all_dirty_if_first_push(conn)
+}
+
 // ---------------- 推送批次构建 ----------------
 
 /// 推送批次：`items` 与 `consumed` **逐条对齐**（下标必须一一对应，调用方按 results
@@ -591,6 +604,40 @@ mod tests {
             assert_eq!(v["kind"], item["entity"]);
             assert!(v["fields"].is_object(), "载荷必须是业务字段对象");
         }
+    }
+
+    /// 重建云端前的本地重置：outbox 与墓碑清空、「首推已标脏」标记摘掉、当前全部可同步行
+    /// 重新标脏，且重建后的批次必须能整批构建（锁住「不漏行、不带旧墓碑」两条口径）。
+    #[test]
+    fn reset_for_full_repush_clears_outbox_tombstones_and_remarks_all() {
+        let conn = db::init_in_memory().unwrap();
+        crate::repo::todo::create(&conn, "旧待办", None, None).unwrap();
+        crate::repo::note::create(&conn, "旧笔记").unwrap();
+        assert_eq!(mark_all_dirty_if_first_push(&conn).unwrap(), 2);
+        // 模拟「首推早已推完」：outbox 清空；再留一条旧空间里的删除墓碑
+        conn.execute("DELETE FROM sync_outbox", []).unwrap();
+        crate::sync::repo::tombstone_add(&conn, "todo", "01OLDSPACEUID", now_ms()).unwrap();
+        // 重建前本地新增的一行（从未标脏）
+        crate::repo::snippet::create(&conn, "新提示词", "内容", &[]).unwrap();
+        conn.execute("DELETE FROM sync_outbox WHERE entity = 'prompt'", []).unwrap();
+
+        let marked = reset_for_full_repush(&conn).unwrap();
+        assert_eq!(marked, 3, "当前全部可同步行（待办/笔记/提示词）都要重新标脏");
+
+        let outbox: i64 = conn.query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(outbox, 3, "outbox 里只能有重新标脏的行，不能夹带旧的");
+        let tombstones: i64 = conn.query_row("SELECT COUNT(*) FROM sync_tombstones", [], |r| r.get(0)).unwrap();
+        assert_eq!(tombstones, 0, "旧空间的墓碑对新空间无意义，必须清掉");
+        assert_eq!(
+            crate::sync::repo::meta_get(&conn, META_INITIAL_PUSHED).unwrap().as_deref(),
+            Some("1"),
+            "重置后「首推已标脏」标记要重新立起来，否则下次首推会再标一遍"
+        );
+
+        let key = keys();
+        let batch = build_push_items(&conn, &key, 10, PUSH_BATCH_BYTES).unwrap();
+        assert_eq!(batch.items.len(), 3, "三行全部可构建，不带墓碑条目");
+        assert!(batch.items.iter().all(|i| i["deleted_at"].is_null()), "重建首推不应有任何删除条目");
     }
 
     #[test]

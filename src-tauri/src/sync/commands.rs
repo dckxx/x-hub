@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::DbState;
-use crate::sync::{api, crypto, engine, pairing, repo};
+use crate::sync::{api, assets, crypto, engine, pairing, repo};
 
 fn lock<'a>(state: &'a State<'_, DbState>) -> Result<std::sync::MutexGuard<'a, rusqlite::Connection>, String> {
     state.0.lock().map_err(|e| format!("数据库锁不可用: {e}"))
@@ -835,6 +835,92 @@ pub async fn sync_change_passphrase(
         tokio::task::yield_now().await;
     }
 
+    // ---- 图片资产重加密（必须在换盐之前；服务端同一道门控也查 sync_assets）----
+    //
+    // 资产钥匙从 record_key 再派生一层（crypto::derive_asset_key），换盐后旧 record_key
+    // 再也算不出来 → 旧密文永久解不开。桌面端是唯一同时握有新旧钥匙的一方，必须在这里
+    // 用旧钥匙解开、新钥匙重封——与上面的记录 repush 完全对称。
+    // 服务端门控（routes.ts /passphrase）：`sync_assets.key_version < 目标版本` 的行数必须为 0，
+    // 此前端到端只 repush 记录、从不碰图片，空间里只要有一张图换口令就必然 409。
+    //
+    // 取原图：本地有就直接用；本地没有（其它设备推的图）从云端下载旧密文用旧钥匙解开。
+    // 不依赖「本机有没有那张图」——换口令必须覆盖云端**全部**资产，理由同记录。
+    let remote_assets = assets::remote_asset_ids(&device_token, &device_id)
+        .await
+        .map_err(|e| auth_error(&state, e))?;
+    let stale_assets: Vec<(String, i64)> = remote_assets
+        .iter()
+        .filter(|(_, kv)| **kv < new_key_version)
+        .map(|(id, kv)| (id.clone(), *kv))
+        .collect();
+    let mut assets_done = 0usize;
+    let mut assets_undecryptable = 0usize;
+    let mut assets_failed = 0usize;
+    if !stale_assets.is_empty() {
+        let old_asset_key = crypto::derive_asset_key(&old_key, &space_id);
+        let new_asset_key = crypto::derive_asset_key(&new_record_key, &space_id);
+        for (id, kv) in &stale_assets {
+            let bytes = match assets::read_asset_bytes(id) {
+                Some(b) => b,
+                None => {
+                    // 比当前钥匙更老的版本（历史遗留）：old_asset_key 解不开，更早的钥匙也没了。
+                    // 这类密文在当前口令下本就是死数据，换口令处理不了——留给「重建云端」。
+                    if *kv != old_key_version {
+                        assets_undecryptable += 1;
+                        log::warn!("[云同步] 换口令：图片 {id} 是 key_version {kv} 的历史密文，当前钥匙解不开");
+                        continue;
+                    }
+                    // download_asset 会顺手把图落到本地 images 目录——期望的副作用，本机从此也有这张图
+                    match assets::download_asset(&device_token, &device_id, &old_asset_key, &space_id, id).await {
+                        Ok(Some(_)) => match assets::read_asset_bytes(id) {
+                            Some(b) => b,
+                            None => {
+                                assets_failed += 1;
+                                continue;
+                            }
+                        },
+                        Ok(None) => {
+                            assets_failed += 1;
+                            log::warn!("[云同步] 换口令：图片 {id} 云端已不存在，无法重加密");
+                            continue;
+                        }
+                        Err(e) => {
+                            assets_failed += 1;
+                            log::warn!("[云同步] 换口令：图片 {id} 下载/解密失败: {e}");
+                            continue;
+                        }
+                    }
+                }
+            };
+            match assets::upload_asset(&device_token, &device_id, &new_asset_key, &space_id, new_key_version, id, &bytes)
+                .await
+            {
+                Ok(_) => assets_done += 1,
+                Err(e) => {
+                    assets_failed += 1;
+                    log::warn!("[云同步] 换口令：图片 {id} 重加密上传失败: {e}");
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    if assets_undecryptable > 0 {
+        return Err(format!(
+            "有 {assets_undecryptable} 张图片是更早口令留下的、当前口令也解不开的密文，换口令无法处理（空间未被改动）。\
+             请改用「用本机数据重建云端」"
+        ));
+    }
+    if assets_failed > 0 {
+        // ⚠️ 重试必须用**同一个**新口令：已搬完的图片是用「本次新口令派生的 asset_key」封的、
+        // key_version 已是 new_key_version；重试时若换了口令，stale 过滤（kv < new_key_version）
+        // 会跳过它们、不重封——换盐后那批钥匙再也算不出来，图片永久解不开。文案必须说清。
+        return Err(format!(
+            "有 {assets_failed} 张图片重加密失败（网络或服务端拒绝），换口令已中止（盐未更换）。\
+             再点一次「确认更换」会跳过已完成的、只补剩余的，但必须输入与本次相同的新口令——\
+             已完成的图片是用本次新口令封的，换个口令它们在换盐后会永远解不开"
+        ));
+    }
+
     // ---- 换服务端的盐与 key_version（这一步一旦成功就不可逆）----
     // 注意是 POST（服务端 `sync.post("/sync/spaces/:id/passphrase")`），不是 PUT。
     api::owner_post(
@@ -866,13 +952,178 @@ pub async fn sync_change_passphrase(
     }
 
     log::info!(
-        "[云同步] 换口令完成: space={space_id} key_version {old_key_version} → {new_key_version}，重加密 {resent} 条"
+        "[云同步] 换口令完成: space={space_id} key_version {old_key_version} → {new_key_version}，重加密记录 {resent} 条、图片 {assets_done} 张"
     );
     let _ = app.emit("sync-passphrase-changed", json!({ "keyVersion": new_key_version }));
     Ok(json!({
         "keyVersion": new_key_version,
         "reencrypted": resent,
         "total": items.len(),
+        "assetsReencrypted": assets_done,
+    }))
+}
+
+/// 删旧空间**之后**的失败路径统一收口：此时本机 meta 还指着已不存在的旧空间、钥匙串里
+/// 是旧钥匙，留着就是一个「界面显示已开启、一同步就 404」的坏状态。统一清掉本机绑定，
+/// 让界面回到「未开启」，用户只需重新开启并输入口令（本地业务数据完全不受影响）。
+fn rebuild_failed(state: &State<'_, DbState>, reason: String) -> String {
+    crypto::clear_local_keys();
+    match lock(state) {
+        Ok(conn) => {
+            // 清理集合与 sync_disable 对齐（那边每条的「为什么」在这里同样成立）：
+            // 旧空间已删，用户随后 enable 的是**另一个**新空间——残留 pull_seq 会让新空间
+            // 从旧游标开始拉、漏掉其它设备随后推上来的记录；残留 initial_pushed 会让
+            // mark_all_dirty_if_first_push 直接返回 0；outbox 承载的是推给旧空间的意图。
+            let _ = repo::meta_del(&conn, engine::META_SPACE);
+            let _ = repo::meta_del(&conn, engine::META_DEVICE);
+            let _ = repo::meta_del(&conn, engine::META_PULL_SEQ);
+            let _ = repo::meta_del(&conn, engine::META_INITIAL_PUSHED);
+            let _ = conn.execute("DELETE FROM sync_outbox", []);
+        }
+        Err(e) => log::warn!("[云同步] 重建失败后清理本机绑定也失败: {e}"),
+    }
+    format!("{reason}。本机同步已重置为未开启，请重新开启云同步并输入同一口令（本地数据不受影响）")
+}
+
+/// 用本机数据重建云端：删旧空间 → 建新空间（新盐）→ 本地重置 → 首推全量。
+///
+/// 适用场景：云端存在本机**解不开**的记录（更早的 key_version / 钥匙不一致过），拉取永远
+/// failed，而这些行本机既没有 uid 也没有墓碑，**全量重推覆盖不掉**——只有清空云端才能消灭。
+///
+/// ⚠️ 不可逆，调用方必须让用户二次确认并说清三件事：
+/// 1. 旧空间连同全部密文与图片被删除；
+/// 2. 其它设备的绑定随之失效，手机需要重新扫码配对（并输入本次的口令）；
+/// 3. 其它设备尚未同步到本机的改动会丢失（调用方应先跑一轮 sync 尽量拉全）。
+///
+/// 口令 = 重建后的同步口令。新空间用新盐，`record_key`/`recovery_prf` 以 space_id 作 HKDF salt，
+/// 钥匙串里的旧钥匙不能复用，必须由口令重新派生——这也是本命令要口令的唯一原因，
+/// 并刻意**不**校验它与旧口令一致：旧空间可能整份都是解不开的垃圾，无从校验；
+/// 重建本身就是「重置口令 + 重传数据」的一体操作，两遍输入已足以防手误。
+#[tauri::command]
+pub async fn sync_rebuild_from_local(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    passphrase: String,
+) -> Result<Value, String> {
+    let pw = passphrase.trim().to_string();
+    if pw.chars().count() < 8 {
+        return Err("口令至少 8 位".into());
+    }
+
+    // 锁段 1：读旧空间（删除走 owner 权限，不需要设备凭据）
+    let old_space_id = {
+        let conn = lock(&state)?;
+        repo::meta_get(&conn, engine::META_SPACE)
+            .map_err(err_str)?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("NOT_PAIRED: 尚未开启云同步")?
+    };
+
+    // ---- 2. 建新空间：盐由本端生成，服务端只存不复算（与 sync_enable 首开同口径）----
+    // 随机数在删旧空间**之前**备好：删空间之后任何 `?` 都会绕过 rebuild_failed 留下坏状态。
+    let salt: [u8; 16] = random_bytes(16)?.try_into().expect("16 字节盐");
+    let placeholder_hash = crypto::hex_encode(&random_bytes(32)?);
+
+    // ---- 1. 删旧空间（锁外 HTTP；从这一步起不可逆，后续任何失败都走 rebuild_failed）----
+    api::owner_delete(&format!("/sync/spaces/{old_space_id}"))
+        .await
+        .map_err(|e| format!("删除旧空间失败，云端未被改动：{}", owner_auth_error(e)))?;
+
+    let resp = api::owner_post("/sync/spaces", json!({
+        "kdf_salt": crypto::hex_encode(&salt),
+        "kdf_params": kdf_params_json(),
+        // 占位：space_id 还没拿到，recovery_hash 只能建空间之后再绑（见下）
+        "recovery_hash": placeholder_hash,
+    }))
+    .await
+    .map_err(|e| rebuild_failed(&state, format!("新建空间失败：{}", owner_auth_error(e))))?;
+    let space_id = resp["space_id"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| rebuild_failed(&state, "服务端缺 space_id".into()))?;
+    let device_token = resp["device_token"]
+        .as_str()
+        .ok_or_else(|| rebuild_failed(&state, "服务端缺 device_token".into()))?
+        .to_string();
+    let device_id = resp["device_id"]
+        .as_str()
+        .ok_or_else(|| rebuild_failed(&state, "服务端缺 device_id".into()))?
+        .to_string();
+    let key_version = resp["key_version"].as_i64().unwrap_or(1);
+
+    // 派生口径 = 服务端实际存储的盐；新建时校验它确实是我们提交的那个值，
+    // 否则本机按 A 盐派生、其它设备按服务端的 B 盐派生，永远对不上。
+    let server_salt = resp["kdf_salt"].as_str().unwrap_or_default().to_ascii_lowercase();
+    if server_salt != crypto::hex_encode(&salt) {
+        let _ = api::owner_delete(&format!("/sync/spaces/{space_id}")).await;
+        return Err(rebuild_failed(
+            &state,
+            "服务端返回的 kdf_salt 与提交值不一致，已回滚新建空间".into(),
+        ));
+    }
+
+    let master = crypto::derive_master(&pw, &salt);
+    let record_key = crypto::derive_record_key(&master, &space_id);
+    let recovery_prf = crypto::derive_recovery_prf(&master, &space_id);
+
+    // ---- 3. 绑真实 recovery_hash（recovery_prf 以 space_id 作 salt，只能建空间后算）----
+    if let Err(e) = api::owner_put(
+        &format!("/sync/spaces/{space_id}/recovery-hash"),
+        json!({ "recovery_hash": sha256_hex(&recovery_prf) }),
+    )
+    .await
+    {
+        // 与 sync_enable 同位置一致：本机钥匙串还没落、没有任何设备能再访问这个空间，
+        // 不删就是一个永久孤儿；删除失败只记日志（rebuild_failed 的文案才是用户要看的）
+        let _ = api::owner_delete(&format!("/sync/spaces/{space_id}")).await;
+        return Err(rebuild_failed(&state, format!("初始化恢复凭据失败，已回滚新建空间：{e}")));
+    }
+
+    // ---- 4. 落本机钥匙串（与 sync_enable 同样按 record/recovery → token → device_id 顺序）----
+    if let Err(e) = crypto::store_keys(&record_key, &recovery_prf)
+        .and_then(|_| crypto::store_device_token(&device_token))
+        .and_then(|_| crypto::store_device_id(&device_id))
+    {
+        let _ = api::owner_delete(&format!("/sync/spaces/{space_id}")).await;
+        return Err(rebuild_failed(&state, format!("写入本机钥匙串失败，已回滚新建空间：{e}")));
+    }
+
+    // ---- 5. 落 meta + 本地重置（清 outbox / 墓碑 / 游标，重新全量标脏）----
+    //
+    // 这一步在「钥匙串已换成新钥匙」之后：任何一处失败都必须走 rebuild_failed 收口，否则
+    // 界面显示已开启、钥匙是新钥匙，而 outbox/墓碑/标脏还是旧状态——initial_pushed 还是 1，
+    // 首推不会全量补标脏，本机大部分数据根本没推上去，用户却以为同步正常。
+    // 块内只收集错误、不 `?`：conn（MutexGuard）还活着时调 rebuild_failed，它内部会再次
+    // lock 同一把锁——std Mutex 不可重入，直接死锁。出了块 guard 已释放，再收口。
+    let marked = {
+        let conn = lock(&state).map_err(|e| rebuild_failed(&state, format!("获取数据库锁失败：{e}")))?;
+        (|| -> Result<usize, String> {
+            repo::meta_set(&conn, engine::META_SPACE, &space_id).map_err(err_str)?;
+            repo::meta_set(&conn, engine::META_DEVICE, &device_id).map_err(err_str)?;
+            repo::meta_set(&conn, engine::META_KEY_VERSION, &key_version.to_string()).map_err(err_str)?;
+            // 新空间的 seq 从 0 起，游标必须归零
+            repo::meta_set(&conn, engine::META_PULL_SEQ, "0").map_err(err_str)?;
+            engine::reset_for_full_repush(&conn).map_err(err_str)
+        })()
+    };
+    let marked = marked.map_err(|e| rebuild_failed(&state, format!("重置本地同步状态失败：{e}")))?;
+
+    log::info!(
+        "[云同步] 重建云端：旧空间 {old_space_id} 已删除 → 新空间 {space_id}，首推标脏 {marked} 条"
+    );
+
+    // ---- 6. 首推全量（sync_now 内部按批循环直到 outbox 空；图片按 x.assets 清单随后补传）----
+    //
+    // 走到这里空间、钥匙、meta 都已就位：推送失败只是暂时的，outbox 原样保留，
+    // 下一轮「立即同步」/ 自动同步会接着推——所以失败**不**再走 rebuild_failed。
+    let sync = sync_now(app, state).await.map_err(|e| {
+        format!("云端空间已重建，但首轮推送未完成：{e}。点「立即同步」会继续推送，不会丢数据")
+    })?;
+
+    Ok(json!({
+        "spaceId": space_id,
+        "marked": marked,
+        "sync": sync,
     }))
 }
 

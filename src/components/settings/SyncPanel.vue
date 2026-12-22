@@ -17,7 +17,7 @@ import {
   X,
 } from '@lucide/vue';
 import { isTauri, tauriApi } from '../../api/tauri';
-import type { SyncDeviceInfo, SyncStatus } from '../../api/tauri';
+import type { SyncCloudStats, SyncDeviceInfo, SyncStatus } from '../../api/tauri';
 import { useStore } from '../../stores/workbench';
 import { useFocusTrap } from '../../composables/useFocusTrap';
 
@@ -38,6 +38,8 @@ async function loadStatus() {
     status.value = await tauriApi.syncStatus();
     lastSyncAt.value = Number(localStorage.getItem(LAST_SYNC_KEY) || 0);
     if (status.value.paired) void loadDevices();
+    // 未配对也调一次：内部会清空统计并作废在途请求（关闭同步/重建云端后旧响应不得回填）
+    void loadCloudStats();
   } catch (e) {
     showToast(`读取同步状态失败：${String(e)}`);
   } finally {
@@ -151,9 +153,21 @@ async function syncNow() {
       const dl = r.assetsDownloaded ?? 0;
       const ul = r.assets ?? 0;
       const imgNote = dl + ul > 0 ? `（图片 ↓${dl} ↑${ul}）` : '';
+      // localNewer：拉下来的记录里时间戳（或内容裁决）本地更新的条数——它们已在本轮
+      // 推回云端。以前这一步是静默的，用户看到「同步完成」却不知道自己这边的改动
+      // 刚把另一台的覆盖掉了；点明条数让「谁覆盖了谁」可追溯。
+      const newer = r.localNewer ?? 0;
+      const newerNote = newer > 0 ? `，${newer} 条以本机版本为准已推回` : '';
+      // repushed：协议升级后的一次性全量重推——推送条数里含这部分，不明说用户会看到
+      // 突然推了几百条以为是故障；只在升级后的第一次同步出现，之后版本号写了就不再有
+      const repushed = r.repushed ?? 0;
+      const repushNote = repushed > 0 ? `（含 ${repushed} 条协议升级重推）` : '';
+      const total = r.applied + r.pushed;
       showToast(
-        r.applied + r.pushed > 0
-          ? `同步完成：收到 ${r.applied} 条，推送 ${r.pushed} 条${imgNote}`
+        total + newer > 0
+          ? total > 0
+            ? `同步完成：收到 ${r.applied} 条，推送 ${r.pushed} 条${repushNote}${newerNote}${imgNote}`
+            : `同步完成${newerNote}${imgNote}`
           : dl + ul > 0
             ? `图片已同步：下载 ${dl} 张，上传 ${ul} 张`
             : '已是最新',
@@ -432,6 +446,74 @@ function fmtLastSync(): string {
   return `${Math.floor(diff / 86_400_000)} 天前`;
 }
 
+// ---- 同步空间统计：四类数量 + 总计 + 大小 ----
+// 四类数量优先取服务端 `/sync/state` 的 `entity_stats`（空间里未删除的记录，跨设备一致）；
+// 旧服务端没有该字段时回退本机计数。本机口径与同步实体一致：文本速记（表格笔记不同步）、
+// 全部待办（含已完成）、提示词、网页书签（速达 kind='web'）。
+const localSyncCounts = computed(() => ({
+  note: store.state.notes.filter((n) => n.kind === 'text' && !n.deleted_at).length,
+  todo: store.state.todos.length,
+  prompt: store.state.snippets.length,
+  bookmark: store.state.resources.filter((r) => r.kind === 'web').length,
+}))
+
+const cloudStats = ref<SyncCloudStats | null>(null)
+const cloudStatsLoading = ref(false)
+
+const syncCounts = computed(() => {
+  const es = cloudStats.value?.entityStats
+  if (!es) return localSyncCounts.value
+  return {
+    note: es.note?.count ?? 0,
+    todo: es.todo?.count ?? 0,
+    prompt: es.prompt?.count ?? 0,
+    bookmark: es.bookmark?.count ?? 0,
+  }
+})
+
+const syncTotal = computed(
+  () => syncCounts.value.note + syncCounts.value.todo + syncCounts.value.prompt + syncCounts.value.bookmark,
+)
+
+// 待办显示「总数/未完成」：总数取同步空间统计（云端计数，旧服务端回退本机 todos.length）；
+// 未完成只能在本地算——云端记录是密文，服务端看不到 done 字段。
+const todoUndone = computed(() => store.state.todos.filter((t) => !t.done).length)
+
+// 请求序号：只认最后一次发起的请求。连续刷新 / 重建云端 / 关闭同步后，早发的请求晚到
+// 不能把新统计覆盖成旧值（未配对时也 +1，作废在途请求）。
+let cloudStatsSeq = 0
+
+async function loadCloudStats() {
+  if (!isTauri() || !status.value?.paired) {
+    cloudStatsSeq++
+    cloudStats.value = null
+    cloudStatsLoading.value = false
+    return
+  }
+  const seq = ++cloudStatsSeq
+  cloudStatsLoading.value = true
+  try {
+    const stats = await tauriApi.syncCloudStats()
+    if (seq !== cloudStatsSeq) return
+    cloudStats.value = stats
+  } catch {
+    if (seq !== cloudStatsSeq) return
+    // 离线 / 服务端异常：清空旧值，大小显示占位，不打断面板其它操作
+    cloudStats.value = null
+  } finally {
+    if (seq === cloudStatsSeq) cloudStatsLoading.value = false
+  }
+}
+
+/** 云端密文总大小（/sync/state 的 bytes，按 B/KB/MB/GB 显示；口径同手机端云同步页） */
+function fmtBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 B'
+  if (n < 1024) return `${Math.round(n)} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
 onMounted(() => {
   void loadStatus();
   window.addEventListener('keydown', onRebuildKeydown);
@@ -443,6 +525,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onRebuildKeydown);
   if (confirmOffTimer) clearTimeout(confirmOffTimer);
   if (revokeTimer) clearTimeout(revokeTimer);
+  // 卸载后迟到的统计响应不再回填
+  cloudStatsSeq++;
 });
 </script>
 
@@ -539,6 +623,32 @@ onBeforeUnmount(() => {
           <RefreshCw :size="14" :stroke-width="2" :class="{ spinning: syncing }" />
           {{ syncing ? '同步中…' : '立即同步' }}
         </button>
+      </div>
+
+      <!-- 同步空间统计：四类数量（优先云端 entity_stats，旧服务端回退本机计数）
+           + 总计（四类之和）+ 大小（云端密文占用，含墓碑、不含图片资产） -->
+      <div class="sync-stats" role="group" aria-label="同步空间统计">
+        <div class="sync-stat">
+          <span class="sync-stat-num">{{ syncCounts.note }}</span>
+          <span class="sync-stat-label">速记</span>
+        </div>
+        <div class="sync-stat">
+          <span class="sync-stat-num" title="总数/未完成">{{ syncCounts.todo }}/{{ todoUndone }}</span>
+          <span class="sync-stat-label">待办</span>
+        </div>
+        <div class="sync-stat">
+          <span class="sync-stat-num">{{ syncCounts.prompt }}</span>
+          <span class="sync-stat-label">提示词</span>
+        </div>
+        <div class="sync-stat">
+          <span class="sync-stat-num">{{ syncCounts.bookmark }}</span>
+          <span class="sync-stat-label">书签</span>
+        </div>
+        <div class="sync-stats-foot">
+          <span>总计 <strong>{{ syncTotal }}</strong> 条</span>
+          <span class="sync-stats-dot" aria-hidden="true">·</span>
+          <span>大小 <strong>{{ cloudStats ? fmtBytes(cloudStats.bytes) : cloudStatsLoading ? '读取中…' : '—' }}</strong></span>
+        </div>
       </div>
 
       <div class="setting-row">
@@ -741,6 +851,63 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* 同步空间统计：四格 + 总计/大小（挂在「同步空间」行下方，紧凑卡片） */
+.sync-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: -4px 0 10px;
+  padding: 12px 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--bg-card-soft);
+}
+.sync-stat {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+.sync-stat + .sync-stat {
+  border-left: 1px solid var(--border-soft);
+}
+.sync-stat-num {
+  font-size: 1.25rem;
+  font-weight: 650;
+  line-height: 1.2;
+  color: var(--text-1);
+  font-variant-numeric: tabular-nums;
+}
+.sync-stat-label {
+  font-size: 0.6875rem;
+  color: var(--text-3);
+}
+.sync-stats-foot {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-soft);
+  font-size: 0.75rem;
+  color: var(--text-2);
+}
+.sync-stats-foot strong {
+  font-weight: 600;
+  color: var(--text-1);
+  font-variant-numeric: tabular-nums;
+}
+.sync-stats-dot {
+  color: var(--text-3);
+}
+/* 统计块夹在两条 setting-row 之间：下一条 row 的上分隔线不能因为不相邻而丢失 */
+.sync-stats + .setting-row {
+  border-top: 1px solid var(--border-soft);
+}
+
 /* 开启表单 */
 .sync-enable {
   margin: 4px 0 10px;

@@ -88,11 +88,34 @@ use tauri::{Listener, Manager};
 /// （如 chat.rs 的平台 400 自愈路径触发 `chat-models-changed`）。
 pub static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 
+/// 主窗与扩展独立窗（ext-*）的 WebView2 设置：
+/// - 始终关闭默认右键菜单（整个 WebView 生效，包括其中的所有 iframe）。页面自己用
+///   `@contextmenu` 做的自定义菜单不受影响。
+/// - DevTools 按构建类型：debug / `tauri dev` 保留（不调用 `SetAreDevToolsEnabled`，
+///   wry 在 debug 构建默认开启）；release 构建（`debug_assertions` 关闭）一并关掉。
+///   wry 在非 debug 构建里本来就把 `devtools` 默认成 false，这里显式设置是兜底，
+///   不依赖依赖项的默认值；与右键菜单设置共用同一次 `with_webview` 调用，无额外开销。
+///
+/// 主窗必须走这里：扩展 module/view 是跨源 iframe（`xhub-ext.localhost`），
+/// 前端 main.ts 的 window `contextmenu` 拦截只作用于宿主文档，进不去 iframe，
+/// 右键会漏出 WebView2 的浏览器默认菜单。该设置是 WebView 级的，主窗设一次即可
+/// 覆盖其内所有扩展实例，不需要每个扩展自行处理。
+#[cfg(target_os = "windows")]
+pub fn lockdown_app_webview(webview: &tauri::Webview) {
+    apply_webview_lockdown(webview, !cfg!(debug_assertions));
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn lockdown_app_webview(_webview: &tauri::Webview) {}
+
 /// 屏蔽 WebView2 的浏览器相关功能（右键默认菜单、DevTools），只保留应用自身的
 /// 交互。这些属于 WebView2 Settings 层的能力，前端 JS 拦不到（事件不进页面）。
 /// 接入的是截图/录屏的三个窗口（recorder.rs：选区层、录制控制条、贴图窗）与全局
-/// 搜索窗（search_window.rs）：全屏透明选区层上右键菜单是纯干扰；主窗与既有浮窗
-/// 刻意不接，保留 DevTools 开发能力。
+/// 搜索窗（search_window.rs）：全屏透明选区层上右键菜单是纯干扰。
+///
+/// 主窗与扩展独立窗（ext-*）不接这里——它们用 `lockdown_app_webview`：始终关
+/// 默认菜单，DevTools 在 debug 构建保留、release 构建关闭；浮窗（便签/倒计时/
+/// 剪贴板等）保持原样。
 ///
 /// 浏览器加速键（Ctrl+R / Ctrl+Shift+R / F5 / Ctrl+Shift+I / Ctrl+P 等）**不在这里关**：
 /// 2026-12-18 随 tauri 2.13 改为建窗时的官方开关
@@ -102,25 +125,32 @@ pub static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLo
 /// 版本的耦合）。右键菜单与 DevTools 两项 tauri 没有对应开关，仍走 COM。
 #[cfg(target_os = "windows")]
 pub fn lockdown_webview(win: &tauri::WebviewWindow) {
+    apply_webview_lockdown(win.as_ref(), true);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn lockdown_webview(_win: &tauri::WebviewWindow) {}
+
+#[cfg(target_os = "windows")]
+fn apply_webview_lockdown(webview: &tauri::Webview, disable_devtools: bool) {
     use tauri::webview::PlatformWebview;
 
-    let _ = win.with_webview(|platform: PlatformWebview| {
+    let _ = webview.with_webview(move |platform: PlatformWebview| {
         unsafe {
             let controller = platform.controller();
             if let Ok(core) = controller.CoreWebView2() {
                 if let Ok(settings) = core.Settings() {
                     // 关闭默认右键菜单（页面自身的 @contextmenu 自定义菜单不受影响）
                     let _ = settings.SetAreDefaultContextMenusEnabled(false);
-                    // 关闭 F12 等 DevTools
-                    let _ = settings.SetAreDevToolsEnabled(false);
+                    if disable_devtools {
+                        // 关闭 F12 等 DevTools
+                        let _ = settings.SetAreDevToolsEnabled(false);
+                    }
                 }
             }
         }
     });
 }
-
-#[cfg(not(target_os = "windows"))]
-pub fn lockdown_webview(_win: &tauri::WebviewWindow) {}
 
 /// 初始化数据库并返回连接
 fn init_database() -> Result<Connection, Box<dyn std::error::Error>> {
@@ -1095,6 +1125,13 @@ pub fn run() {
             // 快路径接在各显隐函数里，这里起的是 300ms 轮询纠偏兜底线程
             webview_mem::init(app.handle());
 
+            // 主窗关闭 WebView2 默认右键菜单（扩展 iframe 跨源，前端 window 的
+            // contextmenu 拦截进不去）；DevTools 在 debug 构建保留、release 构建关闭。
+            // 这是 WebView 级设置，对主窗内所有扩展 iframe 一次生效（见 lockdown_app_webview）。
+            if let Some(webview) = app.get_webview("main") {
+                crate::lockdown_app_webview(&webview);
+            }
+
             // 关闭事件：拦截默认关闭，改为隐藏至托盘
             if let Some(window) = main_window(app.handle()) {
                 let app_handle = app.handle().clone();
@@ -1217,6 +1254,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_initial_data,
             sync::commands::sync_status,
+            sync::commands::sync_cloud_stats,
             sync::commands::sync_enable,
             sync::commands::sync_begin_pairing,
             sync::commands::sync_poll_pairing,

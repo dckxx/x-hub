@@ -827,9 +827,9 @@ fn migrate(conn: &Connection) -> Result<()> {
 /// - outbox 以 **本地行 id**（不是 uid）为键：新行插入时 sync_uid 还是 NULL（SQLite 无法在
 ///   触发器里生成 ULID），uid 由同步引擎在推送前惰性回填（repo::sync::ensure_uids）。
 /// - 删除墓碑只在 sync_uid 非空时产生——没拿到过 uid = 从未上过云 = 不需要墓碑。
-/// - sync_updated_at 的单调递增放在 UPDATE 触发器里，用
-///   `WHEN NEW.sync_updated_at IS OLD.sync_updated_at` 防递归：内层 UPDATE 写完新值后
-///   再次触发本触发器时条件不成立，自然终止。
+/// - sync_updated_at 的推进放在 `AFTER UPDATE OF <同步列>` 触发器里：只改本地专有列
+///   （remind_fired / copy_count / zone_id …）不推戳、不标脏；触发器自身写 sync_updated_at
+///   的 UPDATE 不在列清单里，天然不递归。戳取真实毫秒且 `MAX(now, OLD+1)` 严格单调。
 /// - sync_guard 有行 = 引擎正在应用远端数据，触发器全部静默（远端数据不能被当成自己的改动回推）。
 fn migrate_sync(conn: &Connection) -> Result<()> {
     // 补列用循环而非逐表硬编码：新增同步实体时只需在这里加一个表名，
@@ -870,45 +870,95 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
         );
         CREATE TABLE IF NOT EXISTS sync_guard (on_ INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS sync_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+        -- 行级已见 schema_rev（协议级版本，缺省 1）：以 uid 为键而不寄生 sync_x——
+        -- x_put 整列覆盖会抹掉它，四张业务表的 sync_uid 又可能为空。
+        -- apply 远端成功后写远端 rev；push 成功（ok/equal）后写服务端回的 rev。
+        -- repush_if_schema_stale 以「rev < SCHEMA_REV」兜底挑出从未以当前 schema 推过的行。
+        CREATE TABLE IF NOT EXISTS sync_schema_rev (
+          entity TEXT NOT NULL,
+          uid TEXT NOT NULL,
+          rev INTEGER NOT NULL,
+          PRIMARY KEY (entity, uid)
+        );
         ",
     )?;
 
     // 脏追踪触发器：任何写路径（commands / 扩展桥 / agent 工具 / 周期滚动）都逃不过。
     // outbox 以 rowid 为键，op 取"当前期望状态"——先增后删收敛为一条 delete，不堆事件日志。
+    //
+    // ---- 时间戳与触发范围（2026-12-21 修「手机完成待办、桌面静默不收」）----
+    // 1) `sync_updated_at` / 墓碑 `deleted_at_ms` 用**真实毫秒**：旧实现
+    //    `CAST(strftime('%s','now') AS INTEGER) * 1000` 只有整秒精度，同一秒内的多次改动
+    //    得到同一个戳（靶子是「单调推进一格」却推不动），手机带毫秒的编辑戳落在同一秒时
+    //    会与桌面整秒戳判等 → 引擎按「已收敛」跳过，手机的完成状态就此丢失。
+    //    现改为 julianday 毫秒 + `MAX(now_ms, OLD + 1)` 严格单调。
+    //    ⚠️ 不能用 `strftime('%s.%f')`：`%f` 输出的是 `SS.SSS`（秒.毫秒）而不是小数秒，
+    //    拼出来的是 `1797862284.24.886` 这种非法数字。
+    // 2) **只有同步列的变化才推戳、标脏**：UPDATE 触发器改成 `AFTER UPDATE OF <同步列>`。
+    //    本地专有列（todos.remind_fired / remind_notify_mode / version、snippets.copy_count /
+    //    last_copied_at、resources 的 icon / args / zone_id / last_launched_at / sort_order 等）
+    //    不在载荷里，改它们不是「数据变了」——旧实现任何 UPDATE 都推戳，一次提醒触发
+    //    （mark_remind_fired）就能把本地的戳推到手机编辑之后，让手机的新内容被静默丢弃。
+    //    `sync_uid` / `sync_updated_at` 两列也**不在**清单里：引擎与回填只改这两列时
+    //    不该再触发任何标脏（否则 ensure_uids / 父行标脏触发器会递归自激）。
+    //    清单 = 载荷里有的列（见 sync::map 各 *_payload），有单测用 PRAGMA table_info 校验
+    //    「每列要么在清单里、要么是已知本地专有列」，加新列漏同步会被测试逮住。
+    // 3) **全部 DROP + CREATE**（含墓碑触发器）：触发器一旦建过，改 SQL 正文对存量库不生效
+    //    （IF NOT EXISTS 直接跳过），老安装会一直用整秒戳的旧口径。
     conn.execute_batch(
         "
-        CREATE TRIGGER IF NOT EXISTS trg_todo_sync_ins AFTER INSERT ON todos
+        DROP TRIGGER IF EXISTS trg_todo_sync_ins;
+        DROP TRIGGER IF EXISTS trg_todo_sync_upd;
+        DROP TRIGGER IF EXISTS trg_todo_sync_ts;
+        DROP TRIGGER IF EXISTS trg_todo_sync_del;
+        DROP TRIGGER IF EXISTS trg_prompt_sync_ins;
+        DROP TRIGGER IF EXISTS trg_prompt_sync_upd;
+        DROP TRIGGER IF EXISTS trg_prompt_sync_ts;
+        DROP TRIGGER IF EXISTS trg_prompt_sync_del;
+        DROP TRIGGER IF EXISTS trg_bookmark_sync_ins;
+        DROP TRIGGER IF EXISTS trg_bookmark_sync_upd;
+        DROP TRIGGER IF EXISTS trg_bookmark_sync_retire;
+        DROP TRIGGER IF EXISTS trg_bookmark_sync_ts;
+        DROP TRIGGER IF EXISTS trg_bookmark_sync_del;
+        DROP TRIGGER IF EXISTS trg_note_sync_ins;
+        DROP TRIGGER IF EXISTS trg_note_sync_upd;
+        DROP TRIGGER IF EXISTS trg_note_sync_retire;
+        DROP TRIGGER IF EXISTS trg_note_sync_ts;
+        DROP TRIGGER IF EXISTS trg_note_sync_del;
+
+        CREATE TRIGGER trg_todo_sync_ins AFTER INSERT ON todos
         WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('todo', NEW.id, 'upsert', NULL)
             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
         END;
 
-        CREATE TRIGGER IF NOT EXISTS trg_todo_sync_upd AFTER UPDATE ON todos
+        CREATE TRIGGER trg_todo_sync_upd AFTER UPDATE OF title, done, priority, quadrant, created_at, updated_at, completed_at, due_at, remind_at, parent_id, sort_order, description, pinned, repeat_mode, repeat_every, repeat_unit, repeat_weekdays, repeat_month_day, repeat_month_nth, repeat_end_mode, repeat_end_at, repeat_count, repeat_done_count, repeat_last_done_at ON todos
         WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('todo', NEW.id, 'upsert', NULL)
             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
         END;
 
-        CREATE TRIGGER IF NOT EXISTS trg_todo_sync_ts AFTER UPDATE ON todos
-        WHEN NEW.sync_updated_at IS OLD.sync_updated_at
-           AND NOT EXISTS (SELECT 1 FROM sync_guard)
+        CREATE TRIGGER trg_todo_sync_ts AFTER UPDATE OF title, done, priority, quadrant, created_at, updated_at, completed_at, due_at, remind_at, parent_id, sort_order, description, pinned, repeat_mode, repeat_every, repeat_unit, repeat_weekdays, repeat_month_day, repeat_month_nth, repeat_end_mode, repeat_end_at, repeat_count, repeat_done_count, repeat_last_done_at ON todos
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           UPDATE todos
-             SET sync_updated_at = MAX(CAST(strftime('%s','now') AS INTEGER) * 1000,
+             SET sync_updated_at = MAX(CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER),
                                        COALESCE(OLD.sync_updated_at, 0) + 1)
            WHERE id = NEW.id;
         END;
 
-        CREATE TRIGGER IF NOT EXISTS trg_todo_sync_del AFTER DELETE ON todos
+        CREATE TRIGGER trg_todo_sync_del AFTER DELETE ON todos
         WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('todo', OLD.id, 'delete', OLD.sync_uid)
             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'delete', uid = excluded.uid;
           INSERT OR REPLACE INTO sync_tombstones(entity, uid, deleted_at_ms)
-            SELECT 'todo', OLD.sync_uid, CAST(strftime('%s','now') AS INTEGER) * 1000
+            SELECT 'todo', OLD.sync_uid, CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER)
             WHERE OLD.sync_uid IS NOT NULL;
+          DELETE FROM sync_schema_rev
+            WHERE entity = 'todo' AND uid = OLD.sync_uid AND OLD.sync_uid IS NOT NULL;
         END;
 
         /* ---- 笔记（同步实体名 note，业务表 notes）----
@@ -916,16 +966,7 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
            本机 notes/files/ 下，对端既没有那个文件也没有协议处理器（协议 §12/§8.5 明确
            排除）。不过滤的后果是表格笔记被推上云，手机点开只得到「表格文档读取失败」。
 
-           谓词必须与 sync::row_filter_of 的 note 分支一致（那边是首推标脏用的）。
-
-           DROP + CREATE 而不是单纯的 IF NOT EXISTS：触发器一旦建过，改 SQL 正文对存量
-           库不生效（IF NOT EXISTS 直接跳过）——老安装会一直用旧口径。 */
-        DROP TRIGGER IF EXISTS trg_note_sync_ins;
-        DROP TRIGGER IF EXISTS trg_note_sync_upd;
-        DROP TRIGGER IF EXISTS trg_note_sync_retire;
-        DROP TRIGGER IF EXISTS trg_note_sync_ts;
-        DROP TRIGGER IF EXISTS trg_note_sync_del;
-
+           谓词必须与 sync::row_filter_of 的 note 分支一致（那边是首推标脏用的）。 */
         CREATE TRIGGER trg_note_sync_ins AFTER INSERT ON notes
         WHEN NEW.kind = 'text' AND NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
@@ -933,7 +974,7 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
         END;
 
-        CREATE TRIGGER trg_note_sync_upd AFTER UPDATE ON notes
+        CREATE TRIGGER trg_note_sync_upd AFTER UPDATE OF title, content, created_at, updated_at, folder_id, source_url, deleted_at, icon, sort_order ON notes
         WHEN NEW.kind = 'text' AND NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('note', NEW.id, 'upsert', NULL)
@@ -942,22 +983,23 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
 
         /* text → sheet：这条笔记退出了同步范围，当成删除发墓碑（已上过云的才需要）。
            与书签 web → app 同一口径（见 trg_bookmark_sync_retire）。 */
-        CREATE TRIGGER trg_note_sync_retire AFTER UPDATE ON notes
+        CREATE TRIGGER trg_note_sync_retire AFTER UPDATE OF kind ON notes
         WHEN OLD.kind = 'text' AND NEW.kind <> 'text' AND NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('note', OLD.id, 'delete', OLD.sync_uid)
             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'delete', uid = excluded.uid;
           INSERT OR REPLACE INTO sync_tombstones(entity, uid, deleted_at_ms)
-            SELECT 'note', OLD.sync_uid, CAST(strftime('%s','now') AS INTEGER) * 1000
+            SELECT 'note', OLD.sync_uid, CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER)
             WHERE OLD.sync_uid IS NOT NULL;
+          DELETE FROM sync_schema_rev
+            WHERE entity = 'note' AND uid = OLD.sync_uid AND OLD.sync_uid IS NOT NULL;
         END;
 
-        CREATE TRIGGER trg_note_sync_ts AFTER UPDATE ON notes
-        WHEN NEW.sync_updated_at IS OLD.sync_updated_at
-           AND NOT EXISTS (SELECT 1 FROM sync_guard)
+        CREATE TRIGGER trg_note_sync_ts AFTER UPDATE OF title, content, created_at, updated_at, folder_id, source_url, deleted_at, icon, sort_order ON notes
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           UPDATE notes
-             SET sync_updated_at = MAX(CAST(strftime('%s','now') AS INTEGER) * 1000,
+             SET sync_updated_at = MAX(CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER),
                                        COALESCE(OLD.sync_updated_at, 0) + 1)
            WHERE id = NEW.id;
         END;
@@ -970,44 +1012,59 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
             WHERE OLD.kind = 'text'
             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'delete', uid = excluded.uid;
           INSERT OR REPLACE INTO sync_tombstones(entity, uid, deleted_at_ms)
-            SELECT 'note', OLD.sync_uid, CAST(strftime('%s','now') AS INTEGER) * 1000
+            SELECT 'note', OLD.sync_uid, CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER)
             WHERE OLD.kind = 'text' AND OLD.sync_uid IS NOT NULL;
+          DELETE FROM sync_schema_rev
+            WHERE entity = 'note' AND uid = OLD.sync_uid AND OLD.kind = 'text' AND OLD.sync_uid IS NOT NULL;
         END;
 
         /* ---- 提示词（同步实体名 prompt，业务表 snippets）----
            snippets 没有 deleted_at 列：删除一律是硬删 + 墓碑，与 todos 同口径。
-           record_copy 会频繁 UPDATE（每次复制都改 copy_count），这里如实进 outbox
-           ——不过推送侧在 map::prompt_payload 里会把 copy_count/last_copied_at 排除，
-           所以频繁复制只会造成「重复推送同一条内容」，不会把本机统计广播出去。 */
-        CREATE TRIGGER IF NOT EXISTS trg_prompt_sync_ins AFTER INSERT ON snippets
+           copy_count / last_copied_at 是本机统计、不在载荷里：`AFTER UPDATE OF` 的列清单
+           不含它们，record_copy 再频繁也**不会**推戳、不会进 outbox（旧实现每次复制都
+           推一条内容完全相同的载荷，还会把戳推到手机编辑之后）。 */
+        CREATE TRIGGER trg_prompt_sync_ins AFTER INSERT ON snippets
         WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('prompt', NEW.id, 'upsert', NULL)
             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
         END;
 
-        CREATE TRIGGER IF NOT EXISTS trg_prompt_sync_upd AFTER UPDATE ON snippets
+        CREATE TRIGGER trg_prompt_sync_upd AFTER UPDATE OF title, content, tags, is_pinned, created_at, updated_at ON snippets
         WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('prompt', NEW.id, 'upsert', NULL)
             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
         END;
 
-        CREATE TRIGGER IF NOT EXISTS trg_prompt_sync_ts AFTER UPDATE ON snippets
-        WHEN NEW.sync_updated_at IS OLD.sync_updated_at
-           AND NOT EXISTS (SELECT 1 FROM sync_guard)
+        CREATE TRIGGER trg_prompt_sync_ts AFTER UPDATE OF title, content, tags, is_pinned, created_at, updated_at ON snippets
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           UPDATE snippets
-             SET sync_updated_at = MAX(CAST(strftime('%s','now') AS INTEGER) * 1000,
+             SET sync_updated_at = MAX(CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER),
                                        COALESCE(OLD.sync_updated_at, 0) + 1)
            WHERE id = NEW.id;
+        END;
+
+        CREATE TRIGGER trg_prompt_sync_del AFTER DELETE ON snippets
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
+        BEGIN
+          INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('prompt', OLD.id, 'delete', OLD.sync_uid)
+            ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'delete', uid = excluded.uid;
+          INSERT OR REPLACE INTO sync_tombstones(entity, uid, deleted_at_ms)
+            SELECT 'prompt', OLD.sync_uid, CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER)
+            WHERE OLD.sync_uid IS NOT NULL;
+          DELETE FROM sync_schema_rev
+            WHERE entity = 'prompt' AND uid = OLD.sync_uid AND OLD.sync_uid IS NOT NULL;
         END;
 
         /* 书签同步（实体名 bookmark，业务表 resources 里 kind=web 的行）。
            只有 web 参与：resources 同时装 app / file，小程序书签只对应网页；
            非 web 行全程不进 outbox（触发器 WHEN 条件掐掉）。
-           UPDATE 时如果 kind 从 web 改成别的，要当成删除（发墓碑）。 */
-        CREATE TRIGGER IF NOT EXISTS trg_bookmark_sync_ins AFTER INSERT ON resources
+           UPDATE 时如果 kind 从 web 改成别的，要当成删除（发墓碑）。
+           icon / args / zone_id / last_launched_at / sort_order / remark / is_command 是本机
+           布局与展示属性、不在载荷里，不在列清单内。 */
+        CREATE TRIGGER trg_bookmark_sync_ins AFTER INSERT ON resources
         WHEN NEW.kind = 'web' AND NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('bookmark', NEW.id, 'upsert', NULL)
@@ -1021,7 +1078,7 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
            条件放 WHEN 里才是「整个触发器是否触发」。 */
 
         /* web → web：普通的内容更新 */
-        CREATE TRIGGER IF NOT EXISTS trg_bookmark_sync_upd AFTER UPDATE ON resources
+        CREATE TRIGGER trg_bookmark_sync_upd AFTER UPDATE OF name, target, category, description, created_at, updated_at ON resources
         WHEN NEW.kind = 'web' AND NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('bookmark', NEW.id, 'upsert', NULL)
@@ -1029,27 +1086,28 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
         END;
 
         /* web → 非 web：这个书签没了，发墓碑（已上过云的才需要） */
-        CREATE TRIGGER IF NOT EXISTS trg_bookmark_sync_retire AFTER UPDATE ON resources
+        CREATE TRIGGER trg_bookmark_sync_retire AFTER UPDATE OF kind ON resources
         WHEN OLD.kind = 'web' AND NEW.kind <> 'web' AND NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('bookmark', OLD.id, 'delete', OLD.sync_uid)
             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'delete', uid = excluded.uid;
           INSERT OR REPLACE INTO sync_tombstones(entity, uid, deleted_at_ms)
-            SELECT 'bookmark', OLD.sync_uid, CAST(strftime('%s','now') AS INTEGER) * 1000
+            SELECT 'bookmark', OLD.sync_uid, CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER)
             WHERE OLD.sync_uid IS NOT NULL;
+          DELETE FROM sync_schema_rev
+            WHERE entity = 'bookmark' AND uid = OLD.sync_uid AND OLD.sync_uid IS NOT NULL;
         END;
 
-        CREATE TRIGGER IF NOT EXISTS trg_bookmark_sync_ts AFTER UPDATE ON resources
-        WHEN NEW.sync_updated_at IS OLD.sync_updated_at
-           AND NOT EXISTS (SELECT 1 FROM sync_guard)
+        CREATE TRIGGER trg_bookmark_sync_ts AFTER UPDATE OF name, target, category, description, created_at, updated_at ON resources
+        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           UPDATE resources
-             SET sync_updated_at = MAX(CAST(strftime('%s','now') AS INTEGER) * 1000,
+             SET sync_updated_at = MAX(CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER),
                                        COALESCE(OLD.sync_updated_at, 0) + 1)
            WHERE id = NEW.id;
         END;
 
-        CREATE TRIGGER IF NOT EXISTS trg_bookmark_sync_del AFTER DELETE ON resources
+        CREATE TRIGGER trg_bookmark_sync_del AFTER DELETE ON resources
         WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
           INSERT INTO sync_outbox(entity, rowid_ref, op, uid)
@@ -1057,18 +1115,10 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
             WHERE OLD.kind = 'web'
             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'delete', uid = excluded.uid;
           INSERT OR REPLACE INTO sync_tombstones(entity, uid, deleted_at_ms)
-            SELECT 'bookmark', OLD.sync_uid, CAST(strftime('%s','now') AS INTEGER) * 1000
+            SELECT 'bookmark', OLD.sync_uid, CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER)
             WHERE OLD.kind = 'web' AND OLD.sync_uid IS NOT NULL;
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS trg_prompt_sync_del AFTER DELETE ON snippets
-        WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
-        BEGIN
-          INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('prompt', OLD.id, 'delete', OLD.sync_uid)
-            ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'delete', uid = excluded.uid;
-          INSERT OR REPLACE INTO sync_tombstones(entity, uid, deleted_at_ms)
-            SELECT 'prompt', OLD.sync_uid, CAST(strftime('%s','now') AS INTEGER) * 1000
-            WHERE OLD.sync_uid IS NOT NULL;
+          DELETE FROM sync_schema_rev
+            WHERE entity = 'bookmark' AND uid = OLD.sync_uid AND OLD.kind = 'web' AND OLD.sync_uid IS NOT NULL;
         END;
 
         /* ---- 标签与文件夹：把「只改附属表」也算成父行的改动 ----
@@ -1081,9 +1131,13 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
            保存时顺带写了 description / pinned / repeat / 排期，父行被更新才捎上快照
            —— 光打标签不动别的就丢。
 
-           修法：附属表变更时显式给父行标脏。用 UPDATE 而非直接 INSERT outbox：
-           走父行的 UPDATE 触发器还能顺带把 sync_updated_at 推进一格，让 LWW 拿到
-           新时间戳（否则标签变了但时间戳没变，对端按 updated_at 比较会认为「没变化」）。
+           修法：附属表变更时显式给父行标脏——**直接 INSERT outbox + 推进 sync_updated_at**。
+           （旧实现是 `UPDATE 父表 SET sync_updated_at = NULL` 借父行的 UPDATE 触发器捎带标脏
+           并推进戳；2026-12-21 起父行 UPDATE 触发器改成 `AFTER UPDATE OF <同步列>`，只改
+           sync_updated_at 不再触发它们，必须自己写 outbox。直接写的好处是时间戳显式、
+           不依赖触发器之间的连锁。）
+           只标 `sync_uid IS NOT NULL` 的父行：还没拿到 uid 的行从没上过云，首推会整份推，
+           不需要在这里标（现有测试 tag_changes_mark_parent_dirty 等按此口径断言条数）。
 
            ⚠️ todo_attachments **刻意不在其中**：todo 载荷里没有任何附件字段、
            附件图片也不走 assets 通道，标脏只会推出一条内容没变的空载荷。
@@ -1100,19 +1154,33 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
            新库上这两条 DROP 是空操作。 */
         DROP TRIGGER IF EXISTS trg_todo_att_sync_ins;
         DROP TRIGGER IF EXISTS trg_todo_att_sync_del;
+        DROP TRIGGER IF EXISTS trg_note_folder_sync_upd;
 
-        /* 待办标签关联新增/删除 → 父待办标脏。sync_updated_at 置 NULL 交给
-           trg_todo_sync_ts 重新单调推进（写死值会与 OLD 相等，被那个触发器的 WHEN 挡住）。 */
+        /* 待办标签关联新增/删除 → 父待办标脏。 */
         CREATE TRIGGER trg_todo_tag_sync_ins AFTER INSERT ON todo_tag_links
         WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
-          UPDATE todos SET sync_updated_at = NULL WHERE id = NEW.todo_id AND sync_uid IS NOT NULL;
+          INSERT INTO sync_outbox (entity, rowid_ref, op, uid)
+            SELECT 'todo', t.id, 'upsert', t.sync_uid FROM todos t
+             WHERE t.id = NEW.todo_id AND t.sync_uid IS NOT NULL
+             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
+          UPDATE todos
+             SET sync_updated_at = MAX(CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER),
+                                       COALESCE(sync_updated_at, 0) + 1)
+           WHERE id = NEW.todo_id AND sync_uid IS NOT NULL;
         END;
 
         CREATE TRIGGER trg_todo_tag_sync_del AFTER DELETE ON todo_tag_links
         WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
-          UPDATE todos SET sync_updated_at = NULL WHERE id = OLD.todo_id AND sync_uid IS NOT NULL;
+          INSERT INTO sync_outbox (entity, rowid_ref, op, uid)
+            SELECT 'todo', t.id, 'upsert', t.sync_uid FROM todos t
+             WHERE t.id = OLD.todo_id AND t.sync_uid IS NOT NULL
+             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
+          UPDATE todos
+             SET sync_updated_at = MAX(CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER),
+                                       COALESCE(sync_updated_at, 0) + 1)
+           WHERE id = OLD.todo_id AND sync_uid IS NOT NULL;
         END;
 
         /* 标签**改名/改色**也要重推父行：待办载荷里的标签是 {name,color} 快照，
@@ -1121,7 +1189,14 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
         CREATE TRIGGER trg_todo_tag_sync_upd AFTER UPDATE ON todo_tags
         WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
-          UPDATE todos SET sync_updated_at = NULL
+          INSERT INTO sync_outbox (entity, rowid_ref, op, uid)
+            SELECT 'todo', t.id, 'upsert', t.sync_uid FROM todos t
+             WHERE t.sync_uid IS NOT NULL
+               AND t.id IN (SELECT todo_id FROM todo_tag_links WHERE tag_id = NEW.id)
+             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
+          UPDATE todos
+             SET sync_updated_at = MAX(CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER),
+                                       COALESCE(sync_updated_at, 0) + 1)
            WHERE sync_uid IS NOT NULL
              AND id IN (SELECT todo_id FROM todo_tag_links WHERE tag_id = NEW.id);
         END;
@@ -1129,21 +1204,43 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
         CREATE TRIGGER trg_note_tag_sync_upd AFTER UPDATE ON tags
         WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
-          UPDATE notes SET sync_updated_at = NULL
+          INSERT INTO sync_outbox (entity, rowid_ref, op, uid)
+            SELECT 'note', n.id, 'upsert', n.sync_uid FROM notes n
+             WHERE n.sync_uid IS NOT NULL AND n.kind = 'text'
+               AND n.id IN (SELECT note_id FROM note_tags WHERE tag_id = NEW.id)
+             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
+          UPDATE notes
+             SET sync_updated_at = MAX(CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER),
+                                       COALESCE(sync_updated_at, 0) + 1)
            WHERE sync_uid IS NOT NULL
+             AND kind = 'text'
              AND id IN (SELECT note_id FROM note_tags WHERE tag_id = NEW.id);
         END;
 
         CREATE TRIGGER trg_note_tag_sync_ins AFTER INSERT ON note_tags
         WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
-          UPDATE notes SET sync_updated_at = NULL WHERE id = NEW.note_id AND sync_uid IS NOT NULL;
+          INSERT INTO sync_outbox (entity, rowid_ref, op, uid)
+            SELECT 'note', n.id, 'upsert', n.sync_uid FROM notes n
+             WHERE n.id = NEW.note_id AND n.sync_uid IS NOT NULL AND n.kind = 'text'
+             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
+          UPDATE notes
+             SET sync_updated_at = MAX(CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER),
+                                       COALESCE(sync_updated_at, 0) + 1)
+           WHERE id = NEW.note_id AND sync_uid IS NOT NULL AND kind = 'text';
         END;
 
         CREATE TRIGGER trg_note_tag_sync_del AFTER DELETE ON note_tags
         WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
-          UPDATE notes SET sync_updated_at = NULL WHERE id = OLD.note_id AND sync_uid IS NOT NULL;
+          INSERT INTO sync_outbox (entity, rowid_ref, op, uid)
+            SELECT 'note', n.id, 'upsert', n.sync_uid FROM notes n
+             WHERE n.id = OLD.note_id AND n.sync_uid IS NOT NULL AND n.kind = 'text'
+             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
+          UPDATE notes
+             SET sync_updated_at = MAX(CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER),
+                                       COALESCE(sync_updated_at, 0) + 1)
+           WHERE id = OLD.note_id AND sync_uid IS NOT NULL AND kind = 'text';
         END;
 
         /* 文件夹改名/移动 → 其下所有笔记标脏。
@@ -1152,15 +1249,37 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
            而 repo::note_folder::rename 只 UPDATE note_folders 一行、不碰 notes，
            实测改完 outbox 是 0 条：载荷里的路径明明已经变了，对端却永远收不到
            ——两边文件夹树从此对不上。
-           改名与移动（parent_id 变化）都要标，所以用 UPDATE OF 同时覆盖两列。 */
-        DROP TRIGGER IF EXISTS trg_note_folder_sync_upd;
+           改名与移动（parent_id 变化）都要标，所以用 UPDATE OF 同时覆盖两列。
+           路径是逐级拼出来的，**嵌套子文件夹下的笔记路径也跟着变**，所以按路径前缀
+           递归找全部后代文件夹（旧实现只标直接子笔记）。 */
         CREATE TRIGGER trg_note_folder_sync_upd AFTER UPDATE OF name, parent_id ON note_folders
         WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
-          UPDATE notes SET sync_updated_at = NULL
+          INSERT INTO sync_outbox (entity, rowid_ref, op, uid)
+            SELECT 'note', n.id, 'upsert', n.sync_uid FROM notes n
+             WHERE n.sync_uid IS NOT NULL AND n.kind = 'text'
+               AND n.folder_id IN (
+                 WITH RECURSIVE sub(id) AS (
+                   SELECT NEW.id
+                   UNION ALL
+                   SELECT f.id FROM note_folders f JOIN sub s ON f.parent_id = s.id
+                 )
+                 SELECT id FROM sub
+               )
+             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
+          UPDATE notes
+             SET sync_updated_at = MAX(CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER),
+                                       COALESCE(sync_updated_at, 0) + 1)
            WHERE sync_uid IS NOT NULL
-             AND folder_id = NEW.id
-             AND kind = 'text';
+             AND kind = 'text'
+             AND folder_id IN (
+               WITH RECURSIVE sub(id) AS (
+                 SELECT NEW.id
+                 UNION ALL
+                 SELECT f.id FROM note_folders f JOIN sub s ON f.parent_id = s.id
+               )
+               SELECT id FROM sub
+             );
         END;
 
         /* ⚠️ 待办附件**不加**标脏触发器。
@@ -1371,6 +1490,169 @@ mod tests {
             .query_row("SELECT sync_updated_at FROM todos WHERE title = '远端应用'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ts, None, "guard 期间 sync_updated_at 保持 NULL（远端应用时才写远端值）");
+    }
+
+    /// 戳必须是真实毫秒：同一秒内连续两次 UPDATE 也要严格递增，且差值远小于 1 秒。
+    /// 旧的 `strftime('%s','now')*1000` 实现下两次戳要么相等、要么正好差 1000——两条断言
+    /// 都过不去；那正是「手机在同一秒内的完成被桌面判旧静默跳过」的根因之一。
+    #[test]
+    fn sync_stamp_is_millisecond_precision() {
+        let conn = init_in_memory().unwrap();
+        conn.execute("INSERT INTO todos (title) VALUES ('毫秒')", []).unwrap();
+        let id = conn.last_insert_rowid();
+        let stamp = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT sync_updated_at FROM todos WHERE id = ?1", params![id], |r| r.get(0))
+                .unwrap()
+        };
+
+        conn.execute("UPDATE todos SET title = '一' WHERE id = ?1", params![id]).unwrap();
+        let ts1 = stamp(&conn);
+        conn.execute("UPDATE todos SET done = 1 WHERE id = ?1", params![id]).unwrap();
+        let ts2 = stamp(&conn);
+
+        assert!(ts1 > 1_600_000_000_000, "戳是 epoch 毫秒量级");
+        assert!(ts2 > ts1, "同秒内两次更新也必须严格递增");
+        assert!(ts2 - ts1 < 1000, "两次更新间隔不到 1 秒，戳差必须 < 1000（整秒实现做不到）");
+
+        // 墓碑同样是毫秒口径。只锁「写了两枚、epoch 毫秒量级」——不锁 `% 1000 != 0`
+        // （julianday 恰好落在整千上的 1/1000 概率会让用例偶发红），毫秒精度的区分力
+        // 由上面 ts2 - ts1 < 1000 那条承担。另外墓碑是纯 now、不做 MAX 单调：系统时钟
+        // ~15.6ms 才跳一次，同一窗口内删除，墓碑戳会比该行刚被 MAX 推高的编辑戳小 1~2ms；
+        // 对服务端 LWW 无影响（比较对象是上次推送的戳，远小于它），这里不作为约束。
+        conn.execute("INSERT INTO todos (title) VALUES ('删一')", []).unwrap();
+        let d1 = conn.last_insert_rowid();
+        conn.execute("INSERT INTO todos (title) VALUES ('删二')", []).unwrap();
+        let d2 = conn.last_insert_rowid();
+        conn.execute("UPDATE todos SET sync_uid = '01ARZ3NDEKTSV4RRFFQ69G5FAV' WHERE id = ?1", params![d1]).unwrap();
+        conn.execute("UPDATE todos SET sync_uid = '01ARZ3NDEKTSV4RRFFQ69G5FAW' WHERE id = ?1", params![d2]).unwrap();
+        conn.execute("DELETE FROM todos WHERE id = ?1", params![d1]).unwrap();
+        conn.execute("DELETE FROM todos WHERE id = ?1", params![d2]).unwrap();
+        let stamps: Vec<i64> = conn
+            .prepare("SELECT deleted_at_ms FROM sync_tombstones WHERE entity = 'todo'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(stamps.len(), 2, "两条已同步的行各留一枚墓碑");
+        assert!(stamps.iter().all(|ms| *ms > 1_600_000_000_000), "墓碑戳是 epoch 毫秒: {stamps:?}");
+    }
+
+    /// 本地专有列（不在载荷里、对端不认）的 UPDATE 既不标脏也不推戳：
+    /// - todo：remind_fired（提醒已响）、remind_notify_mode
+    /// - snippet：copy_count、last_copied_at
+    /// - web 书签：icon / args / zone_id / sort_order / remark_label / last_launched_at
+    /// 否则桌面任何一次本地操作都会把 sync_updated_at 推到「现在」，手机稍早的完成就被 LWW 判旧
+    /// 丢掉，桌面还会把旧状态推回云端。同步列（title / quadrant / content / name）照旧推戳标脏。
+    #[test]
+    fn local_only_columns_do_not_bump_stamp_or_dirty() {
+        let conn = init_in_memory().unwrap();
+        conn.execute("INSERT INTO todos (title) VALUES ('本地专有')", []).unwrap();
+        let tid = conn.last_insert_rowid();
+        let s = crate::repo::snippet::create(&conn, "提示词", "内容", &[]).unwrap();
+        let sid = s.id;
+        conn.execute(
+            "INSERT INTO resources (kind, name, target) VALUES ('web', '书签', 'https://example.com')",
+            [],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        let old = 1_700_000_000_000_i64;
+        conn.execute("UPDATE todos SET sync_updated_at = ?1 WHERE id = ?2", params![old, tid]).unwrap();
+        conn.execute("UPDATE snippets SET sync_updated_at = ?1 WHERE id = ?2", params![old, sid]).unwrap();
+        conn.execute("UPDATE resources SET sync_updated_at = ?1 WHERE id = ?2", params![old, rid]).unwrap();
+        conn.execute("DELETE FROM sync_outbox", []).unwrap();
+        let stamp = |table: &str, id: i64| -> i64 {
+            conn.query_row(&format!("SELECT sync_updated_at FROM {table} WHERE id = ?1"), params![id], |r| r.get(0))
+                .unwrap()
+        };
+
+        // ---- 本地专有列：走 repo 入口（一.2 修的就是这几处）----
+        crate::repo::todo::mark_remind_fired(&conn, tid).unwrap();
+        conn.execute("UPDATE todos SET remind_notify_mode = 'silent' WHERE id = ?1", params![tid]).unwrap();
+        crate::repo::snippet::record_copy(&conn, sid).unwrap();
+        conn.execute(
+            "UPDATE resources SET icon = 'i.png', args = '-x', zone_id = NULL, sort_order = 3,
+                                    remark_label = '备注', last_launched_at = 1 WHERE id = ?1",
+            params![rid],
+        )
+        .unwrap();
+        assert_eq!(outbox_count(&conn), 0, "本地专有列不标脏");
+        assert_eq!(stamp("todos", tid), old, "remind_fired / remind_notify_mode 不推戳");
+        assert_eq!(stamp("snippets", sid), old, "copy_count / last_copied_at 不推戳");
+        assert_eq!(stamp("resources", rid), old, "web 行的本地列不推戳");
+
+        // ---- 同步列：照旧推戳 + 标脏 ----
+        conn.execute("UPDATE todos SET quadrant = 1 WHERE id = ?1", params![tid]).unwrap();
+        assert_eq!(outbox_count(&conn), 1, "quadrant 在载荷里，改了就标脏");
+        let after_quadrant = stamp("todos", tid);
+        assert!(after_quadrant > old, "quadrant 推戳");
+        conn.execute("UPDATE snippets SET content = '新内容' WHERE id = ?1", params![sid]).unwrap();
+        conn.execute("UPDATE resources SET name = '新书签' WHERE id = ?1", params![rid]).unwrap();
+        assert_eq!(outbox_count(&conn), 3, "三张表各一条");
+        assert!(stamp("snippets", sid) > old && stamp("resources", rid) > old);
+
+        // ---- 标脏之后再碰本地专有列：戳不动、outbox 仍收敛为一条 ----
+        let before = stamp("todos", tid);
+        conn.execute("UPDATE todos SET title = '本地专有 2' WHERE id = ?1", params![tid]).unwrap();
+        assert!(stamp("todos", tid) > before, "本地编辑推戳");
+        let edited = stamp("todos", tid);
+        crate::repo::todo::mark_remind_fired(&conn, tid).unwrap();
+        assert_eq!(stamp("todos", tid), edited, "编辑之后再响提醒不推戳");
+        assert_eq!(outbox_count(&conn), 3, "重复更新收敛，不堆事件");
+    }
+
+    /// 文件夹改名 / 移动 → 该文件夹及**全部后代文件夹**里的文本笔记都要标脏并推戳
+    /// （载荷里的 folder 是逐级拼出来的路径）；树根笔记、表格笔记不动。
+    #[test]
+    fn note_folder_rename_marks_descendant_notes_dirty() {
+        let conn = init_in_memory().unwrap();
+        let a = crate::repo::note_folder::create(&conn, "A", None).unwrap();
+        let b = crate::repo::note_folder::create(&conn, "B", Some(a.id)).unwrap();
+        let c = crate::repo::note_folder::create(&conn, "C", Some(b.id)).unwrap();
+        let n1 = crate::repo::note::create_in(&conn, "直接子", "", Some(a.id), "").unwrap();
+        let n2 = crate::repo::note::create_in(&conn, "孙子", "", Some(c.id), "").unwrap();
+        let n3 = crate::repo::note::create_in(&conn, "树根", "", None, "").unwrap();
+        // 同在 A 下的表格笔记：kind='sheet' 不参与笔记同步，不得标脏
+        conn.execute(
+            "INSERT INTO notes (title, content, folder_id, kind) VALUES ('表格', 'xhub-sheet://x', ?1, 'sheet')",
+            params![a.id],
+        )
+        .unwrap();
+        let sheet = conn.last_insert_rowid();
+        for (i, nid) in [n1.id, n2.id, n3.id, sheet].into_iter().enumerate() {
+            conn.execute("UPDATE notes SET sync_uid = ?1 WHERE id = ?2", params![format!("01ARZ3NDEKTSV4RRFFQ69G5FA{i}"), nid])
+                .unwrap();
+        }
+        let old = 1_700_000_000_000_i64;
+        conn.execute("UPDATE notes SET sync_updated_at = ?1", params![old]).unwrap();
+        conn.execute("DELETE FROM sync_outbox", []).unwrap();
+
+        // 改 A 的名字：A 下的 n1 与 C（A→B→C）下的 n2 路径都变了；树根 n3、表格 sheet 不变
+        crate::repo::note_folder::rename(&conn, a.id, "A2").unwrap();
+        let mut dirty: Vec<i64> = conn
+            .prepare("SELECT rowid_ref FROM sync_outbox WHERE entity = 'note'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        dirty.sort_unstable();
+        let mut expect = vec![n1.id, n2.id];
+        expect.sort_unstable();
+        assert_eq!(dirty, expect, "只标 A 及其后代文件夹里的文本笔记");
+        assert_eq!(outbox_count(&conn), 2, "无 uid / 非文本的实体不混进别的 outbox 行");
+        let stamp = |id: i64| -> i64 {
+            conn.query_row("SELECT sync_updated_at FROM notes WHERE id = ?1", params![id], |r| r.get(0)).unwrap()
+        };
+        assert!(stamp(n1.id) > old && stamp(n2.id) > old, "后代笔记推戳");
+        assert_eq!(stamp(n3.id), old, "树根笔记不动");
+        assert_eq!(stamp(sheet), old, "表格笔记不动");
+
+        // 移动（parent_id 变化）同样要标：把 B 挪到树根，C 下的 n2 路径又变了一次
+        conn.execute("DELETE FROM sync_outbox", []).unwrap();
+        conn.execute("UPDATE note_folders SET parent_id = NULL WHERE id = ?1", params![b.id]).unwrap();
+        assert_eq!(outbox_count(&conn), 1, "只有 B 子树里的 n2 受影响");
     }
 
     #[test]
@@ -1826,5 +2108,105 @@ mod tests {
             )
             .unwrap();
         assert_eq!(idx, 0);
+    }
+
+    /// 守卫：四张同步表的 `AFTER UPDATE OF <同步列>` 清单必须覆盖全部「载荷里有的列」——
+    /// 每列要么在清单里，要么是明确的本机专有列（id / sync 列 / 只在本机生效的列）。
+    /// 以后给业务表加列却忘了同步（或忘了加进列清单），这里会红。
+    #[test]
+    fn sync_trigger_column_lists_cover_all_synced_columns() {
+        let conn = init_in_memory().unwrap();
+        let cols_of = |table: &str| -> Vec<String> {
+            conn.prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap()
+                .query_map([], |r| r.get(1))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<String>>>()
+                .unwrap()
+        };
+        let trigger_sql = |name: &str| -> String {
+            conn.query_row(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("缺触发器 {name}: {e}"))
+        };
+        let trigger_cols = |name: &str| -> Vec<String> {
+            let sql = trigger_sql(name);
+            let after = sql
+                .split("AFTER UPDATE OF ")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{name} 不是 UPDATE OF 触发器: {sql}"));
+            after
+                .split(" ON ")
+                .next()
+                .unwrap()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .collect()
+        };
+
+        // 本机专有列（不在同步载荷里）：id / 内部同步列 / 只影响本机的展示与统计列。
+        // notes.kind、resources.kind 不直接进 UPDATE 清单，由 *_sync_retire 触发器单独处理。
+        let cases: [(&str, &str, &[&str]); 4] = [
+            (
+                "todos",
+                "trg_todo_sync_upd",
+                &["id", "remind_fired", "remind_notify_mode", "version", "sync_uid", "sync_updated_at"],
+            ),
+            ("notes", "trg_note_sync_upd", &["id", "kind", "sync_uid", "sync_updated_at"]),
+            (
+                "snippets",
+                "trg_prompt_sync_upd",
+                &["id", "copy_count", "last_copied_at", "sync_uid", "sync_updated_at"],
+            ),
+            (
+                "resources",
+                "trg_bookmark_sync_upd",
+                &[
+                    "id", "kind", "icon", "args", "is_command", "remark", "remark_label", "sort_order",
+                    "last_launched_at", "zone_id", "sync_uid", "sync_updated_at",
+                ],
+            ),
+        ];
+        for (table, trig, local_only) in cases {
+            let cols = cols_of(table);
+            let listed = trigger_cols(trig);
+            for col in &cols {
+                let in_list = listed.iter().any(|c| c == col);
+                let known_local = local_only.contains(&col.as_str());
+                assert!(
+                    in_list || known_local,
+                    "{table}.{col} 既不在 {trig} 的同步列清单里，也不在已知本机专有列清单里——同步字段加列漏了"
+                );
+            }
+            for col in &listed {
+                assert!(cols.iter().any(|c| c == col), "{trig} 列清单里的 {col} 不在 {table} 表里");
+            }
+            // 标脏触发器（upd）与推戳触发器（ts）的列清单必须一致，否则会出现「标脏但不推戳」或反之
+            let ts = trig.replace("_upd", "_ts");
+            assert_eq!(listed, trigger_cols(&ts), "{trig} 与 {ts} 的列清单不一致");
+        }
+    }
+
+    /// 删除触发器顺手清掉该 uid 的行级 schema_rev（否则每删一行就永久留一条侧表记录）。
+    #[test]
+    fn sync_delete_clears_row_schema_rev() {
+        let conn = init_in_memory().unwrap();
+        conn.execute("INSERT INTO todos (title) VALUES ('要删')", []).unwrap();
+        let id = conn.last_insert_rowid();
+        let uid = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        conn.execute("UPDATE todos SET sync_uid = ?1 WHERE id = ?2", params![uid, id]).unwrap();
+        conn.execute(
+            "INSERT INTO sync_schema_rev (entity, uid, rev) VALUES ('todo', ?1, 2)",
+            params![uid],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM todos WHERE id = ?1", params![id]).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_schema_rev WHERE entity='todo' AND uid=?1", params![uid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "本地删除后行级 rev 不留在侧表里");
     }
 }

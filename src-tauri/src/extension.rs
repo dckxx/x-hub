@@ -1298,13 +1298,19 @@ pub async fn open_extension_window(app: tauri::AppHandle, id: String) -> Result<
         .map(|m| (m.w.max(360.0), m.h.max(260.0)))
         .unwrap_or((800.0, 600.0));
 
-    tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html".into()))
-        .title(manifest.name)
-        .inner_size(w, h)
-        .min_inner_size(360.0, 260.0)
-        .additional_browser_args(crate::ADDITIONAL_BROWSER_ARGS)
-        .build()
-        .map_err(|e| e.to_string())?;
+    let win =
+        tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html".into()))
+            .title(manifest.name)
+            .inner_size(w, h)
+            .min_inner_size(360.0, 260.0)
+            .additional_browser_args(crate::ADDITIONAL_BROWSER_ARGS)
+            .build()
+            .map_err(|e| e.to_string())?;
+
+    // 扩展独立窗里同样是扩展 iframe（跨源）：关掉 WebView2 默认右键菜单；
+    // DevTools 在 debug 构建保留、release 构建关闭（口径同主窗，见 lib.rs lockdown_app_webview）
+    let webview: &tauri::Webview = win.as_ref();
+    crate::lockdown_app_webview(webview);
 
     log::info!("扩展窗口已打开: {id} [{label}] {w}x{h}");
     Ok(())

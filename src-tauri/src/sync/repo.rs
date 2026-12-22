@@ -35,26 +35,35 @@ pub fn outbox_clear(conn: &Connection, entity: &str, rowid: i64) -> rusqlite::Re
 }
 
 /// 给 outbox 中 uid 为空的 upsert 行回填 ULID（推送前置步骤；SQLite 触发器造不出 ULID）。
-/// 返回回填数量。回填的 UPDATE 会再触发脏触发器，但 outbox 同键 upsert 幂等，无副作用。
+/// 返回回填数量。回填同时把仍为 NULL 的 `sync_updated_at` 补成解析 `updated_at` 得到的 ms
+/// （与 `row_sync_ms` 同口径）——脏触发器改为 `AFTER UPDATE OF <同步列>` 后，只改
+/// `sync_uid` 的内部 UPDATE 不再触发戳触发器，新行若不补就一直是 NULL。
 pub fn ensure_uids(conn: &Connection) -> rusqlite::Result<usize> {
     let mut filled = 0;
     for entity in super::ENTITIES {
         let Some(table) = super::table_of(entity) else { continue };
-        let pairs: Vec<(i64, i64)> = {
+        let pairs: Vec<(i64, i64, Option<i64>, String)> = {
             let mut stmt = conn.prepare(
                 &format!(
-                    "SELECT o.rowid_ref, t.id FROM sync_outbox o
+                    "SELECT o.rowid_ref, t.id, t.sync_updated_at, t.updated_at FROM sync_outbox o
                       JOIN {table} t ON t.id = o.rowid_ref
                      WHERE o.entity = ? AND o.op = 'upsert' AND t.sync_uid IS NULL
                      ORDER BY o.rowid_ref"
                 )
             )?;
-            let rows = stmt.query_map(params![entity], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            rows.collect::<rusqlite::Result<Vec<(i64, i64)>>>()?
+            let rows = stmt.query_map(params![entity], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            rows.collect::<rusqlite::Result<Vec<(i64, i64, Option<i64>, String)>>>()?
         };
-        for (_outbox_rowid, biz_id) in pairs {
+        for (_outbox_rowid, biz_id, sync_ms, updated_text) in pairs {
             let uid = ulid::Ulid::new().to_string();
             conn.execute(&format!("UPDATE {table} SET sync_uid = ? WHERE id = ?"), params![uid, biz_id])?;
+            if sync_ms.is_none() {
+                let ms = crate::db::parse_local_ts_ms(&updated_text).unwrap_or_else(super::engine::now_ms);
+                conn.execute(
+                    &format!("UPDATE {table} SET sync_updated_at = ? WHERE id = ? AND sync_updated_at IS NULL"),
+                    params![ms, biz_id],
+                )?;
+            }
             conn.execute(
                 "UPDATE sync_outbox SET uid = ? WHERE entity = ? AND rowid_ref = ?",
                 params![uid, entity, biz_id],

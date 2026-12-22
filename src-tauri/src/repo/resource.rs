@@ -223,14 +223,15 @@ pub fn touch(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// 按新顺序重新排列所有资源
+/// 按新顺序重新排列所有资源。
+/// sort_order / zone_id 是**本机布局**、不在同步载荷里：这些语句不碰 `updated_at`
+/// （触发器列清单也不含它们），拖拽排序、改分区不会推进 sync_updated_at、不进 outbox。
 pub fn reorder(conn: &Connection, ids: &[i64]) -> Result<()> {
-    let ts = now();
     let tx = conn.unchecked_transaction()?;
     for (order, id) in ids.iter().enumerate() {
         tx.execute(
-            "UPDATE resources SET sort_order = ?1, updated_at = ?2 WHERE id = ?3",
-            params![order as i64, ts, id],
+            "UPDATE resources SET sort_order = ?1 WHERE id = ?2",
+            params![order as i64, id],
         )?;
     }
     tx.commit()
@@ -238,12 +239,11 @@ pub fn reorder(conn: &Connection, ids: &[i64]) -> Result<()> {
 
 /// 批量改分区归属（右键「移动到分区」/ 删分区撤销恢复用），不动 sort_order
 pub fn set_zone(conn: &Connection, ids: &[i64], zone_id: Option<i64>) -> Result<()> {
-    let ts = now();
     let tx = conn.unchecked_transaction()?;
     for id in ids {
         tx.execute(
-            "UPDATE resources SET zone_id = ?1, updated_at = ?2 WHERE id = ?3",
-            params![zone_id, ts, id],
+            "UPDATE resources SET zone_id = ?1 WHERE id = ?2",
+            params![zone_id, id],
         )?;
     }
     tx.commit()
@@ -253,12 +253,11 @@ pub fn set_zone(conn: &Connection, ids: &[i64], zone_id: Option<i64>) -> Result<
 /// 每项同时携带目标分区——归属与顺序绝不拆成两次写，中途崩溃不会留下半态。
 /// 调用方需先校验 entries 覆盖全表且 zone_id 均存在（commands 层把关）。
 pub fn reorder_zoned(conn: &Connection, entries: &[(i64, Option<i64>)]) -> Result<()> {
-    let ts = now();
     let tx = conn.unchecked_transaction()?;
     for (order, (id, zone_id)) in entries.iter().enumerate() {
         tx.execute(
-            "UPDATE resources SET sort_order = ?1, zone_id = ?2, updated_at = ?3 WHERE id = ?4",
-            params![order as i64, zone_id, ts, id],
+            "UPDATE resources SET sort_order = ?1, zone_id = ?2 WHERE id = ?3",
+            params![order as i64, zone_id, id],
         )?;
     }
     tx.commit()

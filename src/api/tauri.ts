@@ -1369,6 +1369,16 @@ export interface SyncStatus {
   keyVersion: number
 }
 
+/** sync_cloud_stats：云端空间占用（/sync/state；只给「同步空间」统计展示用） */
+export interface SyncCloudStats {
+  /** 空间内记录总数（含墓碑，服务端口径） */
+  recordCount: number
+  /** 密文载荷总字节数（含墓碑、不含图片资产） */
+  bytes: number
+  /** 按实体的未删除记录统计；旧服务端没有此字段 = null，前端回退本机计数 */
+  entityStats: Record<string, { count: number; bytes: number }> | null
+}
+
 /** GET /sync/devices 的设备行（created_at / last_seen_at 为 ms；last_seen_at null = 从未连接） */
 export interface SyncDeviceInfo {
   id: string
@@ -1389,6 +1399,10 @@ export interface SyncNowResult {
   assets?: number
   /** 本轮下载回来的图片张数（换机/重装后补齐本地缺失的图） */
   assetsDownloaded?: number
+  /** 本地版本比远端新、已重新标脏并在本轮推回云端的条数（旧版后端不返回此键） */
+  localNewer?: number
+  /** 本轮因载荷 schema 升级而全量重推的条数（协议加新键后给云端存量补字段，只发生一次；旧版后端不返回此键） */
+  repushed?: number
 }
 
 /** sync_poll_pairing：pending / completed / expired / cancelled */
@@ -2211,6 +2225,8 @@ export const tauriApi = {
   // ---- 云同步（docs/sync-protocol.md §8.3 的 9 条命令）----
   /** 同步总状态（SyncPanel 首屏） */
   syncStatus: () => invoke<SyncStatus>('sync_status'),
+  /** 云端空间统计（同步空间四格 + 大小）；未配对/离线时抛错 */
+  syncCloudStats: () => invoke<SyncCloudStats>('sync_cloud_stats'),
   /** 开启云同步：设口令 → 派生 → 建空间；口令至少 8 位，失败抛中文错误 */
   syncEnable: (passphrase: string) =>
     invoke<{ spaceId: string; deviceId: string }>('sync_enable', { passphrase }),

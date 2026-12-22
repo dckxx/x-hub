@@ -686,10 +686,14 @@ pub fn normalize_notify_mode(mode: &str) -> &'static str {
 
 /// 设置提醒通知方式。**不改提醒时刻、不重置 remind_fired**：对已触发过的历史提醒，
 /// 换个模式不该把它重新引爆（重新武装只发生在改提醒时刻的排期路径，见 schedule）。
+///
+/// remind_notify_mode 是本机通知偏好、不在同步载荷里：不碰 `updated_at` / `version`
+/// （触发器列清单也不含它），这次写入不推进 sync_updated_at、不进 outbox——
+/// 否则「换个提醒方式」就会把本地戳推到手机编辑之后，让手机的新内容被静默丢弃。
 pub fn set_notify_mode(conn: &Connection, id: i64, mode: &str) -> Result<Todo> {
     conn.execute(
-        "UPDATE todos SET remind_notify_mode = ?1, updated_at = ?2, version = version + 1 WHERE id = ?3",
-        params![normalize_notify_mode(mode), now(), id],
+        "UPDATE todos SET remind_notify_mode = ?1 WHERE id = ?2",
+        params![normalize_notify_mode(mode), id],
     )?;
     get(conn, id)
 }

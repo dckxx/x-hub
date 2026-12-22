@@ -66,6 +66,25 @@ pub fn sync_status(state: State<'_, DbState>) -> Result<Value, String> {
     }))
 }
 
+/// 云端空间统计（`/sync/state` 的 record_count / bytes / entity_stats）。
+///
+/// 只给设置 → 云同步「同步空间」展示用：四类数量取 `entity_stats`（未删除记录；旧服务端
+/// 没有这个键时前端回退本机计数），「总计」= 四类之和，「大小」= `bytes`（空间内密文载荷
+/// 总字节，含墓碑、不含图片资产）。只读一次网络、不改本地数据；失败由前端显示占位。
+#[tauri::command]
+pub async fn sync_cloud_stats(state: State<'_, DbState>) -> Result<Value, String> {
+    let (device_id, token) = device_creds()?;
+    let resp = api::device_get("/sync/state", &token, &device_id)
+        .await
+        .map_err(|e| auth_error(&state, e))?;
+    Ok(json!({
+        "recordCount": resp["record_count"].as_u64().unwrap_or(0),
+        "bytes": resp["bytes"].as_u64().unwrap_or(0),
+        // 旧服务端没有 entity_stats：保留 null，让前端知道要回退本机统计
+        "entityStats": resp.get("entity_stats").cloned().unwrap_or(Value::Null),
+    }))
+}
+
 /// 开启云同步：设口令 → 派生 → 建空间 / 轮换桌面设备 → 绑定恢复校验值 → 落 meta 与钥匙串。
 ///
 /// 两条硬约束：
@@ -248,6 +267,9 @@ pub async fn sync_now(app: AppHandle, state: State<'_, DbState>) -> Result<Value
     };
     let mut applied_total = 0usize;
     let mut failed_total = 0usize;
+    // 本地版本比远端新、已重新标脏等下轮推回云端的条数：界面要明确提示
+    //（否则用户只会看到「同步完成」，不知道自己这边有改动没上去）
+    let mut local_newer_total = 0usize;
     // 父行还没落库而暂时应用不了的记录：留在内存里，整轮拉完再补一次（不再多发一次 HTTP 猜窗口）
     let mut deferred_changes: Vec<serde_json::Value> = Vec::new();
     // 当前版本的行解不开 = 钥匙不对（口令错 / 被篡改）。此时游标必须停在这一页之前，
@@ -272,6 +294,7 @@ pub async fn sync_now(app: AppHandle, state: State<'_, DbState>) -> Result<Value
             let (stats, def) = engine::apply_remote_changes(&conn, &record_key, &changes, key_version).map_err(err_str)?;
             applied_total += stats.applied + stats.tombstoned;
             failed_total += stats.failed;
+            local_newer_total += stats.local_newer;
             failed_current = stats.failed_current;
             for uid in def {
                 if let Some(c) = changes.iter().find(|c| c["uid"].as_str() == Some(uid.as_str())) {
@@ -289,7 +312,7 @@ pub async fn sync_now(app: AppHandle, state: State<'_, DbState>) -> Result<Value
         if failed_current > 0 {
             // 有当前版本的行解不开：停在本页之前，下轮重试同一页
             log::warn!(
-                "[云同步] 本页有 {failed_current} 条当前版本记录解不开（since={pull_seq}），游标停在此页前重试"
+                "[云同步] 本页有 {failed_current} 条当前版本记录处理失败（解密或应用失败，详见 engine 的「远端记录」日志；since={pull_seq}），游标停在此页前重试"
             );
             break;
         }
@@ -311,9 +334,30 @@ pub async fn sync_now(app: AppHandle, state: State<'_, DbState>) -> Result<Value
         if let Ok((stats, _)) = engine::apply_remote_changes(&conn, &record_key, &deferred_changes, key_version) {
             applied_total += stats.applied + stats.tombstoned;
             failed_total += stats.failed;
+            local_newer_total += stats.local_newer;
         }
     }
     { let conn = lock(&state)?; repo::meta_set(&conn, engine::META_PULL_SEQ, &pull_seq.to_string()).map_err(err_str)?; }
+
+    // ---- 载荷 schema 落后 → 一次性全量重推（必须在 pull 之后，见 engine::repush_if_schema_stale）----
+    // 标脏失败只记日志、不阻断本轮同步（下轮再试）；版本号在下方 push 全部成功后才写。
+    let repush: Option<usize> = {
+        let conn = lock(&state)?;
+        engine::repush_if_schema_stale(&conn).unwrap_or_else(|e| {
+            log::warn!("[云同步] 载荷 schema 重推检查失败: {e}");
+            None
+        })
+    };
+    if let Some(n) = repush {
+        log::info!("[云同步] 载荷 schema 版本低于 v{}，本轮重推 {} 条", engine::SCHEMA_REV, n);
+    }
+    let repushed = repush.unwrap_or(0);
+
+    // 行级 schema_rev 的回执：ok / equal 用服务端回的 rev；rejected / 本地预检超限的
+    // 条目也写 SCHEMA_REV——它们已从 outbox 丢弃、不会重试，不记的话下一轮
+    // repush_if_schema_stale 的 rev 兜底会把它们重新标脏，变成每轮都重推一次。
+    // stale（本端旧了）不记：下轮 pull 吸收远端版本后自然收敛。
+    let mut rev_acks: Vec<(String, Option<String>, i64)> = Vec::new();
 
     // ---- push ----
     // 分批：条数与字节双预算（见 engine::PUSH_BATCH_*）。批间必须留出服务端的
@@ -342,6 +386,9 @@ pub async fn sync_now(app: AppHandle, state: State<'_, DbState>) -> Result<Value
             rejected_total += batch.oversize.len();
             for e in &batch.oversize {
                 rejected_list.push(format!("{}:{}", e.entity, e.uid.as_deref().unwrap_or("?")));
+                // 记「已按当前 schema 尝试过」：超限行已被丢弃、不会重试，
+                // 否则 rev 兜底会在下一轮把这条重新标脏、再加密一遍
+                rev_acks.push((e.entity.clone(), e.uid.clone(), engine::SCHEMA_REV));
             }
             let conn = lock(&state)?;
             engine::clear_consumed(&conn, &batch.oversize).map_err(err_str)?;
@@ -399,9 +446,16 @@ pub async fn sync_now(app: AppHandle, state: State<'_, DbState>) -> Result<Value
             // items 与 consumed 逐条对齐（engine::build_push_items 保证），下标可直接回查
             let Some(entry) = batch.consumed.get(i) else { break };
             match r["status"].as_str() {
-                Some("ok") => { consumed.push(entry.clone()); pushed += 1; }
-                // equal = 服务端已是同一版本，收敛完成
-                Some("equal") => consumed.push(entry.clone()),
+                Some("ok") => {
+                    consumed.push(entry.clone());
+                    pushed += 1;
+                    rev_acks.push((entry.entity.clone(), entry.uid.clone(), r["schema_rev"].as_i64().unwrap_or(engine::SCHEMA_REV)));
+                }
+                // equal = 服务端已是同一版本，收敛完成；记服务端当前 rev（老服务端不带键 → 按当前）
+                Some("equal") => {
+                    consumed.push(entry.clone());
+                    rev_acks.push((entry.entity.clone(), entry.uid.clone(), r["schema_rev"].as_i64().unwrap_or(engine::SCHEMA_REV)));
+                }
                 // rejected = 服务端判定这条数据本身不可接受（非法 uid / 单条超上限等）。
                 // 重试永远不会成功，**必须丢弃**：留着它当队列头会让后面所有条目
                 // 永久推不上去（2026-11 实测：一条 476KB 笔记堵死整台设备）。
@@ -410,6 +464,8 @@ pub async fn sync_now(app: AppHandle, state: State<'_, DbState>) -> Result<Value
                     rejected_total += 1;
                     rejected_list.push(format!("{}:{}", entry.entity, entry.uid.as_deref().unwrap_or("?")));
                     consumed.push(entry.clone());
+                    // 同上：拒收是永久失败，行级 rev 记成当前，别让 rev 兜底每轮重推
+                    rev_acks.push((entry.entity.clone(), entry.uid.clone(), engine::SCHEMA_REV));
                     log::warn!(
                         "[云同步] 服务端拒收，已跳过: entity={} uid={} reason={}",
                         entry.entity,
@@ -427,6 +483,32 @@ pub async fn sync_now(app: AppHandle, state: State<'_, DbState>) -> Result<Value
         if retry_later || results.len() < batch.consumed.len() { break; }
         // 还有下一批：等过服务端 2s 的推送频率窗口（首次全量推送可能连续几十批）
         tokio::time::sleep(std::time::Duration::from_millis(engine::PUSH_MIN_INTERVAL_MS)).await;
+    }
+    // 推成功的行记下服务端确认的 schema_rev（uid 为空的条目——从没拿到 uid 就删掉的行——跳过）。
+    // 写失败只记日志：rev 表只是加速收敛的缓存，漏记一行的代价是下轮多重推一次。
+    if !rev_acks.is_empty() {
+        let conn = lock(&state)?;
+        for (entity, uid, rev) in &rev_acks {
+            let Some(uid) = uid else { continue };
+            if let Err(e) = engine::set_row_schema_rev(&conn, entity, uid, *rev) {
+                log::warn!("[云同步] 写行级 schema_rev 失败: entity={entity} uid={uid} {e}");
+            }
+        }
+    }
+    // 重推的收尾：push 循环结束且没有失败、outbox 已清空 → 云端已是当前 schema，写版本号。
+    // - rejected 不阻塞（已被 clear_consumed 清掉，outbox 为空即视为完成）；
+    // - stale → push_failed > 0 → 不写，下轮 pull 吸收远端新版本后继续推；
+    // - 轮数上限（50 轮 × 100 条）中断 → outbox 非空 → 不写，下轮 sync_now 续推
+    //   （已推成功的行会被再推一次，内容相同、戳不变，服务端判 equal，无害）；
+    // - 同步期间用户的本地编辑也会让 outbox 非空，同样留给下轮。
+    if repush.is_some() {
+        if push_failed == 0 {
+            let conn = lock(&state)?;
+            let pending: i64 = conn.query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0)).map_err(err_str)?;
+            if pending == 0 {
+                repo::meta_set(&conn, engine::META_PAYLOAD_SCHEMA_VERSION, &engine::SCHEMA_REV.to_string()).map_err(err_str)?;
+            }
+        }
     }
 
     // ---- 图片资产：先下载本地缺失的，再补传云端缺的 ----
@@ -590,6 +672,11 @@ pub async fn sync_now(app: AppHandle, state: State<'_, DbState>) -> Result<Value
         "assets": assets_uploaded,
         // 本轮下载回来的图片张数（换机/重装时补齐本地缺失的图）
         "assetsDownloaded": assets_downloaded,
+        // 本地版本更新、已重新标脏并在本轮推回云端的条数（旧版 desktop 不返回此键，前端按 0 处理）
+        "localNewer": local_newer_total,
+        // 本轮因载荷 schema 升级而全量重推的条数（前端据此提示「含 N 条协议升级重推」，
+        // 免得用户看到突然推了几百条以为是故障；旧版 desktop 不返回此键，前端按 0 处理）
+        "repushed": repushed,
     }))
 }
 

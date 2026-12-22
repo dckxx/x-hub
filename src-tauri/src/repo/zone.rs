@@ -6,8 +6,6 @@
 use crate::models::ResourceZone;
 use rusqlite::{params, Connection};
 
-use super::now;
-
 fn row_to_zone(row: &rusqlite::Row) -> rusqlite::Result<ResourceZone> {
     Ok(ResourceZone {
         id: row.get(0)?,
@@ -101,9 +99,11 @@ pub fn delete(conn: &mut Connection, id: i64) -> Result<(), String> {
     if exists == 0 {
         return Err(format!("NOT_FOUND: 分区 {id} 不存在"));
     }
+    // zone_id 是本机布局、不在同步载荷里：不碰 updated_at（触发器列清单也不含它），
+    // 删分区不会让成员书签推进 sync_updated_at、不进 outbox。
     tx.execute(
-        "UPDATE resources SET zone_id = NULL, updated_at = ?1 WHERE zone_id = ?2",
-        params![now(), id],
+        "UPDATE resources SET zone_id = NULL WHERE zone_id = ?1",
+        params![id],
     )
     .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM resource_zones WHERE id = ?1", params![id])

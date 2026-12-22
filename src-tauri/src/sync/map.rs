@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use crate::db::{format_local_ts_ms, parse_local_ts_ms};
 use crate::models::{Note, Resource, Snippet, Todo};
+use crate::sync::engine::SCHEMA_REV;
 use crate::sync::repo;
 
 /// 应用远端载荷的结果（引擎据此决定是否延迟重试子待办）
@@ -57,9 +58,9 @@ fn ts_ms(text: &str) -> Value {
 ///
 /// 背景（2026-12-06 实测分叉 659ms）：引擎用 `sync_updated_at` 作为信封时间戳
 /// （LWW 依据 + 进 AEAD 的 AAD），而各 `*_payload` 过去直接写业务列的 `updated_at`。
-/// 这两个值在「只改了本地专有列」时会分叉——例如 `mark_remind_fired` /
-/// `resource::touch` / `record_copy` 只 UPDATE 某一列、不碰 `updated_at`，
-/// 但触发器仍会把 `sync_updated_at` 往前推。
+/// 这两个值会分叉：信封戳是整数 ms（触发器写入，且严格单调 +1），业务列是文本 ms；
+/// 旧触发器还会在只改本地专有列时推进信封戳（2026-12-21 已改为 `AFTER UPDATE OF
+/// <同步列>`，本地列不再推进，见 db.rs）。
 ///
 /// 分叉的后果：对端用 `信封值` 解密（AAD 校验通过），却把 `载荷值` 写进本地
 /// `sync_updated_at`——于是同一份数据在两台设备上的 LWW 时间戳不一致，
@@ -132,18 +133,43 @@ fn todo_tags_read(conn: &Connection, todo_id: i64) -> Value {
     Value::Array(tags)
 }
 
+/// 接收侧写回待办标签：全量替换本条的关联（先清后建，与对端的「标签快照」语义一致）。
+///
+/// 颜色口径（2026-12-22 修「只改颜色对端不更新」）：同名标签命中时，载荷**带非空 color**
+/// 才更新 `todo_tags.color`——标签是全局对象，一条待办的快照改了它的颜色，对端理应跟上；
+/// 载荷缺 color 键（旧客户端）或 color 为空串（未设色 / 默认色，如小程序没改过色的标签）
+/// 则不动，免得把用户在本地挑好的颜色冲成默认值。
 fn todo_tags_write(conn: &Connection, todo_id: i64, tags: &Value) {
+    // 先记下这条待办原先挂的标签名：写完新关联后只清理「这次被换掉的旧名」里已无任何
+    // 关联的标签（对端改名后旧名残留）。**不能全表删零关联标签**——用户刚建还没用、
+    // 或删掉最后一条待办后留下的标签定义都是合法数据（repo::todo_tag 的测试明确保留它们）。
+    let old_names: Vec<String> = match conn.prepare(
+        "SELECT t.name FROM todo_tags t JOIN todo_tag_links l ON l.tag_id = t.id WHERE l.todo_id = ?1",
+    ) {
+        Ok(mut stmt) => stmt
+            .query_map(params![todo_id], |r| r.get(0))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
     conn.execute("DELETE FROM todo_tag_links WHERE todo_id = ?1", params![todo_id]).ok();
     for t in tags.as_array().unwrap_or(&vec![]) {
         let (name, color) = match (t.get("name").and_then(Value::as_str), t.get("color").and_then(Value::as_str)) {
             (Some(n), c) => (n, c.unwrap_or("")),
             _ => continue,
         };
+        let incoming_color: Option<&str> = t.get("color").and_then(Value::as_str);
         let existing: Option<i64> = conn
             .query_row("SELECT id FROM todo_tags WHERE name = ?1", params![name], |r| r.get(0))
             .ok();
         let tag_id = match existing {
-            Some(id) => id,
+            Some(id) => {
+                // 空串 = 未设色 / 默认色（小程序没改过色的标签会这么发）：不覆盖本地自选颜色
+                if let Some(color) = incoming_color.filter(|c| !c.is_empty()) {
+                    conn.execute("UPDATE todo_tags SET color = ?2 WHERE id = ?1", params![id, color]).ok();
+                }
+                id
+            }
             None => {
                 if conn
                     .execute("INSERT INTO todo_tags (name, color) VALUES (?1, ?2)", params![name, color])
@@ -160,12 +186,31 @@ fn todo_tags_write(conn: &Connection, todo_id: i64, tags: &Value) {
         )
         .ok();
     }
+    for name in old_names {
+        if let Err(e) = conn.execute(
+            "DELETE FROM todo_tags WHERE name = ?1 AND id NOT IN (SELECT tag_id FROM todo_tag_links)",
+            params![name],
+        ) {
+            log::warn!("[云同步] 清理被换掉的旧待办标签失败: {name} {e}");
+        }
+    }
 }
 
 /// 笔记标签写入（find-or-create 到 `tags` 表 + `note_tags` 关联）。
 /// 载荷里标签是名字数组（桌面 tags 表没有颜色）；手机端若传对象形态也认。
 /// ⚠️ 只在载荷**带 tags 键**时调用——旧载荷/精简载荷不带这个键，不能当成「标签被清空」。
 fn note_tags_write(conn: &Connection, note_id: i64, tags: &Value) {
+    // 同待办侧：只清理这条笔记这次被换掉的旧标签名里、已无任何关联的非内置标签，
+    // 不碰与本次应用无关的零关联标签（用户建好还没用、或删掉最后一条笔记后留下的定义）。
+    let old_names: Vec<String> = match conn.prepare(
+        "SELECT t.name FROM tags t JOIN note_tags l ON l.tag_id = t.id WHERE l.note_id = ?1",
+    ) {
+        Ok(mut stmt) => stmt
+            .query_map(params![note_id], |r| r.get(0))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
     conn.execute("DELETE FROM note_tags WHERE note_id = ?1", params![note_id]).ok();
     for t in tags.as_array().unwrap_or(&vec![]) {
         let name = t
@@ -194,6 +239,14 @@ fn note_tags_write(conn: &Connection, note_id: i64, tags: &Value) {
             params![note_id, tag_id],
         )
         .ok();
+    }
+    for name in old_names {
+        if let Err(e) = conn.execute(
+            "DELETE FROM tags WHERE name = ?1 AND builtin = 0 AND id NOT IN (SELECT tag_id FROM note_tags)",
+            params![name],
+        ) {
+            log::warn!("[云同步] 清理被换掉的旧笔记标签失败: {name} {e}");
+        }
     }
 }
 
@@ -236,7 +289,7 @@ pub fn todo_payload(conn: &Connection, t: &Todo) -> String {
         "tags": todo_tags_read(conn, t.id),
     });
     let payload = json!({
-        "v": 1,
+        "v": SCHEMA_REV,
         "kind": "todo",
         "uid": uid,
         "fields": fields,
@@ -464,7 +517,7 @@ pub fn note_payload(conn: &Connection, n: &Note) -> String {
         }
     }
     let payload = json!({
-        "v": 1,
+        "v": SCHEMA_REV,
         "kind": "note",
         "uid": uid,
         "fields": {
@@ -505,7 +558,17 @@ pub fn apply_note(conn: &Connection, payload: &Value) -> Result<ApplyOutcome, St
     let existing: Option<i64> = conn
         .query_row("SELECT id FROM notes WHERE sync_uid = ?1", params![uid], |r| r.get(0))
         .ok();
-    let folder_id = val("folder").as_str().and_then(|p| folder_id_of_path(conn, p));
+    // 区分「缺键」与「显式 null」（与 apply_bookmark 的 category/description 同一哨兵口径）：
+    //   · 缺键 = 对端不掌握这个字段（旧载荷 / 还没建模 folder 的小程序版本）→ 保留本地 folder_id
+    //   · 显式 null / 空串 = 用户把笔记移出了文件夹 → 移到树根（NULL）
+    //   · 路径串 = 移到该路径（缺失的文件夹按需补建）
+    // 旧实现 `val("folder").as_str()` 对缺键与 null 都得 None、一律写 NULL——
+    // 旧设备只要推一次标题改动，桌面端精心整理的文件夹归属就被抹成「未归类」。
+    let folder_id: Option<Option<i64>> = match fields.get("folder") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => Some(v.as_str().and_then(|p| folder_id_of_path(conn, p))),
+    };
     let opt_text = |k: &str| val(k).as_str().map(str::to_owned);
     let created_text = ts_text(val("created_at")).unwrap_or_else(|| updated_text.clone());
     // 形态只认 text / sheet，其余（旧载荷缺字段）按 text
@@ -515,16 +578,20 @@ pub fn apply_note(conn: &Connection, payload: &Value) -> Result<ApplyOutcome, St
     };
 
     if let Some(id) = existing {
+        // folder_id 用哨兵开关：带 ?5=1 才改写。不能写成 `CASE WHEN ?5 IS NULL`——
+        // 那会把「显式移到根」（值本身就是 NULL）误判成缺键而保留旧值。
         conn.execute(
-            "UPDATE notes SET title=?1, content=?2, created_at=?3, updated_at=?4, folder_id=?5,
-               source_url=?6, deleted_at=NULL, icon=?7, sort_order=?8, kind=?9, sync_updated_at=?10
-             WHERE id=?11",
+            "UPDATE notes SET title=?1, content=?2, created_at=?3, updated_at=?4,
+                folder_id=CASE WHEN ?5 = 1 THEN ?6 ELSE folder_id END,
+                source_url=?7, deleted_at=NULL, icon=?8, sort_order=?9, kind=?10, sync_updated_at=?11
+             WHERE id=?12",
             params![
                 val("title").as_str().unwrap_or(""),
                 val("content").as_str().unwrap_or(""),
                 created_text,
                 updated_text,
-                folder_id,
+                folder_id.is_some() as i64,
+                folder_id.flatten(),
                 opt_text("source_url").unwrap_or_default(),
                 opt_text("icon"),
                 val("sort_order").as_i64(),
@@ -550,7 +617,8 @@ pub fn apply_note(conn: &Connection, payload: &Value) -> Result<ApplyOutcome, St
             val("content").as_str().unwrap_or(""),
             created_text,
             updated_text,
-            folder_id,
+            // 新建行没有「原值」可保留：缺键就是树根
+            folder_id.flatten(),
             opt_text("source_url").unwrap_or_default(),
             opt_text("icon"),
             val("sort_order").as_i64(),
@@ -587,7 +655,7 @@ pub fn bookmark_payload(conn: &Connection, r: &Resource) -> String {
         .ok();
     let uid = uid.unwrap_or_default();
     json!({
-        "v": 1,
+        "v": SCHEMA_REV,
         "kind": "bookmark",
         "uid": uid,
         "fields": {
@@ -802,7 +870,7 @@ pub fn prompt_payload(conn: &Connection, p: &Snippet) -> String {
         .ok();
     let uid = uid.unwrap_or_default();
     let payload = json!({
-        "v": 1,
+        "v": SCHEMA_REV,
         "kind": "prompt",
         "uid": uid,
         "fields": {
@@ -1003,10 +1071,13 @@ mod tests {
 
     /// 回归：载荷的 updated_at 必须取信封值，而不是业务列 updated_at。
     ///
-    /// 背景（2026-12-06 实测分叉 659ms）：只改本地专有列时（`mark_remind_fired`、
-    /// `resource::touch`），业务列 `updated_at` 不变但触发器推进了 `sync_updated_at`。
-    /// 旧实现让两者分叉：对端用信封值解密、却把载荷值当作新的 LWW 时间戳写库，
-    /// 同一份数据在两台设备上的时间戳从此不一致，多设备下会反复「谁更新」抖动。
+    /// 背景（2026-12-06 实测分叉 659ms）：旧触发器对任何 UPDATE 都推进 `sync_updated_at`，
+    /// 只改本地专有列（`resource::touch`）时业务列 `updated_at` 不变、信封戳却往前走，
+    /// 两者分叉后对端用信封值解密、却把载荷值当新的 LWW 时间戳写库，多设备下反复「谁更新」。
+    /// 2026-12-21 起触发器改为 `AFTER UPDATE OF <同步列>`：本地专有列不再推进信封戳，
+    /// 所以这里改成用**同步列**（`name`）的编辑来制造「信封 ≠ 业务列」——编辑会同时推
+    /// `updated_at` 和 `sync_updated_at`，但两者精度不同（文本 ms vs 整数 ms），仍能验证
+    /// 载荷跟随的是信封值。另断言 touch 之后信封戳纹丝不动（本地列不标脏）。
     #[test]
     fn payload_timestamp_follows_envelope_not_business_column() {
         let conn = db::init_in_memory().unwrap();
@@ -1018,10 +1089,23 @@ mod tests {
             None, None, None, None, None, None, None,
         )
         .unwrap();
-        // touch 只写 last_launched_at，不碰 updated_at；触发器会把 sync_updated_at 推进
+        repo::ensure_uids(&conn).unwrap();
+        // create 的 INSERT 触发器已经把它塞进 outbox 了，先清掉再验证 touch
+        repo::outbox_clear(&conn, "bookmark", r.id).unwrap();
+        let before: i64 = conn
+            .query_row("SELECT sync_updated_at FROM resources WHERE id = ?1", params![r.id], |r| r.get(0))
+            .unwrap();
+        // touch 只写 last_launched_at（本机统计）：不碰 updated_at，也不该推进信封戳
         std::thread::sleep(std::time::Duration::from_millis(5));
         crate::repo::resource::touch(&conn, r.id).unwrap();
+        let after_touch: i64 = conn
+            .query_row("SELECT sync_updated_at FROM resources WHERE id = ?1", params![r.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, after_touch, "本地专有列（last_launched_at）不该推进 sync_updated_at");
+        assert_eq!(repo::outbox_list(&conn, 10).unwrap().len(), 0, "touch 不该标脏");
 
+        // 编辑同步列：updated_at 与 sync_updated_at 都推进，载荷必须取信封值
+        conn.execute("UPDATE resources SET name = '站点2' WHERE id = ?1", params![r.id]).unwrap();
         let row = crate::repo::resource::get(&conn, r.id).unwrap();
         let payload: Value = serde_json::from_str(&bookmark_payload(&conn, &row)).unwrap();
         let payload_ms = payload["fields"]["updated_at"].as_i64().unwrap();
@@ -1102,6 +1186,79 @@ mod tests {
             .query_row("SELECT name FROM note_folders WHERE id = ?1", params![got.folder_id.unwrap()], |r| r.get(0))
             .unwrap();
         assert_eq!(fname, "项目");
+    }
+
+    /// 载荷缺 `folder` 键时必须**保留**本地 folder_id；显式 null / 空串才是移到根；带路径才移到该路径。
+    ///
+    /// 背景：旧设备 / 尚未建模 folder 的小程序版本推来的载荷没有这个键，旧实现一律写 NULL，
+    /// 「手机改个标题」就把桌面端整理好的文件夹归属抹成未归类。
+    #[test]
+    fn apply_note_missing_folder_key_keeps_local_folder() {
+        let conn = db::init_in_memory().unwrap();
+        let work = crate::repo::note_folder::create(&conn, "工作", None).unwrap();
+        let life = crate::repo::note_folder::create(&conn, "生活", None).unwrap();
+        let note = crate::repo::note::create_in(&conn, "标题", "正文", Some(work.id), "").unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let uid = repo::uid_of(&conn, "note", note.id).ok().flatten().unwrap();
+        let base_ms: i64 = parse_local_ts_ms(&note.updated_at).unwrap_or(1_700_000_000_000);
+
+        let apply = |extra: Value, ms: i64| -> ApplyOutcome {
+            // 基础字段 + 按需塞进 folder 键（extra 为 Null 表示完全不带这个键）
+            let mut fields = json!({ "title": "新标题", "content": "新正文", "updated_at": ms });
+            if let Some((k, v)) = extra.as_object().and_then(|m| m.keys().next().map(|k| (k.clone(), m[k].clone()))) {
+                fields[k] = v;
+            }
+            let payload = json!({ "v": 1, "kind": "note", "uid": uid, "fields": fields, "x": {} });
+            repo::apply_begin(&conn).unwrap();
+            let out = apply_note(&conn, &payload).unwrap();
+            repo::apply_end(&conn).unwrap();
+            out
+        };
+        let folder_of = |id: i64| -> Option<i64> {
+            conn.query_row("SELECT folder_id FROM notes WHERE id = ?1", params![id], |r| r.get(0)).unwrap()
+        };
+
+        // ① 缺键（旧载荷）→ 保留「工作」
+        assert_eq!(apply(Value::Null, base_ms + 1000), ApplyOutcome::Updated);
+        assert_eq!(folder_of(note.id), Some(work.id), "缺 folder 键必须保留本地文件夹归属");
+        let title: String = conn.query_row("SELECT title FROM notes WHERE id = ?1", params![note.id], |r| r.get(0)).unwrap();
+        assert_eq!(title, "新标题", "其它字段照常更新");
+
+        // ② 显式 null → 移到树根
+        assert_eq!(apply(json!({ "folder": Value::Null }), base_ms + 2000), ApplyOutcome::Updated);
+        assert_eq!(folder_of(note.id), None, "显式 null = 用户把笔记移出了文件夹");
+
+        // 放回「生活」，再测空串与路径
+        conn.execute("UPDATE notes SET folder_id = ?1 WHERE id = ?2", params![life.id, note.id]).unwrap();
+
+        // ③ 空串 → 同样移到树根
+        assert_eq!(apply(json!({ "folder": "" }), base_ms + 3000), ApplyOutcome::Updated);
+        assert_eq!(folder_of(note.id), None, "空串 = 移到根");
+
+        // ④ 带路径 → 移到该路径，本地没有的文件夹按需补建
+        assert_eq!(apply(json!({ "folder": "工作/项目X" }), base_ms + 4000), ApplyOutcome::Updated);
+        let got = folder_of(note.id).expect("带路径必须落到文件夹");
+        let (name, parent): (String, Option<i64>) = conn
+            .query_row("SELECT name, parent_id FROM note_folders WHERE id = ?1", params![got], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(name, "项目X");
+        assert_eq!(parent, Some(work.id), "路径按 / 分段，父文件夹复用已有的「工作」");
+    }
+
+    /// 新建行（INSERT 路径）没有原值可保留：缺 folder 键就是树根，不能 panic 也不能写错
+    #[test]
+    fn apply_note_insert_without_folder_key_goes_to_root() {
+        let conn = db::init_in_memory().unwrap();
+        let payload = json!({
+            "v": 1, "kind": "note", "uid": "01NEWWITHOUTFOLDER",
+            "fields": { "title": "t", "content": "c", "updated_at": 1_700_000_000_000i64 },
+            "x": {},
+        });
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_note(&conn, &payload).unwrap(), ApplyOutcome::Inserted);
+        repo::apply_end(&conn).unwrap();
+        let got = crate::repo::note::list(&conn).unwrap().remove(0);
+        assert_eq!(got.folder_id, None);
     }
 
     /// 表格笔记的形态与标签必须随载荷过去：形态丢了会在对端退化成文本笔记（正文只剩协议 URL），
@@ -1674,5 +1831,247 @@ mod tests {
 
     fn note_updated_ms(payload: &Value) -> i64 {
         payload["fields"]["updated_at"].as_i64().unwrap()
+    }
+
+    /// 某条笔记当前挂的标签名（按名排序）
+    fn note_tag_names(conn: &Connection, note_id: i64) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT t.name FROM tags t JOIN note_tags l ON l.tag_id = t.id WHERE l.note_id = ?1 ORDER BY t.name")
+            .unwrap();
+        let rows = stmt.query_map(params![note_id], |r| r.get::<_, String>(0)).unwrap();
+        rows.filter_map(|r| r.ok()).collect()
+    }
+
+    fn tag_color(conn: &Connection, name: &str) -> String {
+        conn.query_row("SELECT color FROM todo_tags WHERE name = ?1", params![name], |r| r.get(0)).unwrap()
+    }
+
+    fn tag_exists(conn: &Connection, name: &str) -> bool {
+        conn.query_row("SELECT 1 FROM todo_tags WHERE name = ?1", params![name], |_| Ok(())).is_ok()
+    }
+
+    fn note_tag_exists(conn: &Connection, name: &str) -> bool {
+        conn.query_row("SELECT 1 FROM tags WHERE name = ?1", params![name], |_| Ok(())).is_ok()
+    }
+
+    fn tag_is_builtin(conn: &Connection, name: &str) -> bool {
+        conn.query_row("SELECT builtin FROM tags WHERE name = ?1", params![name], |r| r.get::<_, i64>(0)).unwrap() == 1
+    }
+
+    /// 构造一条带标签快照的 todo 载荷（走更新路径）
+    fn todo_payload_with_tags(conn: &Connection, todo_id: i64, tags: Value) -> Value {
+        let todo = crate::repo::todo::get(conn, todo_id).unwrap();
+        let mut payload: Value = serde_json::from_str(&todo_payload(conn, &todo)).unwrap();
+        payload["fields"]["tags"] = tags;
+        // 抬戳确保走 UPDATE 路径（apply_todo 内部比戳）
+        payload["fields"]["updated_at"] = json!(payload["fields"]["updated_at"].as_i64().unwrap() + 1000);
+        payload
+    }
+
+    /// 修「待办标签只改颜色、对端同名标签颜色不变」：同名命中 + 载荷带 color → 更新颜色
+    #[test]
+    fn apply_todo_updates_color_of_same_name_tag() {
+        let conn = db::init_in_memory().unwrap();
+        crate::repo::todo::create(&conn, "待办", None, None).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let todo = crate::repo::todo::list(&conn).unwrap().remove(0);
+        let tag = crate::repo::todo_tag::create(&conn, "工作", "#999999").unwrap();
+        crate::repo::todo_tag::set_todo_tags(&conn, todo.id, &[tag.id]).unwrap();
+        assert_eq!(tag_color(&conn, "工作"), "#999999");
+
+        let from_phone = todo_payload_with_tags(&conn, todo.id, json!([{ "name": "工作", "color": "#ff0000" }]));
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_todo(&conn, &from_phone).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+
+        assert_eq!(tag_color(&conn, "工作"), "#ff0000", "同名标签颜色要跟着载荷更新");
+        assert_eq!(todo_tag_names(&conn, todo.id), vec!["工作".to_string()], "关联不变");
+    }
+
+    /// 载荷**缺 color 键**（旧客户端）→ 不碰本地已有的颜色，不能冲成空串
+    #[test]
+    fn apply_todo_tag_without_color_key_keeps_local_color() {
+        let conn = db::init_in_memory().unwrap();
+        crate::repo::todo::create(&conn, "待办", None, None).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let todo = crate::repo::todo::list(&conn).unwrap().remove(0);
+        let tag = crate::repo::todo_tag::create(&conn, "工作", "#123456").unwrap();
+        crate::repo::todo_tag::set_todo_tags(&conn, todo.id, &[tag.id]).unwrap();
+
+        let from_phone = todo_payload_with_tags(&conn, todo.id, json!([{ "name": "工作" }]));
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_todo(&conn, &from_phone).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+
+        assert_eq!(tag_color(&conn, "工作"), "#123456", "缺 color 键不得改色");
+        assert_eq!(todo_tag_names(&conn, todo.id), vec!["工作".to_string()]);
+    }
+
+    /// 载荷 color 为空串（小程序没改过色的标签会这么发）→ 同样不覆盖本地自选颜色
+    #[test]
+    fn apply_todo_tag_with_empty_color_keeps_local_color() {
+        let conn = db::init_in_memory().unwrap();
+        crate::repo::todo::create(&conn, "待办", None, None).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let todo = crate::repo::todo::list(&conn).unwrap().remove(0);
+        let tag = crate::repo::todo_tag::create(&conn, "工作", "#123456").unwrap();
+        crate::repo::todo_tag::set_todo_tags(&conn, todo.id, &[tag.id]).unwrap();
+
+        let from_phone = todo_payload_with_tags(&conn, todo.id, json!([{ "name": "工作", "color": "" }]));
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_todo(&conn, &from_phone).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+
+        assert_eq!(tag_color(&conn, "工作"), "#123456", "空串 color 不得把本地自选颜色清掉");
+        assert_eq!(todo_tag_names(&conn, todo.id), vec!["工作".to_string()]);
+    }
+
+    /// 改名残留：对端把唯一的「工作」改成「事业」→ 旧名「工作」失去最后一个关联，必须清掉
+    #[test]
+    fn apply_todo_rename_sweeps_orphan_tag() {
+        let conn = db::init_in_memory().unwrap();
+        crate::repo::todo::create(&conn, "待办", None, None).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let todo = crate::repo::todo::list(&conn).unwrap().remove(0);
+        let work = crate::repo::todo_tag::create(&conn, "工作", "#111111").unwrap();
+        crate::repo::todo_tag::set_todo_tags(&conn, todo.id, &[work.id]).unwrap();
+
+        let renamed = todo_payload_with_tags(&conn, todo.id, json!([{ "name": "事业", "color": "#111111" }]));
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_todo(&conn, &renamed).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+
+        assert_eq!(todo_tag_names(&conn, todo.id), vec!["事业".to_string()]);
+        assert!(!tag_exists(&conn, "工作"), "失去最后一个关联的旧名标签必须清理");
+        assert!(tag_exists(&conn, "事业"));
+    }
+
+    /// 守卫：旧名仍被**另一条**待办引用时不得删
+    #[test]
+    fn apply_todo_rename_keeps_tag_still_linked_elsewhere() {
+        let conn = db::init_in_memory().unwrap();
+        crate::repo::todo::create(&conn, "待办 A", None, None).unwrap();
+        crate::repo::todo::create(&conn, "待办 B", None, None).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let mut list = crate::repo::todo::list(&conn).unwrap();
+        list.sort_by_key(|t| t.id);
+        let (a, b) = (&list[0], &list[1]);
+        let work = crate::repo::todo_tag::create(&conn, "工作", "#111111").unwrap();
+        crate::repo::todo_tag::set_todo_tags(&conn, a.id, &[work.id]).unwrap();
+        crate::repo::todo_tag::set_todo_tags(&conn, b.id, &[work.id]).unwrap();
+
+        // A 改名，B 不动
+        let renamed = todo_payload_with_tags(&conn, a.id, json!([{ "name": "事业", "color": "#111111" }]));
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_todo(&conn, &renamed).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+
+        assert!(tag_exists(&conn, "工作"), "B 还挂着它，不能删");
+        assert_eq!(todo_tag_names(&conn, b.id), vec!["工作".to_string()]);
+        assert_eq!(todo_tag_names(&conn, a.id), vec!["事业".to_string()]);
+    }
+
+    /// 清理只能动「这条待办这次被换掉的旧名」：与本条无关的零关联标签（用户刚建好还没用、
+    /// 删掉最后一条待办后留下的定义）是合法数据，同步应用不得顺手删掉。
+    #[test]
+    fn apply_todo_keeps_unrelated_zero_link_tags() {
+        let conn = db::init_in_memory().unwrap();
+        crate::repo::todo::create(&conn, "待办", None, None).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let todo = crate::repo::todo::list(&conn).unwrap().remove(0);
+        let idle = crate::repo::todo_tag::create(&conn, "闲置", "#123456").unwrap();
+        assert!(todo_tag_names(&conn, todo.id).is_empty(), "刚建的标签不挂任何待办");
+        let work = crate::repo::todo_tag::create(&conn, "工作", "#111111").unwrap();
+        crate::repo::todo_tag::set_todo_tags(&conn, todo.id, &[work.id]).unwrap();
+
+        let renamed = todo_payload_with_tags(&conn, todo.id, json!([{ "name": "事业", "color": "#111111" }]));
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_todo(&conn, &renamed).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+
+        assert!(tag_exists(&conn, "事业"));
+        assert!(!tag_exists(&conn, "工作"), "本条被换掉的旧名仍清理");
+        assert!(tag_exists(&conn, "闲置"), "与本条无关的零关联标签不得被删");
+        assert_eq!(tag_color(&conn, "闲置"), "#123456", "标签定义原样保留");
+        let _ = idle;
+    }
+
+    /// 笔记侧同款：改名后旧名标签失去最后一个关联 → 清掉；内置「剪藏」永不被删
+    #[test]
+    fn apply_note_rename_sweeps_orphan_tag_but_keeps_builtin() {
+        let conn = db::init_in_memory().unwrap();
+        let created = crate::repo::note::create(&conn, "笔记").unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let old = crate::repo::tag::create(&conn, "旧名").unwrap();
+        crate::repo::tag::set_note_tags(&conn, created.id, &[old.id]).unwrap();
+        // 内置标签「剪藏」建库时就有、没有任何笔记挂着，也不得被 sweep 删掉
+        assert!(tag_is_builtin(&conn, "剪藏"));
+
+        let note = crate::repo::note::get(&conn, created.id).unwrap();
+        let mut payload: Value = serde_json::from_str(&note_payload(&conn, &note)).unwrap();
+        payload["fields"]["tags"] = json!(["新名"]);
+        payload["fields"]["updated_at"] = json!(note_updated_ms(&payload) + 5000);
+
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_note(&conn, &payload).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+
+        assert_eq!(note_tag_names(&conn, created.id), vec!["新名".to_string()]);
+        assert!(!note_tag_exists(&conn, "旧名"), "孤儿笔记标签必须清理");
+        assert!(note_tag_exists(&conn, "剪藏"), "内置标签不参与清理");
+    }
+
+    /// 笔记侧同款：与本条无关的零关联标签（用户建好还没用）不得被这次应用顺手删掉。
+    #[test]
+    fn apply_note_keeps_unrelated_zero_link_tags() {
+        let conn = db::init_in_memory().unwrap();
+        let created = crate::repo::note::create(&conn, "笔记").unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let idle = crate::repo::tag::create(&conn, "闲置").unwrap();
+        let old = crate::repo::tag::create(&conn, "旧名").unwrap();
+        crate::repo::tag::set_note_tags(&conn, created.id, &[old.id]).unwrap();
+
+        let note = crate::repo::note::get(&conn, created.id).unwrap();
+        let mut payload: Value = serde_json::from_str(&note_payload(&conn, &note)).unwrap();
+        payload["fields"]["tags"] = json!(["新名"]);
+        payload["fields"]["updated_at"] = json!(note_updated_ms(&payload) + 5000);
+
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_note(&conn, &payload).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+
+        assert_eq!(note_tag_names(&conn, created.id), vec!["新名".to_string()]);
+        assert!(!note_tag_exists(&conn, "旧名"), "本条被换掉的旧名仍清理");
+        assert!(note_tag_exists(&conn, "闲置"), "与本条无关的零关联标签不得被删");
+        let _ = idle;
+    }
+
+    /// guard 内的清理与改色不得触发脏标：应用完 outbox 仍为空、戳不动
+    #[test]
+    fn tag_sweep_and_color_update_do_not_mark_dirty() {
+        let conn = db::init_in_memory().unwrap();
+        crate::repo::todo::create(&conn, "待办", None, None).unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let todo = crate::repo::todo::list(&conn).unwrap().remove(0);
+        let keep = crate::repo::todo_tag::create(&conn, "保留", "#111111").unwrap();
+        let gone = crate::repo::todo_tag::create(&conn, "将删", "#222222").unwrap();
+        crate::repo::todo_tag::set_todo_tags(&conn, todo.id, &[keep.id, gone.id]).unwrap();
+        conn.execute("DELETE FROM sync_outbox", []).unwrap();
+
+        // 同时触发改色（保留 → 新色）和孤儿清理（将删 失去最后一个关联）
+        let from_phone = todo_payload_with_tags(&conn, todo.id, json!([{ "name": "保留", "color": "#abcdef" }]));
+        repo::apply_begin(&conn).unwrap();
+        assert_eq!(apply_todo(&conn, &from_phone).unwrap(), ApplyOutcome::Updated);
+        repo::apply_end(&conn).unwrap();
+
+        assert_eq!(tag_color(&conn, "保留"), "#abcdef");
+        assert!(!tag_exists(&conn, "将删"));
+        let dirty: i64 = conn.query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(dirty, 0, "guard 内清理/改色不得标脏");
+        let after: i64 = conn
+            .query_row("SELECT sync_updated_at FROM todos WHERE id = ?1", params![todo.id], |r| r.get(0))
+            .unwrap();
+        // 戳 = 信封戳（apply 按 updated_at 写），只断言它没被触发器再抬
+        assert_eq!(after, from_phone["fields"]["updated_at"].as_i64().unwrap(), "戳必须是信封戳，不被触发器抬高");
     }
 }

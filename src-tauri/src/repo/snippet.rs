@@ -137,9 +137,13 @@ pub fn toggle_pin(conn: &Connection, id: i64) -> Result<Snippet> {
     get(conn, id)
 }
 
+/// 记一次复制。copy_count / last_copied_at 是**本机统计**、不在同步载荷里：
+/// 不碰 `updated_at`——触发器列清单也不含这两列，所以这次写入既不推进 sync_updated_at、
+/// 也不进 outbox（旧实现每次复制都把本地戳推到手机编辑之后，等于用「我刚复制过」
+/// 压掉「手机刚改了这条」）。
 pub fn record_copy(conn: &Connection, id: i64) -> Result<Snippet> {
     conn.execute(
-        "UPDATE snippets SET copy_count = copy_count + 1, last_copied_at = ?1, updated_at = ?1 WHERE id = ?2",
+        "UPDATE snippets SET copy_count = copy_count + 1, last_copied_at = ?1 WHERE id = ?2",
         params![now(), id],
     )?;
     get(conn, id)

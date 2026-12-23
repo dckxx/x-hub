@@ -924,6 +924,36 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
     scrollbar-color: color-mix(in srgb, var(--text-3) 40%, transparent) transparent;
   }
 }
+
+/* ===== 平台差异：macOS 观感（html[data-platform] 由 utils/platform.ts 在入口处打标） ===== */
+
+/* 字体栈：macOS 优先系统 UI 字体（-apple-system / SF Pro Text）与中文字体
+   （PingFang SC / Hiragino Sans GB），Windows 回退 Microsoft YaHei。
+   用守卫覆盖而不是改上面的 body 原值——装了 PingFang 的 Windows 机器不能被改写字体。 */
+html[data-platform="mac"] body {
+  font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  /* 字体平滑：macOS 下 subpixel-antialiased 会让细字发虚，antialiased 才是系统原生观感；
+     -moz-osx-font-smoothing 对应 Firefox 的等价开关。Windows 保持现状（不用改）。 */
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* 滚动条：上面那套 12px 宽、方块滑块、悬停才显形是 Windows 观感；macOS 原生是细长
+   overlay（不占布局宽度、灰半透明、悬停加深）。这里在 mac 上收成 6px 圆角细条并去掉
+   轨道底色；容器仍保留 scrollbar-width: thin。WKWebView（Tauri mac 运行时）本身
+   使用系统原生 overlay 滚动条、不消费 ::-webkit-scrollbar，这几条主要保证浏览器
+   预览 / Chromium 内核下不会出现又粗又方的 Windows 滚动条。 */
+html[data-platform="mac"] ::-webkit-scrollbar { width: 6px; height: 6px; background: transparent; }
+html[data-platform="mac"] ::-webkit-scrollbar-track:hover { background-color: transparent; }
+html[data-platform="mac"] ::-webkit-scrollbar-thumb {
+  border: none;
+  border-radius: var(--radius-pill);
+  background-color: transparent;
+}
+html[data-platform="mac"] ::-webkit-scrollbar-thumb:hover,
+html[data-platform="mac"] .scrollbar-hover::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--text-3) 45%, transparent);
+}
 .card { background: var(--frost-surface); border: 1px solid var(--border-soft); border-radius: var(--radius-lg); box-shadow: var(--frost-edge), var(--shadow-card); }
 
 /* 模块标题隐藏态（.hd-float）：表头整条不再占布局高度，只把右侧动作按钮悬浮在卡片右上角。

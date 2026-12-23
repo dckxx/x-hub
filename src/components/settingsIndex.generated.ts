@@ -6,7 +6,7 @@
  *
  * 生成：npm run gen:settings-index（npm run build 前会自动跑）
  */
-export type SettingsIndexEntry = { section: string; title: string }
+export type SettingsIndexEntry = { section: string; title: string; mac?: boolean; win?: boolean }
 
 export const SETTINGS_INDEX: SettingsIndexEntry[] = [
   { section: 'account', title: '用 GitHub 登录' },
@@ -65,13 +65,16 @@ export const SETTINGS_INDEX: SettingsIndexEntry[] = [
   { section: 'online', title: '联网功能' },
   { section: 'online', title: '天气城市' },
   { section: 'mem', title: '隐藏窗口时降低内存占用' },
-  { section: 'general', title: '开机自动启动' },
+  { section: 'general', title: '登录时启动', mac: true },
+  { section: 'general', title: '开机自动启动', mac: true },
   { section: 'general', title: '通知驻留时长' },
   { section: 'ball', title: '桌面悬浮球' },
   { section: 'ball', title: '悬浮球贴边自动隐藏' },
   { section: 'ball', title: '与主窗口同时显示' },
   { section: 'ball', title: '静止时保持转动' },
   { section: 'ball', title: '环形菜单按钮' },
+  { section: 'permissions', title: '辅助功能', mac: true },
+  { section: 'permissions', title: '屏幕录制', mac: true },
   { section: 'shortcut', title: '全局快捷键' },
   { section: 'shortcut', title: '剪贴板呼出快捷键' },
   { section: 'shortcut', title: '搜索呼出快捷键' },

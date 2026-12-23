@@ -35,7 +35,7 @@ const EV_ERROR: &str = "recorder-error";
 pub const PIN_LABEL_PREFIX: &str = "pin-shot-";
 
 /// 屏幕区域（物理像素、屏幕坐标）
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecRegion {
     pub x: i32,
     pub y: i32,
@@ -476,6 +476,16 @@ pub fn open_overlay(app: &AppHandle, mode: OverlayMode) -> Result<(), String> {
         }
     }
 
+    // macOS 上屏幕录制是 TCC 权限：没授权时采集必失败，提前给出可操作提示，
+    // 而不是让用户框完选才看到「保存失败」（非 macOS 恒为 true）
+    if !crate::macos::screen_capture_allowed() {
+        log::warn!("[截图/录屏] 未授予「屏幕录制」权限，已中止");
+        return Err(
+            "需要在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 x-hub，授权后重启应用"
+                .to_string(),
+        );
+    }
+
     // 目标显示器：光标所在显示器；取不到光标则退回主显示器
     let mon = monitor_under_cursor()
         .or_else(primary_monitor)
@@ -522,13 +532,12 @@ pub fn open_overlay(app: &AppHandle, mode: OverlayMode) -> Result<(), String> {
     // 全局注册 Esc 快捷取消（收窗/开录时反注册，见 register_esc_hotkey 注释）
     register_esc_hotkey(app);
     // 窗口自动识别跟随：用户首次交互前，光标切到别的窗口时选框自动跟随
+    // （Windows 走 Win32 枚举，macOS 走 xcap::Window::all）
     {
         let state = app.state::<RecorderState>();
         state.hover_locked.store(false, Ordering::Relaxed);
     }
-    // hover 跟随依赖窗口自动识别（window_rect_under_cursor），mac 未实现——
-    // 线程纯空转，不启动
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     spawn_hover_follow(app.clone(), RecRegion { x: mx, y: my, width: mw, height: mh });
     log::info!(
         "[截图/录屏] 选区层已显示（{}）：{}x{} @ ({},{})",
@@ -1336,6 +1345,8 @@ fn capture_loop(
             }
         };
         match frame_rgba {
+            // 光标叠加只在 Windows 上就地改缓冲区（macOS 上 mut 会 unused）
+            #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
             Ok(mut rgba) => {
                 // 叠加鼠标光标（Windows）
                 #[cfg(target_os = "windows")]
@@ -1907,41 +1918,106 @@ fn window_rect_under_cursor(app: &AppHandle) -> Option<RecRegion> {
     })
 }
 
-#[cfg(not(target_os = "windows"))]
+/// macOS：光标下最上层窗口的**物理像素**矩形。
+///
+/// 与 Windows 版同一目标（Z 序取第一个命中光标的顶层窗口），但底座换成 xcap 的
+/// `Window::all()`——它在 macOS 上就是 `CGWindowListCopyWindowInfo(OptionOnScreenOnly)`，
+/// 返回顺序即前→后，且坐标与采集同一套来源，不必自己解析 CFArray。
+///
+/// 两处平台差异：
+///   - **排除自身窗口**：拿不到其它窗口的句柄，只能按应用名排掉整个 x-hub（Windows 版
+///     只排工具窗、允许截主窗）；macOS 上退回「不做窗口级预选」比框到半透明选区层好；
+///   - **单位换算**：xcap 窗口边界是「点」，前端契约是物理像素，按光标所在屏的 scale 乘上去。
+#[cfg(target_os = "macos")]
+fn window_rect_under_cursor(_app: &AppHandle) -> Option<RecRegion> {
+    // HIGetMousePosition：主屏左上原点、y 向下的 CG 全局逻辑点（与 xcap 窗口同坐标系）
+    let (cx, cy) = crate::floating_ball::mac_input::cursor_point()?;
+    let mon = monitor_under_cursor().or_else(primary_monitor)?;
+    let scale = mon.scale_factor().unwrap_or(1.0) as f64;
+    let min_side = HOVER_MIN_SIZE as f64 / scale;   // HOVER_MIN_SIZE 是物理像素，xcap 边界是点
+    let self_pid = std::process::id();
+
+    let windows = xcap::Window::all().ok()?;
+    for win in windows {
+        // 性能：xcap macOS 的每个 getter 都会重新 CGWindowListCopyWindowInfo 全量枚举。
+        // 先按 pid 排掉本应用（选区层在最前）——比 app 名可靠，且对自家窗口省掉后面几次枚举。
+        if win.pid().map(|p| p == self_pid).unwrap_or(false) {
+            continue;
+        }
+        let app_name = win.app_name().unwrap_or_default();
+        // 系统层（菜单栏/桌面背景/Dock）没有 app 名，不做预选
+        if app_name.trim().is_empty() {
+            continue;
+        }
+        let (Ok(wx), Ok(wy), Ok(ww), Ok(wh)) =
+            (win.x(), win.y(), win.width(), win.height())
+        else {
+            continue;
+        };
+        if (ww as f64) < min_side || (wh as f64) < min_side {
+            continue;
+        }
+        // 命中判定在「点」坐标系里做（光标也是点坐标）
+        let inside = cx >= wx as f64
+            && cx < wx as f64 + ww as f64
+            && cy >= wy as f64
+            && cy < wy as f64 + wh as f64;
+        if !inside {
+            continue;
+        }
+        return Some(RecRegion {
+            x: (wx as f64 * scale).round() as i32,
+            y: (wy as f64 * scale).round() as i32,
+            width: (ww as f64 * scale).round().max(1.0) as u32,
+            height: (wh as f64 * scale).round().max(1.0) as u32,
+        });
+    }
+    None
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn window_rect_under_cursor(_app: &AppHandle) -> Option<RecRegion> {
     None
 }
 
 /// hover 跟随线程：选区层显示期间轮询光标下窗口，矩形变化即 emit 给选区层预选。
 /// 用户首次交互（前端置 hover_locked）或选区层隐藏后线程退出。
-/// 仅 Windows：依赖窗口自动识别（window_rect_under_cursor），mac 未实现该能力。
-#[cfg(target_os = "windows")]
+/// Windows 与 macOS 均启用（依赖各自平台实现好的 window_rect_under_cursor）。
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn spawn_hover_follow(app: AppHandle, mon: RecRegion) {
-    tauri::async_runtime::spawn_blocking(move || loop {
-        std::thread::sleep(Duration::from_millis(120));
-        let state = app.state::<RecorderState>();
-        if state.hover_locked.load(Ordering::Relaxed) {
-            return;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut last_rect: Option<RecRegion> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(120));
+            let state = app.state::<RecorderState>();
+            if state.hover_locked.load(Ordering::Relaxed) {
+                return;
+            }
+            let visible = app
+                .get_webview_window(RECORDER_OVERLAY_LABEL)
+                .map(|w| w.is_visible().unwrap_or(false))
+                .unwrap_or(false);
+            if !visible {
+                return;
+            }
+            // 只跟选区层所在显示器（选区层只铺这块屏；跨屏的窗口框画不到）
+            let Some(rect) = window_rect_under_cursor(&app) else { continue };
+            let mw = mon.width as i32;
+            let mh = mon.height as i32;
+            if rect.x + rect.width as i32 <= mon.x
+                || rect.y + rect.height as i32 <= mon.y
+                || rect.x >= mon.x + mw
+                || rect.y >= mon.y + mh
+            {
+                continue;
+            }
+            // 矩形没变不重复 emit：前端不必每 120ms 重绘同一选框
+            if last_rect == Some(rect) {
+                continue;
+            }
+            last_rect = Some(rect);
+            let _ = app.emit_to(RECORDER_OVERLAY_LABEL, "recorder-hover-window", rect);
         }
-        let visible = app
-            .get_webview_window(RECORDER_OVERLAY_LABEL)
-            .map(|w| w.is_visible().unwrap_or(false))
-            .unwrap_or(false);
-        if !visible {
-            return;
-        }
-        // 只跟选区层所在显示器（选区层只铺这块屏；跨屏的窗口框画不到）
-        let Some(rect) = window_rect_under_cursor(&app) else { continue };
-        let mw = mon.width as i32;
-        let mh = mon.height as i32;
-        if rect.x + rect.width as i32 <= mon.x
-            || rect.y + rect.height as i32 <= mon.y
-            || rect.x >= mon.x + mw
-            || rect.y >= mon.y + mh
-        {
-            continue;
-        }
-        let _ = app.emit_to(RECORDER_OVERLAY_LABEL, "recorder-hover-window", rect);
     });
 }
 

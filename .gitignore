@@ -74,5 +74,10 @@ dist-test/
 # DSH 生图工具落盘的生成图（本地产物，不入库）
 dsh-image-gen/
 
+# 本机构建产物 / 依赖缓存（macOS 适配期间新增）
+.cargo-home/
+.npm-cache/
+.devlogs/
+
 # 官网设计稿与截图脚本（本地设计产物，不入库）
 design/

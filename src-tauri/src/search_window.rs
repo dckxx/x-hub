@@ -99,7 +99,36 @@ fn cursor_work_area() -> Option<(i32, i32, i32, i32)> {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+/// macOS：光标所在显示器的工作区（物理像素，左/上/右/下）。
+///
+/// tao 在 macOS 上用 `NSScreen.visibleFrame` 报告 work_area，已经扣掉菜单栏与 Dock，
+/// 正好是 Windows `rcWork` 的等价物：搜索框居中时不会压在 Dock 上。
+/// 仓位换算所需的光标位置取 Tauri 的 `cursor_position()`（物理像素，与窗口坐标同口径）。
+#[cfg(target_os = "macos")]
+fn cursor_work_area() -> Option<(i32, i32, i32, i32)> {
+    let app = crate::APP_HANDLE.get()?;
+    let cursor = app.cursor_position().ok()?;
+    let monitors = app.available_monitors().ok().unwrap_or_default();
+    for m in &monitors {
+        let p = m.position();
+        let s = m.size();
+        let (px, py) = (p.x as f64, p.y as f64);
+        let (pw, ph) = (s.width as f64, s.height as f64);
+        if cursor.x >= px && cursor.x < px + pw && cursor.y >= py && cursor.y < py + ph {
+            let wa = m.work_area();
+            return Some((
+                wa.position.x,
+                wa.position.y,
+                wa.position.x + wa.size.width as i32,
+                wa.position.y + wa.size.height as i32,
+            ));
+        }
+    }
+    // 光标取不到（或不在任何屏内）：退回主屏工作区
+    primary_work_area()
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn cursor_work_area() -> Option<(i32, i32, i32, i32)> {
     None
 }
@@ -124,7 +153,20 @@ fn primary_work_area() -> Option<(i32, i32, i32, i32)> {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn primary_work_area() -> Option<(i32, i32, i32, i32)> {
+    let app = crate::APP_HANDLE.get()?;
+    let m = app.primary_monitor().ok().flatten()?;
+    let wa = m.work_area();
+    Some((
+        wa.position.x,
+        wa.position.y,
+        wa.position.x + wa.size.width as i32,
+        wa.position.y + wa.size.height as i32,
+    ))
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn primary_work_area() -> Option<(i32, i32, i32, i32)> {
     None
 }
@@ -135,6 +177,7 @@ fn build(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let tx = std::sync::Mutex::new(Some(tx));
 
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut builder = tauri::WebviewWindowBuilder::new(
         app,
         LABEL,
@@ -320,6 +363,8 @@ fn present(app: &AppHandle, win: &WebviewWindow) {
     );
     // 先恢复内存级别再显示（webview_mem：Low 态缓存已吐，首帧前回 Normal）
     crate::webview_mem::on_shown(app, LABEL);
+    // macOS：应用在后台时只 set_focus 不会把窗口带到其它应用之前，先激活应用
+    crate::macos::activate(app);
     if !native_visible(win) {
         // 浮窗显示一律走 win_taskbar::show（tao 每次 show 都会重建 ex-style，
         // 直调 win.show() 会让任务栏冒出图标，见该模块注释 / 约定 48）

@@ -3251,9 +3251,16 @@ pub struct DroppedAppInfo {
     pub icon: Option<String>,
 }
 
-/// 解析拖入的文件信息：.exe 直接读取，.lnk 快捷方式解析其目标路径；均尝试提取程序图标
+/// 解析拖入的文件信息：Windows 上 .exe 直接读取、.lnk 解析目标；macOS 上认 .app 包
+/// 与可执行脚本。均尝试提取图标（同名缓存键，与扫描导入共用）。
 #[tauri::command]
 pub fn parse_dropped_path(path: String) -> Result<DroppedAppInfo, String> {
+    #[cfg(target_os = "macos")]
+    {
+        return parse_dropped_path_macos(&path);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
     let p = std::path::Path::new(&path);
     let ext = p
         .extension()
@@ -3310,6 +3317,59 @@ pub fn parse_dropped_path(path: String) -> Result<DroppedAppInfo, String> {
         target,
         icon,
     })
+    }
+}
+
+/// macOS：拖入解析。
+///
+/// 可启动单元是 `.app` 包（目录）与可执行脚本（`.command`/`.sh`/带执行位的文件），
+/// 没有 `.exe`/`.lnk`。`.app` 直接作为 target（`open -a <包>` 启动，与双击同路径）；
+/// 脚本按文件 target 交给 `launch_program` 直接执行。其余扩展名给可操作报错。
+#[cfg(target_os = "macos")]
+fn parse_dropped_path_macos(path: &str) -> Result<DroppedAppInfo, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = std::path::Path::new(path);
+    if !p.exists() {
+        return Err(format!("路径不存在「{path}」"));
+    }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+
+    let is_bundle = ext == "app";
+    let executable = !is_bundle
+        && p.is_file()
+        && std::fs::metadata(p)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+
+    if !is_bundle && !executable {
+        log::warn!("拖入文件不支持（macOS 只认 .app 包与可执行文件）: {path}");
+        return Err("请拖入 .app 应用包或可执行文件（.command / .sh / 带执行位的程序）".into());
+    }
+
+    let name = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if is_bundle { "本地应用" } else { "本地文件" })
+        .to_string();
+    let target = path.to_string();
+    let icon = extract_app_icon(&target);
+    log::info!(
+        "拖入解析成功（macOS）: {} -> {} (图标: {})",
+        name,
+        target,
+        if icon.is_some() { "有" } else { "无" }
+    );
+    Ok(DroppedAppInfo {
+        name,
+        target,
+        icon,
+    })
 }
 
 /// 创建隐藏窗口的 powershell 命令：避免 GUI 应用调用时弹出黑色控制台窗口
@@ -3323,6 +3383,8 @@ fn powershell() -> std::process::Command {
 /// 解析 .lnk 目标并提取图标：目标解析走 IShellLink COM（app_icon.rs，不再为取
 /// 目标单独起一个 PowerShell），图标提取复用 extract_app_icon（含低清缓存升级）。
 /// 图标仍按「目标路径」命名缓存，与 .exe 导入共用缓存键。
+/// macOS 走 parse_dropped_path_macos，不经过本函数（仅保留给非 mac 分支使用）。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn resolve_lnk_target_and_icon(lnk_path: &str) -> Result<(String, Option<String>), String> {
     let target = crate::app_icon::resolve_lnk_target(lnk_path)?;
     let icon = extract_app_icon(&target);
@@ -3917,7 +3979,9 @@ fn scan_app_candidates_mac() -> Result<Vec<ScanCandidate>, String> {
 
 /// 递归收集 `.app` 包：命中 `.app` 目录即收下并**停止下钻**（包内的
 /// `Contents/MacOS` 里还有一堆可执行文件，继续走会扫出成千上万个假应用）。
-/// 跳过隐藏项与符号链接（`/Applications` 里常有指向别处的别名，跟随会重复或成环）。
+/// 跳过隐藏项与普通符号链接（`/Applications` 里常有指向别处的别名，跟随会重复或成环）；
+/// 例外是名字为 `.app` 且真实目标是目录的符号链接——macOS 13+ 的 Safari.app 等
+/// 系统应用本身就是指向 Cryptex 挂载点的链接，按真实路径去重后照常收录。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn walk_app_bundles(
     dir: &std::path::Path,
@@ -3940,15 +4004,23 @@ fn walk_app_bundles(
             continue;
         }
         let path = entry.path();
-        // 符号链接一律跳过：目的地的 .app 会在自己的根目录被扫到
-        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+        let file_type = entry.file_type().ok();
+        let is_symlink = file_type.map(|t| t.is_symlink()).unwrap_or(false);
+        let is_bundle = is_app_bundle_name(&name);
+        // 普通符号链接照旧跳过：目的地的 .app 会在自己的根目录被扫到。
+        // 只有「.app 名」的链接往下走（macOS 13+ Safari.app → Cryptex 挂载点）。
+        if is_symlink && !is_bundle {
             continue;
         }
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let is_dir = if is_symlink {
+            path.is_dir()
+        } else {
+            file_type.map(|t| t.is_dir()).unwrap_or(false)
+        };
         if !is_dir {
             continue;
         }
-        if is_app_bundle_name(&name) {
+        if is_bundle {
             let Some(display) = app_display_name(&name) else {
                 continue;
             };
@@ -3956,7 +4028,15 @@ fn walk_app_bundles(
                 continue;
             }
             let target = path.to_string_lossy().to_string();
-            if seen.insert(target.to_lowercase()) {
+            // 符号链接以真实路径作去重 key：链接与其指向的包只留一条
+            let key = if is_symlink {
+                std::fs::canonicalize(&path)
+                    .map(|p| p.to_string_lossy().to_lowercase())
+                    .unwrap_or_else(|_| target.to_lowercase())
+            } else {
+                target.to_lowercase()
+            };
+            if seen.insert(key) {
                 out.push(ScanCandidate { name: display, target, icon_source: None });
             }
         } else {
@@ -4686,12 +4766,16 @@ pub fn scan_browser_bookmarks(dedupe: bool) -> Result<BrowserBookmarkScan, Strin
     // 展示名 + 浏览器配置根相对路径（均相对数据根：Windows = %LOCALAPPDATA%，
     // macOS = ~/Library/Application Support，dirs::data_local_dir 两平台都给后者）。
     // Chromium 系在 Windows 下多一层 `User Data`，macOS 下直接是产品目录。
+    // mac 另补常见三款 Chromium 系浏览器（Arc / Vivaldi / Opera），书签结构同构。
     #[cfg(target_os = "macos")]
-    let vendors: [(&str, &str); 4] = [
+    let vendors: [(&str, &str); 7] = [
         ("Chrome", "Google/Chrome"),
         ("Edge", "Microsoft Edge"),
         ("Brave", "BraveSoftware/Brave-Browser"),
         ("Chromium", "Chromium"),
+        ("Arc", "Arc/User Data"),
+        ("Vivaldi", "Vivaldi"),
+        ("Opera", "com.operasoftware.Opera"),
     ];
     #[cfg(not(target_os = "macos"))]
     let vendors: [(&str, &str); 4] = [
@@ -6455,6 +6539,34 @@ pub async fn locate_weather_by_ip() -> Result<crate::online::GeoLocation, String
     config.weather_lng = loc.lng;
     crate::config::save(&config)?;
     Ok(loc)
+}
+
+// ---------- macOS 权限（TCC） ----------
+
+/// macOS 权限状态：两个开关都得用户在「系统设置 → 隐私与安全性」里手动授权，
+/// 应用无法自行申请或探测后自动授予。
+#[derive(serde::Serialize)]
+pub struct MacPermissionStatus {
+    /// 辅助功能：剪贴板浮层的「自动粘贴」（合成 ⌘V）需要；未授权时按键会被系统丢弃
+    pub accessibility: bool,
+    /// 屏幕录制：截图 / GIF 录屏 / 贴图需要；未授权时采集到的是黑屏或直接失败
+    pub screen_recording: bool,
+}
+
+/// 查询 macOS 隐私权限（只查询，不弹窗；Windows 上恒为「已授权」）。
+#[tauri::command]
+pub fn macos_permission_status() -> MacPermissionStatus {
+    MacPermissionStatus {
+        accessibility: crate::macos::accessibility_trusted(),
+        screen_recording: crate::macos::screen_capture_allowed(),
+    }
+}
+
+/// 打开系统设置的隐私面板（授权引导）：pane 取 `Privacy_Accessibility` /
+/// `Privacy_ScreenCapture` 等；非 macOS 返回错误。
+#[tauri::command]
+pub fn macos_open_privacy_pane(pane: String) -> Result<(), String> {
+    crate::macos::open_privacy_pane(&pane)
 }
 
 // ---------- 工具 ----------

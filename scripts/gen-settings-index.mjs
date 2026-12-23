@@ -67,6 +67,8 @@ for (const file of FILES) {
     id: m[1],
     start: m.index,
     end: m.index + m[0].length,
+    // 只有 macOS 才渲染的分区（<section v-if="IS_MAC" ...>）：条目带 mac:true，Windows 搜索会过滤掉
+    mac: /v-if="IS_MAC"/.test(m[0]),
   }));
   sectionCount += marks.length;
   for (let i = 0; i < marks.length; i++) {
@@ -82,7 +84,15 @@ for (const file of FILES) {
       const key = `${marks[i].id}:${f.title}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      items.push({ section: marks[i].id, title: f.title });
+      // 单条 mac-only 标题：标签前一行放 <!-- settings-index:mac-only --> 注释即可
+      // 精确匹配注释本身（原先是对前 80 字符 includes 子串，改缩进/插行/写进普通文字都会误命中）。
+      const before = body.slice(Math.max(0, f.at - 200), f.at);
+      const mac = marks[i].mac || /<!--\s*settings-index:mac-only\s*-->/.test(before);
+      // 单条 Windows-only 标题：<!-- settings-index:win-only -->（mac 搜索不出现这条）
+      const win = !mac && /<!--\s*settings-index:win-only\s*-->/.test(before);
+      if (mac) items.push({ section: marks[i].id, title: f.title, mac: true });
+      else if (win) items.push({ section: marks[i].id, title: f.title, win: true });
+      else items.push({ section: marks[i].id, title: f.title });
     }
   }
 }
@@ -119,14 +129,19 @@ const banner = `/**
  *
  * 生成：npm run gen:settings-index（npm run build 前会自动跑）
  */
-export type SettingsIndexEntry = { section: string; title: string }
+export type SettingsIndexEntry = { section: string; title: string; mac?: boolean; win?: boolean }
 
 export const SETTINGS_INDEX: SettingsIndexEntry[] = [
 `;
 
 const out =
   banner +
-  items.map((it) => `  { section: '${it.section}', title: '${it.title}' },`).join("\n") +
+  items
+    .map(
+      (it) =>
+        `  { section: '${it.section}', title: '${it.title}'${it.mac ? ', mac: true' : ''}${it.win ? ', win: true' : ''} },`,
+    )
+    .join("\n") +
   "\n]\n";
 
 const check = process.argv.includes("--check");

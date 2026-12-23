@@ -7,7 +7,7 @@ import { categorize } from '../utils/categories'
 import { useFocusTrap } from '../composables/useFocusTrap'
 import { useStore } from '../stores/workbench'
 import { deriveFaviconUrl, normalizeWebUrl } from '../utils/web'
-import { IS_MAC } from '../utils/platform'
+import { APP_FILE_HINT, IS_MAC } from '../utils/platform'
 import AppSelect, { type AppSelectOption } from './AppSelect.vue'
 
 const store = useStore()
@@ -431,7 +431,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
             <button
               v-if="!(kind === 'app' && isCommand)"
               class="input-btn"
-              :title="kind === 'web' ? '自动抓取图标' : '选择'"
+              :title="kind === 'web' ? '自动抓取图标' : kind === 'app' && IS_MAC ? APP_FILE_HINT : '选择'"
               @click="pickTarget"
             >
               <ImageDown v-if="kind === 'web'" :size="15" :stroke-width="1.8" />

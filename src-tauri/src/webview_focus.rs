@@ -40,6 +40,7 @@
 //! - 只在 Windows 上生效，其它平台是 no-op（macOS/Linux 的 WebView2 语义不同，
 //!   当前项目只发 Windows）。
 
+#[cfg(target_os = "windows")]
 use tauri::Manager;
 
 /// 每个窗口最近一次「请求把焦点送进 webview」的序号。同一 label 短时间内被多路

@@ -18,8 +18,7 @@ import { Code2, Columns2, Copy, Eye, Link2, PencilLine, Plus, Smile, Sparkles, T
 import { isPlatformModel, isTauri, tauriApi, PLATFORM_ENTRY_NAME, type Note, type NoteLinks, type Tag } from '../api/tauri'
 import { cleanModelMarkdownNoise } from '../utils/markdownLines'
 import { useStore } from '../stores/workbench'
-import { normalizeShortcutDisplay } from '../composables/useShortcutRecorder'
-import { IS_MAC } from '../utils/platform'
+import { formatShortcutForDisplay } from '../utils/platform'
 import { attachBlockDrag } from '../utils/blockDrag'
 import { guessCodeLanguage, hasMarkdownSyntax, looksLikeCode, normalizeClipboardText, splitPlainTextLines, unwrapFencedCode } from '../utils/pasteCode'
 import { beautifyNoteMarkdown } from '../utils/markdownBeautify'
@@ -71,7 +70,7 @@ const showToast = inject<((message: string) => void) | undefined>('showToast', u
 /** 空态快捷键提示与设置 → 快捷键同源同格式（键值 + 启用开关）；禁用时不出键提示 */
 const notesShortcutHint = computed(() =>
   store.state.config.notes_shortcut_enabled
-    ? normalizeShortcutDisplay(store.state.config.notes_shortcut || (IS_MAC ? 'Cmd+Shift+N' : 'Ctrl+Shift+N'))
+    ? formatShortcutForDisplay(store.state.config.notes_shortcut || 'CommandOrControl+Shift+N')
     : '',
 )
 
@@ -1392,8 +1391,11 @@ async function resolveAiModelLabel() {
 const aiPrivacyText = computed(() => {
   const scope = aiScope.value === 'selection' ? '选中片段' : '笔记全文'
   const target = aiModelLabel.value || '你配置的 AI 模型'
+  const undoLabel = formatShortcutForDisplay('CommandOrControl+Z') // Windows Ctrl+Z 原文 / mac ⌘Z
   const tail =
-    aiScope.value === 'selection' ? '应用后只替换选中部分，可 Ctrl+Z 一步撤销' : '应用后可 Ctrl+Z 一步撤销'
+    aiScope.value === 'selection'
+      ? `应用后只替换选中部分，可 ${undoLabel} 一步撤销`
+      : `应用后可 ${undoLabel} 一步撤销`
   return `${scope}将发送给 ${target} 做语义重排；应用前不会改动笔记，${tail}。`
 })
 

@@ -10,7 +10,7 @@
 ![TypeScript](https://img.shields.io/badge/TypeScript-6.x-3178c6?logo=typescript&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-1.77+-dea584?logo=rust&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-local-003b57?logo=sqlite&logoColor=white)
-![Version](https://img.shields.io/badge/version-0.11.3-blue)
+![Version](https://img.shields.io/badge/version-0.11.4-blue)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 </div>
@@ -96,6 +96,7 @@
 - Node.js 18+
 - Rust 1.77.2+（[rustup](https://rustup.rs/)）
 - Windows：WebView2（Win10/11 自带）
+- macOS：Xcode Command Line Tools（`xcode-select --install`）
 
 ### 安装与运行
 
@@ -106,7 +107,27 @@ npm run dev           # Vite 浏览器预览 (http://localhost:1420)
 npm run tauri:dev     # Tauri 桌面开发窗口
 npm run build         # vue-tsc 类型检查 + vite build
 npm run tauri:build   # 构建桌面安装包（产物在 src-tauri/target/release/bundle/）
+npm run tauri:test    # 后端单测（Windows 走 manifest 包装脚本，macOS/Linux 直接 cargo test）
 ```
+
+### macOS 说明
+
+macOS 版与 Windows 版功能对齐，平台差异集中在实现层（详见 [`PORTING_MAC.md`](PORTING_MAC.md)）：
+
+```bash
+npm install
+npm run tauri:dev                    # 开发窗口
+npm run build:mac                    # 产出 .app + .dmg；也可直接 bash scripts/build-mac.sh
+bash scripts/build-mac.sh --arch arm64   # 可选 native | arm64 | x64；另有 --debug / --dev / --test
+```
+
+- **数据目录**：默认 `~/Library/Application Support/x-hub`；便携模式把 `portable` 空文件放在 `x-hub.app` 同级目录（数据写到同级 `data/`，不写进包内）。
+- **系统权限**：截图/GIF 录屏需要「屏幕录制」，剪贴板自动粘贴需要「辅助功能」；设置 → 常规 →「系统权限」可查看状态并一键跳系统设置（授权后按提示重启应用）。
+- **登录时启动**：通过用户级 LaunchAgent 实现（设置里的开关叫「登录时启动」），应用被移动/重装后启动时自动修复路径。
+- **悬浮球已移植**：贴边半隐/滑出、环形菜单等与 Windows 一致。
+- **快捷键**：默认 ⌘ 系（⇧⌘空格 唤出主窗 / ⌥⌘V 剪贴板 / ⌘K 搜索 / ⇧⌘K 对话 / ⇧⌘N 速记 / ⇧⌘A 截图），界面按平台显示为 `⇧⌘K` 这类系统符号。
+- **自动更新**：macOS 使用 `.app.zip` 整包替换，清单平台键按架构为 `macos-aarch64` / `macos-x86_64`（Windows 仍是 `windows-x86_64`）；清单没有对应条目时按「无更新」处理。
+- **构建脚本**：`scripts/build-mac.sh` 构建后做 ad-hoc 签名密封复验（`codesign --verify --deep --strict`）与 `lipo -info` 架构核对。ad-hoc 签名没有 Apple Developer ID，首次打开仍可能提示「未识别开发者」→ 系统设置 → 隐私与安全性 →「仍要打开」。
 
 ## 📂 目录结构
 

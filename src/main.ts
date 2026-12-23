@@ -1,6 +1,8 @@
 import { createApp } from 'vue'
 import App from './App.vue'
 import './style.css'
+// 平台标记（html[data-platform]）：字体平滑/滚动条等少数只能靠 CSS 分叉的规则用
+import './utils/platform'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { isTauri, tauriApi } from './api/tauri'
 import { reportClientError } from './utils/error-report'

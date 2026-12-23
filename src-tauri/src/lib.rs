@@ -26,6 +26,7 @@ mod favicon;
 mod feedback;
 mod floating_ball;
 mod float_window;
+pub mod macos;
 pub mod market;
 mod models;
 mod net;
@@ -966,6 +967,19 @@ pub fn run() {
             tray::setup(app)?;
             shortcut::setup(app)?;
 
+            // macOS 原生应用菜单（编辑菜单是 WKWebView 里 ⌘C/⌘V 能用的前提）+
+            // 自定义项事件分发。on_menu_event 是追加监听，与 tray.rs 的悬浮球
+            // fb- 菜单监听共存；Windows/Linux 没有这套（窗口自带铬件即可）。
+            #[cfg(target_os = "macos")]
+            {
+                macos::setup(app)?;
+                let handle = app.handle().clone();
+                app.on_menu_event(move |_app, event| {
+                    let id = event.id().as_ref().to_string();
+                    macos::handle_menu_event(&handle, &id);
+                });
+            }
+
             restore_window_state(app);
 
             // 自启动静默模式（--autostart-hidden）：主窗不显示、直接驻留托盘。
@@ -985,19 +999,18 @@ pub fn run() {
             // 若 show 早于首帧绘制，也只会闪主题色而非纯白
             // 主题三态：dark，或 system 且系统偏好深色 → 暗色底色；light / 系统浅色 → 亮色
             let config = config::load();
-            // 开机自启动：macOS 移除（2026-10-31 用户要求，前端开关只对 Windows 显示）；
-            // 启动时静默清理 macOS 的历史残留——配置开关置回 false、删除 LaunchAgent。
+            // 登录自启动：用户开了自启动、但 LaunchAgent 因换目录/移动 .app/被清理工具
+            // 删除而失效时，按当前安装路径重写。与 Windows 的 Run 键自愈对称，放在
+            // 主窗显示前静默修复，不阻断启动。
             #[cfg(target_os = "macos")]
             {
                 if config.run_at_startup {
-                    let _guard = config::lock();
-                    let mut c = config::load();
-                    c.run_at_startup = false;
-                    if config::save(&c).is_ok() {
-                        log::info!("[自启动] 功能已移除：配置开关已清理");
+                    match autostart::ensure_registered() {
+                        Ok(true) => {}
+                        Ok(false) => {}
+                        Err(e) => log::warn!("登录自启动自愈失败: {e}"),
                     }
                 }
-                let _ = autostart::apply(false);
             }
             // Windows：用户开了自启动、但 Run 键因换目录/被清理工具删除/路径变更而失效时，
             // 按当前 exe 重写。放在主窗显示前，静默修复，不阻断启动。
@@ -1192,6 +1205,12 @@ pub fn run() {
             app.listen("shot-shortcut", move |_| {
                 if let Err(e) = crate::recorder::open_overlay(&app_handle, crate::recorder::OverlayMode::Shot) {
                     log::warn!("[截图] 唤起选区层失败: {e}");
+                    // macOS 上截图快捷键是唯一入口（标题栏按钮不渲染）：只写日志用户
+                    // 什么也看不到。没授权就顺手把用户送到「屏幕录制」面板。
+                    #[cfg(target_os = "macos")]
+                    if !crate::macos::screen_capture_allowed() {
+                        let _ = crate::macos::open_privacy_pane("Privacy_ScreenCapture");
+                    }
                 }
             });
 
@@ -1612,10 +1631,23 @@ pub fn run() {
             floating_ball::floating_ball_context_menu,
             floating_ball::floating_ball_reapply,
             commands::get_theme_config,
+            // macOS 隐私权限（辅助功能 / 屏幕录制）：状态查询 + 跳系统设置面板
+            commands::macos_permission_status,
+            commands::macos_open_privacy_pane,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
+            // macOS：点 Dock 图标（应用已在运行但没有可见窗口）时把主窗唤回来。
+            // 其它平台没有 Reopen 语义，这条分支不会命中。
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } = &event
+            {
+                macos::handle_reopen(app, *has_visible_windows);
+            }
             // 宿主退出：保存窗口几何（托盘点「退出」路径，窗口隐藏时 persist 内部
             // 自行跳过）+ 停止所有 service 后端进程，避免 Node 子进程残留
             if let tauri::RunEvent::Exit = event {

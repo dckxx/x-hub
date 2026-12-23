@@ -450,16 +450,18 @@ onMounted(() => {
           </div>
 
           <h4 class="sv-subtitle">记录行为</h4>
+          <!-- 粘贴方式（Ctrl+V / Ctrl+Shift+V / Shift+Insert）是 Windows 的键位组合：
+               mac 上剪贴板回填固定走模拟 ⌘V，没有可选项，改为交代辅助功能授权（不弹窗） -->
           <div class="setting-row">
             <div class="setting-info">
               <span class="setting-name">粘贴方式</span>
-              <span v-if="IS_MAC" class="setting-desc">macOS 端点击记录项即把内容写入系统剪贴板并收起浮层，随后在目标窗口按 Cmd+V 粘贴；此选项仅 Windows 生效（自动模拟按键注入）</span>
-              <span v-else class="setting-desc">自动模式下：终端/命令行（不支持 Ctrl+V）用 Ctrl+Shift+V，其他应用用 Ctrl+V</span>
+              <span v-if="!IS_MAC" class="setting-desc">自动模式下：终端/命令行（不支持 Ctrl+V）用 Ctrl+Shift+V，其他应用用 Ctrl+V</span>
+              <span v-else class="setting-desc">macOS 通过模拟 ⌘V 把内容粘贴回原应用；首次使用可能需要在「系统设置 → 隐私与安全性 → 辅助功能」中允许 x-hub，否则回填不会生效</span>
             </div>
             <AppSelect
+              v-if="!IS_MAC"
               :model-value="pasteMethod"
               :options="PASTE_METHOD_OPTIONS"
-              :disabled="IS_MAC"
               aria-label="粘贴方式"
               @update:model-value="onPasteMethodChange"
             />

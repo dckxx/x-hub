@@ -5,6 +5,8 @@
 // api/tauri + AppSelect，自带数据拉取），因此本入口不 preload workbench store。
 import { createApp } from 'vue'
 import '../style.css'
+// 平台标记（html[data-platform]）：字体平滑/滚动条等少数只能靠 CSS 分叉的规则用
+import '../utils/platform'
 import ChatWindow from '../components/ChatWindow.vue'
 
 createApp(ChatWindow).mount('#app')

@@ -4,6 +4,8 @@
 // 因此本入口不会 preload workbench 那份 store 模块。
 import { createApp } from 'vue'
 import '../style.css'
+// 平台标记（html[data-platform]）：字体平滑/滚动条等少数只能靠 CSS 分叉的规则用
+import '../utils/platform'
 import ClipboardOverlay from '../components/ClipboardOverlay.vue'
 
 createApp(ClipboardOverlay).mount('#app')

@@ -8,7 +8,7 @@ import { useFocusTrap } from '../composables/useFocusTrap'
 import { tauriApi } from '../api/tauri'
 import type { RepeatEndMode, RepeatMode, RepeatUnit, Todo, TodoAttachment } from '../api/tauri'
 import { addDays, nextMonday, repeatEndLabel, repeatLabel } from '../utils/todoSchedule'
-import { IS_MAC } from '../utils/platform'
+import { formatShortcutForDisplay } from '../utils/platform'
 import TodoDateTimeField from './TodoDateTimeField.vue'
 import AppSelect, { type AppSelectOption } from './AppSelect.vue'
 
@@ -379,8 +379,8 @@ function fileBaseName(path: string): string {
   return path.split(/[\\/]/).pop() ?? path
 }
 
-/** 粘贴快捷键显示名：mac 是 Cmd+V，Windows 是 Ctrl+V */
-const pasteKeyLabel = IS_MAC ? 'Cmd+V' : 'Ctrl+V'
+/** 粘贴快捷键显示名：按平台格式化成 mac ⌘V / Windows Ctrl+V */
+const pasteKeyLabel = formatShortcutForDisplay('CommandOrControl+V')
 
 function attTitle(a: TodoAttachment): string {
   if (a.kind === 'image') return `查看图片：${a.file_name}`

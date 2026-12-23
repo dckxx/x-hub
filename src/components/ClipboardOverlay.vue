@@ -9,7 +9,7 @@ import { isTauri, tauriApi, type ClipboardInfo, type ClipboardListKind, type Cli
 import { useShellThemeConfig } from '../composables/useShellThemeConfig'
 import { useScrollbarHover } from '../composables/useScrollbarHover'
 import { parseTimestamp } from '../utils/time'
-import { IS_MAC } from '../utils/platform'
+import { formatShortcutForDisplay, IS_MAC, MOD_LABEL } from '../utils/platform'
 
 // 轻量壳窗口（clipboard.html）：不加载全量 store。
 // 主题自举：原 useTheme 对本窗口真正起作用的只有 config 的主题三轴/玻璃/沉浸/字号，
@@ -55,6 +55,12 @@ let toastId = 0
 
 // 浮层根标记：透明窗口只渲染卡片本体
 document.documentElement.dataset.clipboardWindow = ''
+
+/**
+ * 呼出本浮层的快捷键提示：走后端下发的配置（info.shortcut）并按平台格式化——
+ * mac 上是 `⌥⌘V` 这类系统写法，Windows 上是 `Ctrl+\``。
+ */
+const shortcutLabel = computed(() => formatShortcutForDisplay(info.value.shortcut || 'Ctrl+`'))
 
 const countText = computed(() => `${listTotal.value} 条`)
 
@@ -266,7 +272,8 @@ async function onCopy(item: ClipboardListItem) {
   if (!isTauri()) return
   try {
     await tauriApi.clipboardCopy(item.id)
-    toast('已复制')
+    // mac 上复制后要靠用户自己按 ⌘V 粘回目标应用（不注入按键），提示里把下一步说清
+    toast(IS_MAC ? `已复制，按 ${MOD_LABEL}V 粘贴` : '已复制')
   } catch (e) {
     toast(`复制失败：${String(e)}`)
   }
@@ -732,6 +739,13 @@ function fileName(item: ClipboardListItem): string {
           <span class="cb-kbd">单击 / Enter</span> 粘贴
           <span class="cb-kbd">↑↓</span> 选择
           <span class="cb-kbd">Esc</span> 关闭
+          <!-- 呼出键与权限提示只在 mac 显示：Windows 浮层保持原样（不新增一行） -->
+          <template v-if="IS_MAC">
+            <span class="cb-kbd">{{ shortcutLabel }}</span> 唤起
+            <!-- mac 没有 Windows 那种「无障碍注入」默认授权：合成 ⌘V 需要辅助功能权限，
+                 首次使用静默失败过一次才知道要授权，这里给一行小字交代（不做弹窗） -->
+            <span class="cb-perm">首次使用可能需要在系统设置中授予辅助功能权限</span>
+          </template>
         </div>
         <div class="cb-tools">
           <button class="cb-toggle" :class="{ on: info.paused }" @click="onTogglePause">
@@ -1074,6 +1088,11 @@ function fileName(item: ClipboardListItem): string {
   border: 1px solid var(--border-soft);
   border-radius: 4px;
   padding: 1px 5px;
+}
+.cb-perm {
+  font-size: 0.625rem;
+  color: var(--text-4);
+  line-height: 1.4;
 }
 .cb-tools {
   display: flex;

@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.11.3"
+version = "0.11.4"
 description = "本地个人效率工作台"
 authors = ["you"]
 license = ""
@@ -70,6 +70,8 @@ image = { version = "0.25", default-features = false, features = ["bmp", "png", 
 xcap = "0.9"
 gif = "0.14"
 color_quant = "2"
+
+
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -84,6 +86,52 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+] }
+
+# ---- macOS 专用（仅 macOS 目标编译，Windows/Linux 零影响）----
+[target.'cfg(target_os = "macos")'.dependencies]
+# getuid 等少量 POSIX 语义
+libc = "0.2"
+# AppKit 原生能力：NSPasteboard（剪贴板历史）、NSWorkspace（图标 / 前台应用）、
+# NSImage/NSBitmapImageRep（图标转 PNG）、NSApplication/NSScreen（窗口与工作区）
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSString",
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSGeometry",
+    "NSURL",
+    "NSValue",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSBitmapImageRep",
+    "NSColor",
+    "NSEvent",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSWindow",
+    "NSWorkspace",
+] }
+# CoreGraphics：CGEvent 合成 ⌘V（剪贴板浮层的自动粘贴）、CGWindowList 取光标下窗口
+# （截图/录屏的窗口自动识别）、CGPreflightScreenCaptureAccess 权限探测
+objc2-core-graphics = { version = "0.3", features = [
+    "CGDirectDisplay",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGWindow",
+    "CGWindowLevel",
+    "CGRemoteOperation",
 ] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]

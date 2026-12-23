@@ -1,7 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::menu::{ContextMenu, Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::TrayIconBuilder;
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
 /// 主窗口显隐的「自维护」状态位：Windows 上 WebView2 子窗口会让 `is_visible()`/`is_focused()`
@@ -26,19 +28,73 @@ fn build_menu(app: &AppHandle, prefix: &str) -> tauri::Result<Menu<tauri::Wry>> 
     Menu::with_items(app, &[&show_item, &hide_item, &separator, &restart_item, &quit_item])
 }
 
+/// macOS 菜单栏图标：从应用图标里抽出「白色 X 图形」的 alpha 通道做成**模板图标**。
+///
+/// 菜单栏图标必须是模板图（`icon_as_template`）：系统按明暗自动反色，深色菜单栏
+/// 显示白、浅色显示黑。直接把彩色应用图标丢进菜单栏会是一块彩色方块——模板化会把
+/// 整块圆角背景也变成实心色块，所以这里只保留「图形本体」：应用 logo 的白色 X 在
+/// 深蓝底色上，取每像素最小通道做阈值即可把图形与底色分开（白色 min≈255，
+/// 品牌蓝 min≈91，内圈浅蓝被部分保留，视觉上正好是那圈装饰环）。
+#[cfg(target_os = "macos")]
+fn template_tray_icon() -> Option<tauri::image::Image<'static>> {
+    /// 菜单栏图标逻辑尺寸 22×22（与系统其它状态栏图形一致）
+    const SIZE: u32 = 22;
+    let bytes = include_bytes!("../icons/icon.png");
+    let source = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = source.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let scaled = image::imageops::resize(
+        &source,
+        SIZE,
+        SIZE,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for px in scaled.pixels() {
+        // 模板图只看 alpha；RGB 置黑（系统会自行着色）
+        let min_channel = px[0].min(px[1]).min(px[2]) as f32;
+        let alpha = ((min_channel - 150.0) / 105.0).clamp(0.0, 1.0);
+        rgba.extend_from_slice(&[0, 0, 0, (alpha * 255.0).round() as u8]);
+    }
+    Some(tauri::image::Image::new_owned(rgba, SIZE, SIZE))
+}
+
 pub fn setup(app: &tauri::App) -> tauri::Result<()> {
     let menu = build_menu(app.handle(), "")?;
 
+    // macOS 用模板图（自适应明暗菜单栏）；其它平台仍用应用图标
+    #[cfg(target_os = "macos")]
+    let icon = template_tray_icon()
+        .or_else(|| app.default_window_icon().cloned())
+        .ok_or_else(|| {
+            log::warn!("未找到托盘图标，使用默认图标");
+            tauri::Error::AssetNotFound("default_window_icon".into())
+        })?;
+    #[cfg(not(target_os = "macos"))]
     let icon = app.default_window_icon().cloned().ok_or_else(|| {
         log::warn!("未找到托盘图标，使用默认图标");
         tauri::Error::AssetNotFound("default_window_icon".into())
     })?;
 
-    TrayIconBuilder::with_id("main-tray")
+    // macOS 菜单栏图标标记为模板图（系统按明暗自动反色）；Tauri 2.13 起
+    // `icon_as_template` 已 deprecated，改用 `icon_templated(icon)` 一步到位。
+    // macOS 左键就弹菜单（系统惯例）；Windows 保持「左键切主窗、右键弹菜单」。
+    #[cfg(target_os = "macos")]
+    let builder = TrayIconBuilder::with_id("main-tray")
+        .icon_templated(icon)
+        .menu(&menu)
+        .tooltip("x-hub")
+        .show_menu_on_left_click(true);
+    #[cfg(not(target_os = "macos"))]
+    let builder = TrayIconBuilder::with_id("main-tray")
         .icon(icon)
         .menu(&menu)
-        .show_menu_on_left_click(false)
         .tooltip("x-hub")
+        .show_menu_on_left_click(false);
+
+    builder
         .on_menu_event(|app, event| {
             log::info!("托盘菜单点击: {}", event.id.as_ref());
             match event.id.as_ref() {
@@ -63,6 +119,10 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
             }
         })
         .on_tray_icon_event(|tray, event| {
+            // macOS 左键已改为弹菜单（menu_on_left_click）；tray-icon 的 mouseDown 弹菜单
+            // 与 mouseUp 发 Click 事件不互斥，这里必须门控掉左键 toggle，否则会
+            // 「弹菜单同时主窗跟着显隐」。
+            #[cfg(not(target_os = "macos"))]
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -71,6 +131,8 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
             {
                 toggle_window(tray.app_handle());
             }
+            #[cfg(target_os = "macos")]
+            let _ = (tray, event);
         })
         .build(app)?;
     log::info!("系统托盘初始化完成");
@@ -107,6 +169,9 @@ pub fn popup_context_menu(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn show_window(app: &AppHandle) -> bool {
+    // macOS：先把应用本身拉到前台（NSApp unhide + Regular 激活策略），再显示窗口。
+    // 只做 window.set_focus() 在「应用在后台」时不会把窗口带到别的应用之前。
+    crate::macos::activate(app);
     match crate::main_window(app) {
         Some(window) => {
             // 先恢复内存级别再显示（webview_mem：Low 态 renderer 缓存已吐，首帧前回 Normal）
@@ -206,6 +271,8 @@ pub fn toggle_window(app: &AppHandle) {
             hide_window(app);
         } else {
             log::info!("[快捷键] toggle_window: 窗口被盖住，提升到前台");
+            // macOS：应用在后台时单 set_focus 到不了前台，先做应用级激活
+            crate::macos::activate(app);
             let _ = window.set_focus();
             crate::webview_focus::focus_webview(app, "main");
         }

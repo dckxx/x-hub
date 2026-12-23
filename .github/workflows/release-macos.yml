@@ -119,6 +119,10 @@ jobs:
             fi
             # .app 是目录，Release 资产必须是文件 ⇒ ditto 保留包内权限/符号链接
             ditto -c -k --sequesterRsrc --keepParent "$app" "x-hub-${VER}-mac-${arch}.app.zip"
+            # 更新清单（update.json）里每个 macos-* 条目的 sha256 由发布脚本从 zip 现算；
+            # 这里同时留一份 .sha256 随产物走，供人工核对 / 不走脚本直传时使用。
+            shasum -a 256 "x-hub-${VER}-mac-${arch}.app.zip" > "x-hub-${VER}-mac-${arch}.app.zip.sha256"
+            cat "x-hub-${VER}-mac-${arch}.app.zip.sha256"
             local dmg
             dmg=$(ls "$dir/dmg"/*.dmg 2>/dev/null | head -n1 || true)
             if [ -n "$dmg" ]; then
@@ -141,8 +145,10 @@ jobs:
           name: x-hub-macos
           path: |
             x-hub-*-mac-x64.app.zip
+            x-hub-*-mac-x64.app.zip.sha256
             x-hub-*-mac-x64.dmg
             x-hub-*-mac-arm64.app.zip
+            x-hub-*-mac-arm64.app.zip.sha256
             x-hub-*-mac-arm64.dmg
           if-no-files-found: error
           retention-days: 14
@@ -154,8 +160,10 @@ jobs:
           tag_name: ${{ inputs.release_tag }}
           files: |
             x-hub-*-mac-x64.app.zip
+            x-hub-*-mac-x64.app.zip.sha256
             x-hub-*-mac-x64.dmg
             x-hub-*-mac-arm64.app.zip
+            x-hub-*-mac-arm64.app.zip.sha256
             x-hub-*-mac-arm64.dmg
           # 不覆盖 Win 侧写入的正文，只追加资产
           fail_on_unmatched_files: false

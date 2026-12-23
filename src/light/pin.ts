@@ -5,6 +5,8 @@
 // PinShotWindow 自包含（零 store / 零主题依赖：只显示一张截图，无设计令牌着色）。
 import { createApp } from 'vue'
 import '../style.css'
+// 平台标记（html[data-platform]）：字体平滑/滚动条等少数只能靠 CSS 分叉的规则用
+import '../utils/platform'
 import PinShotWindow from '../components/PinShotWindow.vue'
 
 createApp(PinShotWindow).mount('#app')

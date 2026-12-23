@@ -26,7 +26,7 @@ import { isTauri, tauriApi, type InstalledBrowser, type Resource, type ResourceZ
 import { categorize } from '../utils/categories'
 import { useStore } from '../stores/workbench'
 import { reportClientError } from '../utils/error-report'
-import { IS_MAC } from '../utils/platform'
+import { IS_MAC, isAppPath, pathBasename } from '../utils/platform'
 import { accentOf, fileAccentOf, iconSrc, useResourceIcon } from '../composables/useResourceIcon'
 import { useAdaptivePolling } from '../composables/useAdaptivePolling'
 import { useSudaDrag } from '../composables/useSudaDrag'
@@ -125,10 +125,10 @@ onMounted(async () => {
         dropZoneKey.value = null
         const file = ev.paths[0]
         if (file) {
-          // 程序解析耗时较长：立刻切到“正在识别”遮罩，避免无反馈空白期
-          const ext = file.split('.').pop()?.toLowerCase()
-          if (ext === 'exe' || ext === 'lnk') {
-            parsing.value = file.split(/[\\/]/).pop() ?? file
+          // 程序解析耗时较长：立刻切到“正在识别”遮罩，避免无反馈空白期。
+          // 「什么算程序」按平台判（mac 是 .app 目录包，Windows 是 exe/lnk）
+          if (isAppPath(file)) {
+            parsing.value = pathBasename(file) || file
           }
           void handleDrop(file, hitZoneId)
         }
@@ -152,18 +152,22 @@ function findDuplicateTarget(target: string): Resource | undefined {
 }
 
 async function handleDrop(file: string, zoneId: number | null = null) {
-  // 命中已有资源的路径直接提示跳过：exe/lnk 还可省去 PowerShell 解析
+  // 命中已有资源的路径直接提示跳过：程序类还可省去后端解析（Windows 走 Shell/快捷方式解析，
+  // mac 走 .app 包解析，具体由后端 parse_dropped_path 按平台处理）
   const direct = findDuplicateTarget(file)
   if (direct) {
     showToast(`「${direct.name}」已在速达中，已跳过重复添加`)
     return
   }
-  const ext = file.split('.').pop()?.toLowerCase()
-  if (ext === 'exe' || ext === 'lnk') {
-    parsing.value ||= file.split(/[\\/]/).pop() ?? file
+  // mac 上「程序」不止 .app/.command/.sh：后端 parse_dropped_path_macos 认任何带
+  // 执行位的文件（无扩展名的命令行程序）。前端 isAppPath 只看扩展名认不出这类，
+  // 所以 mac 上先试按程序解析，不是可执行文件再回退普通文件导入（见 catch）。
+  const knownApp = isAppPath(file)
+  if (knownApp || IS_MAC) {
+    if (knownApp) parsing.value ||= pathBasename(file) || file
     try {
       const info = await tauriApi.parseDroppedPath(file)
-      // .lnk 解析出的目标 exe 可能已用别的方式添加过（如另一个指向同一程序的快捷方式）
+      // 解析出的真实目标可能已用别的方式添加过（如另一个指向同一程序的快捷方式/替身）
       const dup = findDuplicateTarget(info.target)
       if (dup) {
         showToast(`「${dup.name}」已在速达中，已跳过重复添加`)
@@ -173,12 +177,17 @@ async function handleDrop(file: string, zoneId: number | null = null) {
       editing.value = null
       formVisible.value = true
       showToast(`已识别「${info.name}」，请点击添加确认`)
+      return
     } catch (e) {
-      showToast(String(e))
+      // 已知程序扩展名（或 Windows）：维持原样——把解析错误告诉用户
+      if (!IS_MAC || knownApp) {
+        showToast(String(e))
+        return
+      }
+      // mac 且不是程序扩展名：多半是普通文件 → 继续走下面的普通文件导入
     } finally {
       parsing.value = null
     }
-    return
   }
   try {
     const info = await tauriApi.inspectPath(file)
@@ -205,7 +214,10 @@ function isRunning(r: Resource): boolean {
   // 命令模式不是具名程序（cmd/powershell 的进程绿点没有可归属意义），不显示运行中
   if (r.kind !== 'app' || r.is_command || !r.target) return false
   const file = r.target.split(/[\\/]/).pop()?.toLowerCase()
-  return !!file && runningNames.value.has(file)
+  if (!file) return false
+  // mac 的 target 是 .app 包（Safari.app），进程列表给的是可执行名（Safari）——去掉包后缀再比
+  const procName = IS_MAC && file.endsWith('.app') ? file.slice(0, -4) : file
+  return runningNames.value.has(procName)
 }
 
 async function refreshRunning() {

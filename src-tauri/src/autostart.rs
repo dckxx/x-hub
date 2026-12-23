@@ -1,11 +1,17 @@
-//! 开机自启动管理：注册表 Run 键方式（登录时静默拉起，主窗不弹出、驻留托盘）。
+//! 开机自启动管理：登录时静默拉起（主窗不弹出、直接驻留托盘）。
 //!
-//! 历史版本曾提供「计划任务 + 最高权限」的管理员启动模式；因 Windows UIPI 隔离，
-//! 管理员权限进程无法从资源管理器接收文件拖放（速达拖拽导入失效），该模式已移除。
-//! `apply` 时会顺带清理旧版残留的计划任务。
+//! 各平台落地方式：
+//!   - Windows：注册表 `HKCU\…\Run` 键。历史版本曾提供「计划任务 + 最高权限」的
+//!     管理员启动模式；因 Windows UIPI 隔离，管理员权限进程无法从资源管理器接收
+//!     文件拖放（速达拖拽导入失效），该模式已移除。`apply` 时会顺带清理旧版残留
+//!     的计划任务。
+//!   - macOS：用户级 LaunchAgent（`~/Library/LaunchAgents/<label>.plist`，`RunAtLoad`）。
+//!     走 `/usr/bin/open -a <bundle>` 拉起，交给 LaunchServices 正常启动（Dock 图标、
+//!     TCC 归因都正确），而不是直接执行包内二进制。
 
-use crate::process::NoConsoleWindow;
 use std::process::Command;
+#[cfg(target_os = "windows")]
+use crate::process::NoConsoleWindow;
 
 /// 自启动在命令行里追加的隐藏启动参数（主窗不弹出、直接驻留托盘）
 pub const HIDDEN_ARG: &str = "--autostart-hidden";
@@ -137,12 +143,7 @@ pub fn probe() -> (bool, bool) {
 
 #[cfg(target_os = "macos")]
 pub fn probe() -> (bool, bool) {
-    let plist = mac::agent_plist();
-    if !plist.exists() {
-        return (false, false);
-    }
-    // macOS 的 LaunchAgent 由 launchd 直接管理，不存在「被第三方禁用」的等价语义。
-    (mac::plist_points_to_current(&plist), false)
+    (launch_agent_matches_current(), launch_agent_disabled())
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -168,12 +169,226 @@ pub fn ensure_registered() -> Result<bool, String> {
     Ok(false)
 }
 
-// 开机自启动功能已按用户要求移除（2026-10-31，macOS 移植版）：
-// - Windows 的 ensure_registered 自愈保留（其余平台构建用）；
-// - macOS 的自愈已删（启动时统一走 apply(false) 清残留，见 lib.rs）；
-// - get/set_run_at_startup 命令保留（无 UI 调用，留作后续恢复入口）。
+// ---------- macOS：用户级 LaunchAgent ----------
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+/// LaunchAgent 标签（同时也是 plist 文件名）。沿用 master 既有 identifier
+/// `com.xhub.app`（Windows 的 WebView2 user data dir 与旧残留清理都靠它）；
+/// 清理时同时处理另一条实现用过的旧标签，见 [`LEGACY_LAUNCH_AGENT_LABELS`]。
+#[cfg(target_os = "macos")]
+const LAUNCH_AGENT_LABEL: &str = "com.xhub.app";
+
+/// 历史/并存实现用过的其他标签：关闭自启动或重新登记时一并清理其 plist 与 launchd 注册，
+/// 避免出现两份 LaunchAgent 同时拉起应用。
+#[cfg(target_os = "macos")]
+const LEGACY_LAUNCH_AGENT_LABELS: &[&str] = &["com.x-hub.desktop.autostart"];
+
+/// 当前进程所在 `.app` 包路径（开发态直接跑 `target/debug/x-hub` 时为 None）。
+#[cfg(target_os = "macos")]
+fn app_bundle_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    crate::paths::macos_bundle_path(&exe)
+}
+
+/// 当前可执行文件绝对路径（开发态直接登记它）
+#[cfg(target_os = "macos")]
+fn exe_path() -> String {
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// 登录时实际执行的启动命令：`/usr/bin/open -a <bundle> --args --autostart-hidden`。
+/// 交给 LaunchServices 而不是直接跑包内二进制——直接执行虽然能起来，但 Dock 图标、
+/// 应用激活与 TCC 归因都不完整；`open` 的启动行为与用户双击完全一致。
+#[cfg(target_os = "macos")]
+fn program_arguments() -> Vec<String> {
+    match app_bundle_path() {
+        Some(bundle) => vec![
+            "/usr/bin/open".to_string(),
+            "-a".to_string(),
+            bundle.to_string_lossy().into_owned(),
+            "--args".to_string(),
+            HIDDEN_ARG.to_string(),
+        ],
+        None => vec![exe_path(), HIDDEN_ARG.to_string()],
+    }
+}
+
+/// `~/Library/LaunchAgents/<label>.plist`
+#[cfg(target_os = "macos")]
+fn launch_agent_file_for(label: &str) -> Option<std::path::PathBuf> {
+    Some(
+        dirs::home_dir()?
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{label}.plist")),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn launch_agent_file() -> Option<std::path::PathBuf> {
+    launch_agent_file_for(LAUNCH_AGENT_LABEL)
+}
+
+/// XML 文本转义（plist 里 `<string>` 的内容）
+#[cfg(target_os = "macos")]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// LaunchAgent plist 全文（纯函数，便于单测锁格式）。
+///
+/// `LimitLoadToSessionType=Aqua` 限定只在图形登录会话加载（不跟 ssh/后台会话一起拉起）；
+/// `ProcessType=Interactive` 让系统按交互类进程调度，避免被降级节流。
+#[cfg(target_os = "macos")]
+fn launch_agent_plist(args: &[String]) -> String {
+    let mut items = String::new();
+    for a in args {
+        items.push_str(&format!("        <string>{}</string>\n", xml_escape(a)));
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+{items}    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+</dict>
+</plist>
+"#,
+        label = LAUNCH_AGENT_LABEL,
+        items = items
+    )
+}
+
+/// 写 plist（先建 `~/Library/LaunchAgents`，再原子写入）
+#[cfg(target_os = "macos")]
+fn write_launch_agent() -> Result<(), String> {
+    let file = launch_agent_file().ok_or("无法定位用户主目录")?;
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建 LaunchAgents 目录失败: {e}"))?;
+    }
+    let tmp = file.with_extension("plist.tmp");
+    std::fs::write(&tmp, launch_agent_plist(&program_arguments()))
+        .map_err(|e| format!("写入 LaunchAgent 失败: {e}"))?;
+    std::fs::rename(&tmp, &file).map_err(|e| format!("落盘 LaunchAgent 失败: {e}"))?;
+    log::info!("已写入登录自启动 LaunchAgent: {}", file.display());
+    Ok(())
+}
+
+/// 把当前 agent 注册进 launchd（登录时的 RunAtLoad 不依赖这一步，这步只让开关「立即生效」）。
+#[cfg(target_os = "macos")]
+fn load_launch_agent() {
+    let Some(file) = launch_agent_file() else { return };
+    let uid = unsafe { libc::getuid() };
+    // 旧 job 已加载时 bootstrap 会失败（应用被拖动/重装后路径自愈、开关立刻生效都走这里）：
+    // 先 bootout 再 bootstrap（首次启用时本就无 job，bootout 失败无害）。
+    let _ = Command::new("launchctl")
+        .args(["bootout", &format!("gui/{uid}/{LAUNCH_AGENT_LABEL}")])
+        .status();
+    // 现代写法：bootstrap gui/<uid> <plist>；老系统（<10.11）只认 load。
+    let ok = Command::new("launchctl")
+        .args(["bootstrap", &format!("gui/{uid}"), &file.to_string_lossy()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        let _ = Command::new("launchctl")
+            .args(["load", "-w", &file.to_string_lossy()])
+            .status();
+        log::debug!("launchctl bootstrap 失败，已回退 launchctl load -w");
+    }
+}
+
+/// 从 launchd 注销并从磁盘删除 agent（关闭自启动 / 重装前清理）。
+/// 同时清理另一条实现留下的旧标签 plist，避免两份 LaunchAgent 并存。
+#[cfg(target_os = "macos")]
+fn remove_launch_agent() {
+    let uid = unsafe { libc::getuid() };
+    for label in std::iter::once(LAUNCH_AGENT_LABEL).chain(LEGACY_LAUNCH_AGENT_LABELS.iter().copied()) {
+        let _ = Command::new("launchctl")
+            .args(["bootout", &format!("gui/{uid}/{label}")])
+            .status();
+        if let Some(file) = launch_agent_file_for(label) {
+            if file.exists() {
+                let _ = std::fs::remove_file(&file);
+                log::info!("已移除登录自启动 LaunchAgent: {}", file.display());
+            }
+        }
+    }
+}
+
+/// plist 是否已存在且指向当前安装形态（用于自愈判定）。
+#[cfg(target_os = "macos")]
+fn launch_agent_matches_current() -> bool {
+    let Some(file) = launch_agent_file() else {
+        return false;
+    };
+    let Ok(content) = std::fs::read_to_string(&file) else {
+        return false;
+    };
+    // 只看 ProgramArguments 块里是否**逐字**包含当前期望的每个参数。不能全篇 contains 路径：
+    // 旧版「直接跑 Contents/MacOS/x-hub」的 plist 也包含 bundle 路径子串，会被误判为「已匹配」
+    // 而不重写成 open -a 形式。
+    let Some(pos) = content.find("<key>ProgramArguments</key>") else {
+        return false;
+    };
+    let rest = &content[pos..];
+    let Some(end) = rest.find("</array>") else {
+        return false;
+    };
+    let block = &rest[..end];
+    let args = program_arguments();
+    !args.is_empty()
+        && args
+            .iter()
+            .all(|a| block.contains(&format!("<string>{}</string>", xml_escape(a))))
+}
+
+/// 是否被用户/系统在登录项里禁用（`launchctl disable` 会记在 print-disabled 里）。
+#[cfg(target_os = "macos")]
+fn launch_agent_disabled() -> bool {
+    let uid = unsafe { libc::getuid() };
+    let Ok(out) = Command::new("launchctl")
+        .args(["print-disabled", &format!("gui/{uid}")])
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    // 只看当前 label：旧标签的禁用记录在 bootout 后仍持久存在，会让我们永远显示「已禁用」。
+    text.lines().any(|l| {
+        l.contains(LAUNCH_AGENT_LABEL)
+            && l.split("=>").nth(1).map(|v| v.trim() == "true").unwrap_or(false)
+    })
+}
+
+/// 启动自愈（macOS）：用户开着自启动但 plist 丢失/指向旧安装位置（应用被拖动、重装）时重写。
+#[cfg(target_os = "macos")]
+pub fn ensure_registered() -> Result<bool, String> {
+    if !launch_agent_matches_current() {
+        write_launch_agent()?;
+        load_launch_agent();
+        log::info!("[自启动] 自愈：LaunchAgent 缺失或指向旧位置，已按当前安装路径重写");
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub fn ensure_registered() -> Result<bool, String> {
     Ok(false)
 }
@@ -253,13 +468,11 @@ pub fn apply(enabled: bool) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let plist = mac::agent_plist();
+        // 先无条件注销 + 删文件：开关切换、应用被移动后重新登记都走同一条幂等路径
+        remove_launch_agent();
         if enabled {
-            mac::write_agent(&plist)?;
-            log::info!("[自启动] 已写入 LaunchAgent: {}", plist.display());
-        } else if plist.exists() {
-            mac::remove_agent(&plist);
-            log::info!("[自启动] 已移除 LaunchAgent: {}", plist.display());
+            write_launch_agent()?;
+            load_launch_agent();
         }
         Ok(())
     }
@@ -268,102 +481,6 @@ pub fn apply(enabled: bool) -> Result<(), String> {
     {
         let _ = enabled;
         Err("当前平台不支持开机自启动".into())
-    }
-}
-
-// ---------- macOS LaunchAgent 实现 ----------
-
-/// macOS 开机自启动：在 `~/Library/LaunchAgents/com.xhub.app.plist` 写一个 RunAt
-/// Load 的 LaunchAgent，登录后由 launchd 拉起本应用（带 `--autostart-hidden` 驻留
-/// 托盘，不打扰用户）。关闭自启动即删除该 plist。
-#[cfg(target_os = "macos")]
-mod mac {
-    use std::path::{Path, PathBuf};
-
-    /// LaunchAgent 的 Label（须与 plist 文件基名一致）。
-    pub const LABEL: &str = "com.xhub.app";
-    /// plist 文件名
-    const AGENT_FILE: &str = "com.xhub.app.plist";
-
-    /// `~/Library/LaunchAgents`（用户级自启动标准位置）
-    fn launch_agents_dir() -> PathBuf {
-        dirs::home_dir()
-            .map(|h| h.join("Library").join("LaunchAgents"))
-            .unwrap_or_default()
-    }
-
-    /// 自启动 plist 完整路径
-    pub fn agent_plist() -> PathBuf {
-        launch_agents_dir().join(AGENT_FILE)
-    }
-
-    /// 当前可执行文件（.app 包内 `Contents/MacOS/<bin>`）的绝对路径
-    fn current_binary() -> String {
-        std::env::current_exe()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    }
-
-    /// XML 文本节点转义：二进制路径含 `&`/`<` 等字符时直接插入会产出非法 plist
-    fn xml_escape(s: &str) -> String {
-        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-    }
-
-    /// 生成 LaunchAgent plist 内容。ProgramArguments 直接指向二进制 + 隐藏参数，
-    /// 登录后由 launchd 按用户会话拉起，无需再套 `open`。
-    fn plist_xml(binary: &str) -> String {
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>{label}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{binary}</string>
-        <string>--autostart-hidden</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-</dict>
-</plist>
-"#,
-            label = LABEL,
-            binary = xml_escape(binary)
-        )
-    }
-
-    /// 判定 plist 里登记的二进制是否为当前 exe（程序被移动/换目录后据此自愈重写）。
-    /// 与 Windows `run_path_matches_current` 同义，直接查关键片段避免 XML 解析脆弱。
-    pub fn plist_points_to_current(plist: &Path) -> bool {
-        let Ok(content) = std::fs::read_to_string(plist) else {
-            return false;
-        };
-        let cur = xml_escape(&current_binary());
-        !cur.is_empty() && content.contains(&cur)
-    }
-
-    /// 原子写 LaunchAgent（临时文件 + rename）。
-    pub fn write_agent(plist: &Path) -> Result<(), String> {
-        let binary = current_binary();
-        if binary.is_empty() {
-            return Err("无法定位当前可执行文件路径".into());
-        }
-        if let Some(parent) = plist.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let tmp = plist.with_extension("plist.tmp");
-        std::fs::write(&tmp, plist_xml(&binary)).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, plist).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            e.to_string()
-        })
-    }
-
-    /// 删除 LaunchAgent plist
-    pub fn remove_agent(plist: &Path) {
-        let _ = std::fs::remove_file(plist);
     }
 }
 
@@ -383,6 +500,28 @@ mod tests {
         }
     }
 
-    // 注意：不要在测试里调用 apply()——它会真实操作系统注册表与计划任务，
-    // cargo test 会把本机已注册的自启动 Run 键删掉。
+    /// macOS：plist 必须带隐藏参数、RunAtLoad 与 Aqua 会话限制，且路径做 XML 转义
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launch_agent_plist_has_hidden_arg_and_escapes_paths() {
+        let args = vec![
+            "/usr/bin/open".to_string(),
+            "-a".to_string(),
+            "/Applications/A & B.app".to_string(),
+            "--args".to_string(),
+            HIDDEN_ARG.to_string(),
+        ];
+        let plist = launch_agent_plist(&args);
+        assert!(plist.contains("<key>RunAtLoad</key>"));
+        assert!(plist.contains("<key>Label</key>"));
+        assert!(plist.contains(LAUNCH_AGENT_LABEL));
+        assert!(plist.contains(HIDDEN_ARG));
+        assert!(plist.contains("Aqua"));
+        // 路径里的 & 必须转义，否则 plist 无法解析
+        assert!(plist.contains("A &amp; B.app"));
+        assert!(!plist.contains("A & B.app"));
+    }
+
+    // 注意：不要在测试里调用 apply()——它会真实操作系统注册表、计划任务与 LaunchAgent，
+    // cargo test 会把本机已注册的自启动项删掉。
 }

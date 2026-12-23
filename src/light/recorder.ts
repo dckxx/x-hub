@@ -6,6 +6,8 @@
 // 合并入口只为少一个 html 文件；实际各窗口只挂自己那一个组件。
 import { createApp } from 'vue'
 import '../style.css'
+// 平台标记（html[data-platform]）：字体平滑/滚动条等少数只能靠 CSS 分叉的规则用
+import '../utils/platform'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import RecorderOverlay from '../components/RecorderOverlay.vue'
 import RecorderControl from '../components/RecorderControl.vue'

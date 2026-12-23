@@ -2263,4 +2263,10 @@ export const tauriApi = {
   syncRevokeDevice: (deviceId: string) => invoke<unknown>('sync_revoke_device', { deviceId }),
   /** 关闭本机同步：吊销自己的设备行 + 清本地钥匙（云端密文保留） */
   syncDisable: () => invoke<{ ok: boolean }>('sync_disable'),
+  /** macOS 隐私权限状态（辅助功能 = 剪贴板自动粘贴；屏幕录制 = 截图/GIF 录屏）。
+   *  两张权限都只能由用户在系统设置里授予，应用侧只能查询 + 跳转。非 macOS 恒为已授权。 */
+  macosPermissionStatus: () =>
+    invoke<{ accessibility: boolean; screen_recording: boolean }>('macos_permission_status'),
+  /** 打开系统设置的隐私面板（Privacy_Accessibility / Privacy_ScreenCapture） */
+  macosOpenPrivacyPane: (pane: string) => invoke<void>('macos_open_privacy_pane', { pane }),
 }

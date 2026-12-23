@@ -16,7 +16,7 @@ import { SETTINGS_INDEX, type SettingsIndexEntry } from './settingsIndex.generat
 import { GROUP_LABEL, SECTION_GROUP, SECTION_LABEL, type SectionId } from '../utils/settingsSections'
 import { useFocusTrap } from '../composables/useFocusTrap'
 import { markdownPlainText } from '../utils/markdown'
-import { IS_MAC } from '../utils/platform'
+import { formatShortcutForDisplay, IS_MAC } from '../utils/platform'
 
 const props = defineProps<{
   visible: boolean
@@ -48,7 +48,11 @@ const emit = defineEmits<{
 // （src/light/search.ts），拖进全量 store 就等于白做内存优化（约定 41）。
 // 检索直调命令，快捷键文案由宿主经 shortcutLabel 传入。
 /** 弹窗内展示当前生效的呼出快捷键 */
-const searchShortcutLabel = computed(() => props.shortcutLabel || (IS_MAC ? 'Cmd+K' : 'Ctrl+K'))
+const searchShortcutLabel = computed(
+  () => props.shortcutLabel || formatShortcutForDisplay('CommandOrControl+K'),
+)
+/** 主窗显隐默认键的平台展示（mac ⇧⌘空格 / Windows Ctrl+Shift+Space，与旧硬编码一致） */
+const toggleWindowShortcutLabel = formatShortcutForDisplay('CommandOrControl+Shift+Space')
 
 const keyword = ref('')
 const results = ref<{
@@ -269,6 +273,10 @@ function searchSettings(kw: string): SettingsIndexEntry[] {
   const hits: { entry: SettingsIndexEntry; rank: number }[] = []
   for (const entry of SETTINGS_INDEX) {
     if (!(entry.section in SECTION_GROUP)) continue
+    // 只有 macOS 才渲染的条目：Windows 搜索不出现
+    if (entry.mac && !IS_MAC) continue
+    // 只有 Windows 才渲染的条目：mac 搜索不出现
+    if (entry.win && IS_MAC) continue
     const where = settingWhere(entry.section).toLowerCase()
     const idx = entry.title.toLowerCase().indexOf(q)
     if (idx < 0 && !where.includes(q)) continue
@@ -573,7 +581,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
               <p style="color: var(--text-4)">输入关键词检索速达、速记、待办、提示词、剪贴板、扩展与设置</p>
               <div class="shortcut-hints">
                 <span><kbd>{{ searchShortcutLabel }}</kbd> 唤起搜索</span>
-                <span><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd> 显示/隐藏窗口</span>
+                <span v-if="IS_MAC"><kbd>{{ toggleWindowShortcutLabel }}</kbd> 显示/隐藏窗口</span>
+                <!-- Windows 保持改前的三枚键帽 DOM（不是一组符号串），界面逐字不变 -->
+                <span v-else><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd> 显示/隐藏窗口</span>
                 <span><kbd>Esc</kbd> 关闭</span>
               </div>
             </div>

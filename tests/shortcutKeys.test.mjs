@@ -12,6 +12,7 @@ import assert from 'node:assert/strict'
 import {
   formatShortcutTokens,
   isModifierToken,
+  modifierTokenFromEvent,
   shortcutKeyFromEvent,
   validateShortcutString,
   validateShortcutTokens,
@@ -55,6 +56,18 @@ test('物理键位映射覆盖字母/数字/符号/功能键', () => {
 test('无法识别的键返回 null（不把怪异值存进配置）', () => {
   assert.equal(shortcutKeyFromEvent({ key: 'Unidentified', code: '' }), null)
   assert.equal(shortcutKeyFromEvent({ key: 'Dead', code: 'IntlRo' }), null)
+})
+
+test('mac 上 ⌘ 与 ⌃ 是两个修饰键：Meta 记 CommandOrControl、Control 记 Ctrl', () => {
+  // Windows 上 Control 也是 Ctrl；mac 上若把 Control 并成 CommandOrControl，
+  // 用户按 ⌃K 会被录成并注册 ⌘K（另一个键），显示也错
+  assert.equal(modifierTokenFromEvent({ key: 'Meta' }, true), 'CommandOrControl')
+  assert.equal(modifierTokenFromEvent({ key: 'Control' }, true), 'Ctrl')
+  assert.equal(modifierTokenFromEvent({ key: 'Alt' }, true), 'Alt')
+  assert.equal(modifierTokenFromEvent({ key: 'Shift' }, true), 'Shift')
+  // Windows：Meta 是 Win 键（插件里写 Super），Control 是 Ctrl
+  assert.equal(modifierTokenFromEvent({ key: 'Meta' }, false), 'Super')
+  assert.equal(modifierTokenFromEvent({ key: 'Control' }, false), 'Ctrl')
 })
 
 test('修饰键原样返回（录制器靠它区分「攒前缀」与「主键到了」）', () => {

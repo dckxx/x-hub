@@ -5,8 +5,7 @@ import { Copy, MessageSquare, Minus, Music2, Pause, Pin, PinOff, Play, Search, S
 import { isTauri, tauriApi } from '../api/tauri'
 import { useStore } from '../stores/workbench'
 import { useTitlebarWidget } from '../composables/useTitlebarWidget'
-import { normalizeShortcutDisplay } from '../composables/useShortcutRecorder'
-import { IS_MAC } from '../utils/platform'
+import { formatShortcutForDisplay, IS_MAC } from '../utils/platform'
 import type { TitlebarSegment, TitlebarWidget } from '../composables/useTitlebarWidget'
 import TitlebarSegments from './TitlebarSegments.vue'
 
@@ -148,17 +147,51 @@ function toggleMaximize() {
 function close() {
   if (isTauri()) {
     tauriApi.hideToTray()
-    // 首次关闭时提示已最小化到托盘，避免用户误以为应用退出了
+    // 首次关闭时提示已最小化到托盘，避免用户误以为应用退出了。
+    // macOS 没有「系统托盘」，等价物是菜单栏右侧的状态项（菜单栏图标），文案按平台说清。
     if (!localStorage.getItem('tray-hint-shown')) {
       localStorage.setItem('tray-hint-shown', '1')
-      showToast('已最小化到系统托盘，右键托盘图标可退出')
+      showToast(
+        IS_MAC
+          ? '已隐藏到菜单栏，点击菜单栏图标可随时唤出（菜单里可退出）'
+          : '已最小化到系统托盘，右键托盘图标可退出',
+      )
     }
   }
 }
+
+// ---- 标题栏提示里的快捷键：走平台格式化（mac 上 ⌘K / Windows 上 Ctrl+K），
+// 默认值统一写成跨平台的 CommandOrControl 写法，不再各写一份 Ctrl 硬编码 ----
+const searchShortcutLabel = computed(() =>
+  formatShortcutForDisplay(store.state.config.search_shortcut || 'CommandOrControl+K'),
+)
+const chatShortcutLabel = computed(() =>
+  formatShortcutForDisplay(store.state.config.chat_shortcut || 'CommandOrControl+Shift+K'),
+)
+/** 关闭按钮提示：mac 上「关闭」= 隐藏到菜单栏（菜单栏状态项），不是退出应用 */
+const closeTitle = computed(() => (IS_MAC ? '关闭（隐藏到菜单栏）' : '关闭（最小化至托盘）'))
 </script>
 
 <template>
-  <div class="title-bar" @mousedown="onDragStart">
+  <div class="title-bar" :class="{ mac: IS_MAC }" @mousedown="onDragStart">
+    <!-- macOS 原生窗口控制（红绿灯）：左置三颗 12px 圆点（关/最小化/最大化），
+         与 Windows 的右侧方正按钮是两套完全不同的 chrome，按平台二选一渲染。
+         拖动/双击最大化的 mousedown 必须在这里截住：红绿灯区不是窗口拖动区。 -->
+    <div v-if="IS_MAC" class="traffic-lights" @mousedown.stop @dblclick.stop>
+      <button class="tl tl-close" :title="closeTitle" @click.stop="close">
+        <span class="tl-glyph">×</span>
+      </button>
+      <button class="tl tl-min" title="最小化" @click.stop="minimize">
+        <span class="tl-glyph">−</span>
+      </button>
+      <button
+        class="tl tl-max"
+        :title="isMaximized ? '还原' : '最大化'"
+        @click.stop="toggleMaximize"
+      >
+        <span class="tl-glyph">+</span>
+      </button>
+    </div>
     <div class="window-title">
       <span class="title-text">X-Hub</span>
     </div>
@@ -242,10 +275,10 @@ function close() {
       </template>
     </div>
     <div class="window-controls">
-      <button class="tool-btn" :title="`全局搜索 (${normalizeShortcutDisplay(store.state.config.search_shortcut || (IS_MAC ? 'Cmd+K' : 'Ctrl+K'))}，可在设置中自定义)`" @click="$emit('search')">
+      <button class="tool-btn" :title="`全局搜索 (${searchShortcutLabel}，可在设置中自定义)`" @click="$emit('search')">
         <Search :size="15" :stroke-width="1.8" />
       </button>
-      <button class="tool-btn" data-chat-opener :title="`AI 对话 (${normalizeShortcutDisplay(store.state.config.chat_shortcut || (IS_MAC ? 'Cmd+Shift+K' : 'Ctrl+Shift+K'))}，可在设置中自定义)`" @click="$emit('chat')">
+      <button class="tool-btn" data-chat-opener :title="`AI 对话 (${chatShortcutLabel}，可在设置中自定义)`" @click="$emit('chat')">
         <MessageSquare :size="15" :stroke-width="1.8" />
       </button>
       <div class="tool-divider"></div>
@@ -258,20 +291,23 @@ function close() {
         <Pin v-if="!alwaysOnTop" :size="14" :stroke-width="1.8" />
         <PinOff v-else :size="14" :stroke-width="1.8" />
       </button>
-      <button class="win-btn minimize" title="最小化" @click="minimize">
-        <Minus :size="15" :stroke-width="1.8" />
-      </button>
-      <button
-        class="win-btn maximize"
-        :title="isMaximized ? '还原' : '最大化'"
-        @click="toggleMaximize"
-      >
-        <Square v-if="!isMaximized" :size="14" :stroke-width="1.8" />
-        <Copy v-else :size="14" :stroke-width="1.8" />
-      </button>
-      <button class="win-btn close" title="关闭（最小化至托盘）" @click="close">
-        <X :size="15" :stroke-width="1.8" />
-      </button>
+      <!-- Windows：右侧方正按钮组（布局保持不变）；macOS 的关/最小化/最大化由左上红绿灯接管 -->
+      <template v-if="!IS_MAC">
+        <button class="win-btn minimize" title="最小化" @click="minimize">
+          <Minus :size="15" :stroke-width="1.8" />
+        </button>
+        <button
+          class="win-btn maximize"
+          :title="isMaximized ? '还原' : '最大化'"
+          @click="toggleMaximize"
+        >
+          <Square v-if="!isMaximized" :size="14" :stroke-width="1.8" />
+          <Copy v-else :size="14" :stroke-width="1.8" />
+        </button>
+        <button class="win-btn close" :title="closeTitle" @click="close">
+          <X :size="15" :stroke-width="1.8" />
+        </button>
+      </template>
     </div>
   </div>
 </template>
@@ -286,6 +322,55 @@ function close() {
   padding-left: 18px;
   flex-shrink: 0;
   position: relative;
+}
+/* macOS：左边留白 12px 给红绿灯（Windows 是 18px 给标题） */
+.title-bar.mac {
+  padding-left: 12px;
+}
+/* 红绿灯与标题靠左成组（space-between 会把标题推到中间），右侧控制区仍贴右 */
+.title-bar.mac .window-title {
+  margin-right: auto;
+}
+/* ---- macOS 红绿灯（窗口控制）----
+   颜色是**平台原生 chrome 常量**，刻意不走设计令牌：红/黄/绿三色是 macOS 窗口按钮的
+   固定标识（用户靠颜色认「关/最小化/最大化」），令牌会随主题/强调色变化，一旦染成
+   品牌色就失去系统观感，也与系统其它窗口不一致。同理尺寸（12px）、间距（8px）、
+   左侧留白（12px）都按 macOS 原生比例写死。 */
+.traffic-lights {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  margin-right: 12px;
+}
+.tl {
+  width: 12px;
+  height: 12px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  /* 系统窗口按钮的 1px 内描边，避免浅色壁纸下三颗圆点糊成一片 */
+  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.12);
+}
+.tl-close { background: #ff5f57; }
+.tl-min { background: #febc2e; }
+.tl-max { background: #28c840; }
+/* 图形默认隐藏，hover 对应按钮才浮出（与原生 macOS 一致：不悬停时是三颗纯色圆点） */
+.tl-glyph {
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  color: rgba(0, 0, 0, 0.62);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  transform: translateY(-0.5px);
+}
+.tl:hover .tl-glyph {
+  opacity: 1;
 }
 /* 铬件（标题栏）始终全透明：与背景（渐变/壁纸）构成同一个连续平面，表面只属于卡片（ADR 0003） */
 .window-title {
@@ -331,6 +416,15 @@ function close() {
   right: 277px;
   transform: translateY(-50%);
   max-width: clamp(96px, 14vw, 200px);
+}
+/* mac 上控制区搬到左侧去掉右侧最小化/最大化/关闭三按钮后：右位只需让开
+   搜索/对话/分隔/置顶（38×2 + 分隔 9 + 46 = 131px）+ 8px 间隙 = 139px；
+   左位则要让开「红绿灯(52px) + 12px 留白 + X-Hub 标题」 */
+.title-bar.mac .tb-pos-right {
+  right: 139px;
+}
+.title-bar.mac .tb-pos-left {
+  left: 150px;
 }
 /* 只有一个小部件时给全额宽度预算（与居中位同款）：单部件放左/右位也要显示得全 */
 .tb-widget.tb-solo {

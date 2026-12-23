@@ -9,12 +9,14 @@ import { ChevronRight, Search, X } from '@lucide/vue';
 import { SETTINGS_INDEX } from './settingsIndex.generated';
 import {
   GROUPS,
+  MAC_ONLY_SECTION_IDS,
   SECTIONS,
   SECTION_GROUP,
   SECTION_LABEL,
   type GroupId,
   type SectionId,
 } from '../utils/settingsSections';
+import { IS_MAC } from '../utils/platform';
 import PanelLoading from './settings/PanelLoading.vue';
 
 const props = defineProps<{ initialSection?: string }>()
@@ -40,7 +42,9 @@ const contentRef = ref<HTMLElement | null>(null)
  * 表现为点子项时页面向反方向跳）。
  */
 function sectionsOf(id: GroupId): readonly SectionId[] {
-  return SECTIONS.filter((s) => SECTION_GROUP[s.id] === id).map((s) => s.id)
+  return SECTIONS.filter(
+    (s) => SECTION_GROUP[s.id] === id && (IS_MAC || !MAC_ONLY_SECTION_IDS.has(s.id)),
+  ).map((s) => s.id)
 }
 
 /** 该大类是否显示子项行：只挂一个分区（必与自身同名，如 外观/账号/使用说明/关于）时就是「没有子项」，点了即达，不再缩进重复一行 */
@@ -64,6 +68,10 @@ const searchResults = computed(() => {
   for (const it of SETTINGS_INDEX) {
     const section = it.section as SectionId
     if (!(section in SECTION_GROUP)) continue
+    // 只有 macOS 才渲染的条目（如「辅助功能/屏幕录制/登录时启动」）：Windows 不显示
+    if (it.mac && !IS_MAC) continue
+    // 只有 Windows 才渲染的条目（如「开机自动启动」）：mac 不显示
+    if (it.win && IS_MAC) continue
     const where = `${groupLabel(SECTION_GROUP[section])} / ${SECTION_LABEL[section]}`
     const idx = it.title.toLowerCase().indexOf(q)
     const whereHit = where.toLowerCase().includes(q)

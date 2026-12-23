@@ -1,7 +1,10 @@
 /**
  * 快捷键按键归一 + 合法性校验（录制器与设置页共用，纯函数便于单测）。
  * tests/shortcutKeys.test.mjs 直接加载本文件（Node ESM 不解析省略的扩展名，
- * 故这里**不 import 任何东西**，保持模块自足）。
+ * 故这里对 utils/platform.ts 的 import **必须带 .ts 扩展名**）。
+ *
+ * 校验提示里的举例按平台生成（mac ⇧⌘K / Windows Ctrl+Shift+K）：教程文案里写死
+ * 「Ctrl+Shift+K」会让 mac 用户去找一个不存在的键位，故统一走 formatShortcutForDisplay。
  *
  * 两条实测结论决定这里的写法：
  * ① 中文输入法开着时，Chromium 在组合链路里上报的 key 可能是 "Process"（keyCode 229），
@@ -10,6 +13,12 @@
  * ② 无修饰键的单键快捷键会全局劫持该按键：空格最惨，RegisterHotKey 成功后全系统输入框
  *    都打不出空格（连回设置里改回来都费劲），故单键只放行 F1–F24。
  */
+
+import { formatShortcutForDisplay } from './platform.ts'
+
+/** 提示里的举例：按平台生成，避免在文案里写死一端键位 */
+const EXAMPLE_COMBO = formatShortcutForDisplay('CommandOrControl+Shift+K')
+const EXAMPLE_SPACE = formatShortcutForDisplay('CommandOrControl+Shift+Space')
 
 /** 键盘事件里本模块用到的字段（KeyboardEvent 的结构子集，便于测试构造） */
 export interface KeyLikeEvent {
@@ -49,11 +58,17 @@ export function isModifierToken(token: string): boolean {
   return canonicalModifier(token) !== null
 }
 
-/** 一个 keydown 的 e.key → 修饰键 token（mac 上 Ctrl/Cmd 都记成 CommandOrControl） */
+/**
+ * 一个 keydown 的 e.key → 修饰键 token。
+ *
+ * mac 上 **Ctrl 与 Command 是两个不同的修饰键**：Command（e.metaKey）记成
+ * CommandOrControl（后端在 mac 上注册成 ⌘），Control 仍记成 Ctrl（显示 ⌃）。
+ * 两者合并会让用户按下 ⌃K 却录成 ⌘K——注册的是另一个键，显示也对不上。
+ */
 export function modifierTokenFromEvent(e: KeyLikeEvent, mac: boolean): string | null {
   switch (e.key) {
     case 'Control':
-      return mac ? 'CommandOrControl' : 'Ctrl'
+      return 'Ctrl'
     case 'Meta':
       // macOS: Cmd；Windows: Win 键（插件在 Windows 上只认 Super 才是 Win）
       return mac ? 'CommandOrControl' : 'Super'
@@ -182,19 +197,19 @@ export function validateShortcutTokens(tokens: Iterable<string>): string | null 
   // 顺序校验：插件要求修饰键全部在主键之前（"Ctrl+K+Shift" 这种写法它直接判 InvalidFormat）
   const firstMain = list.findIndex((t) => !isModifierToken(t))
   if (firstMain !== -1 && list.slice(firstMain + 1).some(isModifierToken)) {
-    return '修饰键要写在前面，如 Ctrl+Shift+K'
+    return `修饰键要写在前面，如 ${EXAMPLE_COMBO}`
   }
   const modifiers = list.filter(isModifierToken)
   const mainKeys = list.filter((t) => !isModifierToken(t))
-  if (mainKeys.length === 0) return '请再按一个主键，如 Ctrl+Shift+K'
+  if (mainKeys.length === 0) return `请再按一个主键，如 ${EXAMPLE_COMBO}`
   if (mainKeys.length > 1) return '一个快捷键只能有一个主键'
   const main = mainKeys[0]
   if (modifiers.length > 0) return null
   if (isSingleKeyAllowed(main)) return null
   if (main === 'Space' || main === ' ') {
-    return '空格不能单独作快捷键（会让所有程序都打不出空格）；请加修饰键，如 Ctrl+Shift+Space'
+    return `空格不能单独作快捷键（会让所有程序都打不出空格）；请加修饰键，如 ${EXAMPLE_SPACE}`
   }
-  return `「${main}」不能单独作快捷键（会劫持所有程序的这个键）；请加修饰键，如 Ctrl+Shift+${main}`
+  return `「${main}」不能单独作快捷键（会劫持所有程序的这个键）；请加修饰键，如 ${formatShortcutForDisplay(`CommandOrControl+Shift+${main}`)}`
 }
 
 /** 校验整串写法（手工输入/回填旧配置用）：把 "Ctrl+K" 拆开后走同一套规则 */

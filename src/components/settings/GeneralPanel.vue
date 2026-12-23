@@ -8,22 +8,61 @@ import { Keyboard } from '@lucide/vue';
 import { isTauri, tauriApi } from '../../api/tauri';
 import type { AutostartStatus } from '../../api/tauri';
 import { useStore } from '../../stores/workbench';
-import { normalizeShortcutDisplay, useShortcutRecorder } from '../../composables/useShortcutRecorder';
+import { useShortcutRecorder } from '../../composables/useShortcutRecorder';
 import { FLOATING_BALL_BUTTONS, FLOATING_BALL_MAX_BUTTONS } from '../../composables/floatingBallButtons';
-import { IS_MAC } from '../../utils/platform';
+import { formatShortcutForDisplay, IS_MAC } from '../../utils/platform';
 
 const showToast = inject<(msg: string) => void>('showToast', () => {})
 const store = useStore()
 
-// 平台习惯的快捷键写法（占位/兜底展示用；存储值始终是 CommandOrControl+… 规范串）
-const SC = {
-  main: IS_MAC ? 'Cmd+Shift+Space' : 'Ctrl+Shift+Space',
-  clip: IS_MAC ? 'Cmd+Option+V' : 'Ctrl+`',
-  search: IS_MAC ? 'Cmd+K' : 'Ctrl+K',
-  chat: IS_MAC ? 'Cmd+Shift+K' : 'Ctrl+Shift+K',
-  notes: IS_MAC ? 'Cmd+Shift+N' : 'Ctrl+Shift+N',
-  shot: IS_MAC ? 'Cmd+Shift+A' : 'Ctrl+Shift+A',
-} as const
+// ---- 平台差异文案（macOS 适配）：自启动相关的叫法/说明按平台分叉 ----
+// 「开机自启动」在 mac 上是登录时由 LaunchAgent 拉起，界面该叫「登录时启动」；
+// 托盘在 mac 上叫「菜单栏」（状态项）。只改确属平台差异的措辞，其余保持原文。
+// 提示语里的简称：Windows 沿用既有「开机自启动」措辞（逐字不变），mac 用「登录时启动」
+const autostartWord = IS_MAC ? '登录时启动' : '开机自启动';
+const autostartDesc = IS_MAC
+  ? '通过 LaunchAgent 在登录时静默启动并驻留菜单栏（不弹出主窗口，点菜单栏图标可随时唤出）'
+  : '登录 Windows 后自动在后台运行并驻留托盘（不弹出主窗口，点托盘图标可随时唤出）';
+
+// 快捷键默认值（规范串；value 存规范串，展示由 recorder 的 display 统一计算）。
+// 与 Rust shortcut.rs 的默认值同口径：mac 走 ⌘ 系、Windows 走 Ctrl 系。
+const SC_GLOBAL = IS_MAC ? 'CommandOrControl+Shift+Space' : 'Ctrl+Shift+Space';
+const SC_CLIPBOARD = IS_MAC ? 'CommandOrControl+Alt+V' : 'Ctrl+`';
+const SC_SEARCH = IS_MAC ? 'CommandOrControl+K' : 'Ctrl+K';
+const SC_CHAT = IS_MAC ? 'CommandOrControl+Shift+K' : 'Ctrl+Shift+K';
+const SC_NOTES = IS_MAC ? 'CommandOrControl+Shift+N' : 'Ctrl+Shift+N';
+const SC_SHOT = IS_MAC ? 'CommandOrControl+Shift+A' : 'Ctrl+Shift+A';
+
+// 快捷键输入框的占位示例按平台生成（mac ⇧⌘K / ⌥⌘V 一类写法 / Windows Ctrl+Shift+K），不写两份硬编码
+const PH_GLOBAL = formatShortcutForDisplay(SC_GLOBAL);
+const PH_CLIPBOARD = formatShortcutForDisplay(SC_CLIPBOARD);
+const PH_SEARCH = formatShortcutForDisplay(SC_SEARCH);
+const PH_CHAT = formatShortcutForDisplay(SC_CHAT);
+const PH_NOTES = formatShortcutForDisplay(SC_NOTES);
+const PH_SHOT = formatShortcutForDisplay(SC_SHOT);
+
+// ---- macOS 隐私权限（辅助功能 / 屏幕录制）：只查询 + 跳转系统设置 ----
+const macPerms = ref<{ accessibility: boolean; screen_recording: boolean } | null>(null)
+const macPermsFailed = ref(false)
+let macPermsSeq = 0
+
+async function refreshMacPerms() {
+  if (!IS_MAC || !isTauri()) return
+  const seq = ++macPermsSeq
+  try {
+    const result = await tauriApi.macosPermissionStatus()
+    if (seq !== macPermsSeq) return // 只采纳最后一次「刷新状态」的结果，先发后到不覆盖
+    macPermsFailed.value = false
+    macPerms.value = result
+  } catch {
+    // 查询失败（老版本/非 Tauri）不打扰用户：显示「查询失败」，按钮仍可跳转
+    if (seq === macPermsSeq) macPermsFailed.value = true
+  }
+}
+
+function openPrivacyPane(pane: 'Privacy_Accessibility' | 'Privacy_ScreenCapture') {
+  void tauriApi.macosOpenPrivacyPane(pane).catch((e) => showToast(String(e)))
+}
 
 // ---- 桌面悬浮球（ADR 0004）：启用 / 贴边自动隐藏 / 与主窗同显 / 静止转动 / 环形按钮增删排序 ----
 const ballButtons = computed(() => store.state.config.floating_ball_buttons ?? [])
@@ -65,6 +104,9 @@ async function moveBallButton(index: number, delta: number) {
 //（见 composables/useShortcutRecorder.ts） ----
 const {
   value: shortcut,
+  display: shortcutDisplay,
+  onInput: onShortcutInput,
+  onFocus: onShortcutFocus,
   error: shortcutError,
   listening: shortcutListening,
   inputRef: shortcutInputRef,
@@ -73,7 +115,7 @@ const {
   onBlur: onShortcutBlur,
   onKeydown: onShortcutKeydown,
 } = useShortcutRecorder({
-  initial: normalizeShortcutDisplay(store.state.config.global_shortcut || SC.main),
+  initial: store.state.config.global_shortcut || SC_GLOBAL,
   label: '全局快捷键',
   save: (v) => store.setGlobalShortcut(v),
   showToast,
@@ -81,6 +123,9 @@ const {
 
 const {
   value: clipShortcut,
+  display: clipShortcutDisplay,
+  onInput: onClipShortcutInput,
+  onFocus: onClipShortcutFocus,
   saved: clipSavedShortcut,
   error: clipError,
   listening: clipListening,
@@ -90,7 +135,7 @@ const {
   onBlur: onClipShortcutBlur,
   onKeydown: onClipShortcutKeydown,
 } = useShortcutRecorder({
-  initial: normalizeShortcutDisplay(store.state.config.clipboard_shortcut || SC.clip),
+  initial: store.state.config.clipboard_shortcut || SC_CLIPBOARD,
   label: '剪贴板快捷键',
   save: (v) => store.setClipboardShortcut(v),
   showToast,
@@ -98,6 +143,9 @@ const {
 
 const {
   value: searchShortcut,
+  display: searchShortcutDisplay,
+  onInput: onSearchShortcutInput,
+  onFocus: onSearchShortcutFocus,
   error: searchError,
   listening: searchListening,
   inputRef: searchInputRef,
@@ -106,7 +154,7 @@ const {
   onBlur: onSearchShortcutBlur,
   onKeydown: onSearchShortcutKeydown,
 } = useShortcutRecorder({
-  initial: normalizeShortcutDisplay(store.state.config.search_shortcut || SC.search),
+  initial: store.state.config.search_shortcut || SC_SEARCH,
   label: '搜索快捷键',
   save: (v) => store.setSearchShortcut(v),
   showToast,
@@ -114,6 +162,9 @@ const {
 
 const {
   value: chatShortcut,
+  display: chatShortcutDisplay,
+  onInput: onChatShortcutInput,
+  onFocus: onChatShortcutFocus,
   error: chatError,
   listening: chatListening,
   inputRef: chatInputRef,
@@ -122,7 +173,7 @@ const {
   onBlur: onChatShortcutBlur,
   onKeydown: onChatShortcutKeydown,
 } = useShortcutRecorder({
-  initial: normalizeShortcutDisplay(store.state.config.chat_shortcut || SC.chat),
+  initial: store.state.config.chat_shortcut || SC_CHAT,
   label: 'AI 对话快捷键',
   save: (v) => store.setChatShortcut(v),
   showToast,
@@ -130,6 +181,9 @@ const {
 
 const {
   value: notesShortcut,
+  display: notesShortcutDisplay,
+  onInput: onNotesShortcutInput,
+  onFocus: onNotesShortcutFocus,
   error: notesError,
   listening: notesListening,
   inputRef: notesInputRef,
@@ -138,7 +192,7 @@ const {
   onBlur: onNotesShortcutBlur,
   onKeydown: onNotesShortcutKeydown,
 } = useShortcutRecorder({
-  initial: normalizeShortcutDisplay(store.state.config.notes_shortcut || SC.notes),
+  initial: store.state.config.notes_shortcut || SC_NOTES,
   label: '速记快捷键',
   save: (v) => store.setNotesShortcut(v),
   showToast,
@@ -146,6 +200,9 @@ const {
 
 const {
   value: shotShortcut,
+  display: shotShortcutDisplay,
+  onInput: onShotShortcutInput,
+  onFocus: onShotShortcutFocus,
   error: shotError,
   listening: shotListening,
   inputRef: shotInputRef,
@@ -154,7 +211,7 @@ const {
   onBlur: onShotShortcutBlur,
   onKeydown: onShotShortcutKeydown,
 } = useShortcutRecorder({
-  initial: normalizeShortcutDisplay(store.state.config.shot_shortcut || SC.shot),
+  initial: store.state.config.shot_shortcut || SC_SHOT,
   label: '截图快捷键',
   save: (v) => store.setShotShortcut(v),
   showToast,
@@ -227,7 +284,7 @@ function commitNoticeDuration() {
     })
 }
 
-// ---- 开机自启动（Windows 保留；macOS 上已移除，前端开关按 !IS_MAC 隐藏） ----
+// ---- 开机自启动（Windows 注册表 / macOS LaunchAgent：文案与状态探测两平台共用） ----
 const autostartBusy = ref(false)
 // 系统真实状态探测：区分「用户开了开关」与「登录时是否真的会拉起」
 const autostartStatus = ref<AutostartStatus | null>(null)
@@ -238,9 +295,10 @@ const autostartFailed = computed(
 const autostartFailReason = computed(() => {
   const s = autostartStatus.value
   if (!s) return ''
-  if (s.os_disabled) return '已被系统或安全软件在「启动项」中禁用'
+  if (s.os_disabled)
+    return IS_MAC ? '已被系统设置或安全软件从登录项中移除' : '已被系统或安全软件在「启动项」中禁用'
   if (!s.registered) return '注册信息丢失或程序路径已变更'
-  return '当前不会开机自启'
+  return IS_MAC ? '当前不会在登录时启动' : '当前不会开机自启'
 })
 
 async function refreshAutostartStatus() {
@@ -259,7 +317,13 @@ async function repairAutostart() {
   try {
     await store.setRunAtStartup(true)
     await refreshAutostartStatus()
-    showToast(autostartFailed.value ? '修复未完全生效，请检查安全软件启动项设置' : '开机自启动已修复')
+    showToast(
+      autostartFailed.value
+        ? IS_MAC
+          ? '修复未完全生效，请检查「系统设置 → 通用 → 登录项」'
+          : '修复未完全生效，请检查安全软件启动项设置'
+        : `${autostartWord}已修复`,
+    )
   } catch (e) {
     showToast(`修复失败：${String(e)}`)
   } finally {
@@ -274,7 +338,7 @@ async function onToggleAutostart() {
   try {
     await store.setRunAtStartup(next)
     await refreshAutostartStatus()
-    showToast(next ? '已开启开机自启动' : '已关闭开机自启动')
+    showToast(next ? `已开启${autostartWord}` : `已关闭${autostartWord}`)
   } catch (e) {
     showToast(`设置失败：${String(e)}`)
   } finally {
@@ -286,21 +350,25 @@ onMounted(async () => {
 
   if (!isTauri()) return
 
-  shortcut.value = normalizeShortcutDisplay(await tauriApi.getGlobalShortcut())
+  // macOS 隐私权限状态（非 macOS 内部直接跳过）
+  void refreshMacPerms()
 
-  if (!IS_MAC) void refreshAutostartStatus()
+  // value 现在是规范串（原样存/取），展示交给 recorder 的 display 计算
+  shortcut.value = await tauriApi.getGlobalShortcut()
 
-  clipShortcut.value = normalizeShortcutDisplay(store.state.config.clipboard_shortcut || SC.clip)
+  void refreshAutostartStatus()
+
+  clipShortcut.value = store.state.config.clipboard_shortcut || SC_CLIPBOARD
 
   clipSavedShortcut.value = clipShortcut.value
 
-  searchShortcut.value = normalizeShortcutDisplay(store.state.config.search_shortcut || SC.search)
+  searchShortcut.value = store.state.config.search_shortcut || SC_SEARCH
 
-  chatShortcut.value = normalizeShortcutDisplay(store.state.config.chat_shortcut || SC.chat)
+  chatShortcut.value = store.state.config.chat_shortcut || SC_CHAT
 
-  notesShortcut.value = normalizeShortcutDisplay(store.state.config.notes_shortcut || SC.notes)
+  notesShortcut.value = store.state.config.notes_shortcut || SC_NOTES
 
-  shotShortcut.value = normalizeShortcutDisplay(store.state.config.shot_shortcut || SC.shot)
+  shotShortcut.value = store.state.config.shot_shortcut || SC_SHOT
 
   noticeSeconds.value = Math.round((store.state.config.notice_duration_ms ?? 5000) / 1000)
 
@@ -310,12 +378,18 @@ onMounted(async () => {
 <template>
         <section id="sv-sec-general" class="sv-sec" aria-label="常规">
           <h3 class="sv-sec-title">常规</h3>
-          <div v-if="!IS_MAC" class="setting-row">
+          <div class="setting-row">
             <div class="setting-info">
-              <span class="setting-name">开机自动启动</span>
-              <span class="setting-desc">登录 Windows 后自动在后台运行并驻留托盘（不弹出主窗口，点托盘图标可随时唤出）</span>
+              <!-- 两个静态标题而不是一个插值：settingsIndex.generated.ts 只收录「朴素写法」的
+                   setting-name 纯文本（含 {{ }} 或带额外属性的会被整条跳过，搜索「开机自启动 /
+                   登录时启动」就找不到这一项），故把条件挂在 template 上而不是 span 上 -->
+              <!-- settings-index:mac-only -->
+              <template v-if="IS_MAC"><span class="setting-name">登录时启动</span></template>
+              <!-- settings-index:win-only -->
+              <template v-else><span class="setting-name">开机自动启动</span></template>
+              <span class="setting-desc">{{ autostartDesc }}</span>
               <span v-if="autostartFailed" class="autostart-warn">
-                ⚠ 开机自启动已失效：{{ autostartFailReason }}
+                ⚠ {{ autostartWord }}已失效：{{ autostartFailReason }}
                 <button type="button" class="autostart-repair" :disabled="autostartBusy" @click="repairAutostart">
                   重新启用
                 </button>
@@ -459,6 +533,49 @@ onMounted(async () => {
           </div>
         </section>
 
+        <!-- macOS 隐私权限：辅助功能（剪贴板自动粘贴）与屏幕录制（截图/GIF）都只能由
+             用户在系统设置里授予，应用只能查询状态 + 跳转面板。放这里是因为用户「按了
+             没反应」时第一反应是来设置里找开关。 -->
+        <section v-if="IS_MAC" id="sv-sec-permissions" class="sv-sec" aria-label="系统权限">
+          <h3 class="sv-sec-title">系统权限</h3>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">辅助功能</span>
+              <span class="setting-desc">剪贴板浮层「复制后自动粘贴」需要（模拟 ⌘V）；未授权时内容仍在剪贴板里，手动 ⌘V 即可</span>
+            </div>
+            <div class="mac-perm-actions">
+              <span class="mac-perm-state" :class="{ ok: macPerms?.accessibility && !macPermsFailed }">
+                {{ macPermsFailed ? '查询失败' : macPerms?.accessibility ? '已授权' : '未授权' }}
+              </span>
+              <button class="ghost-btn" type="button" @click="openPrivacyPane('Privacy_Accessibility')">
+                打开系统设置
+              </button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">屏幕录制</span>
+              <span class="setting-desc">截图、GIF 录屏与贴图需要；未授权时采集会失败（首次触发时系统也会自动询问）</span>
+            </div>
+            <div class="mac-perm-actions">
+              <span class="mac-perm-state" :class="{ ok: macPerms?.screen_recording && !macPermsFailed }">
+                {{ macPermsFailed ? '查询失败' : macPerms?.screen_recording ? '已授权' : '未授权' }}
+              </span>
+              <button class="ghost-btn" type="button" @click="openPrivacyPane('Privacy_ScreenCapture')">
+                打开系统设置
+              </button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-desc">
+                授权后需要重启应用才完全生效。首次截图/录屏时系统也会自动弹出授权请求。
+              </span>
+            </div>
+            <button class="ghost-btn" type="button" @click="refreshMacPerms">刷新状态</button>
+          </div>
+        </section>
+
         <section id="sv-sec-shortcut" class="sv-sec" aria-label="快捷键">
           <h3 class="sv-sec-title">快捷键</h3>
           <div class="setting-row shortcut-row">
@@ -471,12 +588,14 @@ onMounted(async () => {
                 <Keyboard :size="14" :stroke-width="2" class="shortcut-icon" />
                 <input
                   ref="shortcutInputRef"
-                  v-model="shortcut"
+                  :value="shortcutDisplay"
+                  @input="onShortcutInput"
+                  @focus="onShortcutFocus"
                   class="shortcut-input"
                   type="text"
                   spellcheck="false"
                   :readonly="shortcutListening"
-                  :placeholder="SC.main"
+                  :placeholder="PH_GLOBAL"
                   @keydown="onShortcutKeydown"
                   @keydown.enter="commitShortcut"
                   @blur="onShortcutBlur"
@@ -511,12 +630,14 @@ onMounted(async () => {
                 <Keyboard :size="14" :stroke-width="2" class="shortcut-icon" />
                 <input
                   ref="clipInputRef"
-                  v-model="clipShortcut"
+                  :value="clipShortcutDisplay"
+                  @input="onClipShortcutInput"
+                  @focus="onClipShortcutFocus"
                   class="shortcut-input"
                   type="text"
                   spellcheck="false"
                   :readonly="clipListening"
-                  :placeholder="SC.clip"
+                  :placeholder="PH_CLIPBOARD"
                   @keydown="onClipShortcutKeydown"
                   @keydown.enter="commitClipShortcut"
                   @blur="onClipShortcutBlur"
@@ -551,12 +672,14 @@ onMounted(async () => {
                 <Keyboard :size="14" :stroke-width="2" class="shortcut-icon" />
                 <input
                   ref="searchInputRef"
-                  v-model="searchShortcut"
+                  :value="searchShortcutDisplay"
+                  @input="onSearchShortcutInput"
+                  @focus="onSearchShortcutFocus"
                   class="shortcut-input"
                   type="text"
                   spellcheck="false"
                   :readonly="searchListening"
-                  :placeholder="SC.search"
+                  :placeholder="PH_SEARCH"
                   @keydown="onSearchShortcutKeydown"
                   @keydown.enter="commitSearchShortcut"
                   @blur="onSearchShortcutBlur"
@@ -591,12 +714,14 @@ onMounted(async () => {
                 <Keyboard :size="14" :stroke-width="2" class="shortcut-icon" />
                 <input
                   ref="chatInputRef"
-                  v-model="chatShortcut"
+                  :value="chatShortcutDisplay"
+                  @input="onChatShortcutInput"
+                  @focus="onChatShortcutFocus"
                   class="shortcut-input"
                   type="text"
                   spellcheck="false"
                   :readonly="chatListening"
-                  :placeholder="SC.chat"
+                  :placeholder="PH_CHAT"
                   @keydown="onChatShortcutKeydown"
                   @keydown.enter="commitChatShortcut"
                   @blur="onChatShortcutBlur"
@@ -631,12 +756,14 @@ onMounted(async () => {
                 <Keyboard :size="14" :stroke-width="2" class="shortcut-icon" />
                 <input
                   ref="notesInputRef"
-                  v-model="notesShortcut"
+                  :value="notesShortcutDisplay"
+                  @input="onNotesShortcutInput"
+                  @focus="onNotesShortcutFocus"
                   class="shortcut-input"
                   type="text"
                   spellcheck="false"
                   :readonly="notesListening"
-                  :placeholder="SC.notes"
+                  :placeholder="PH_NOTES"
                   @keydown="onNotesShortcutKeydown"
                   @keydown.enter="commitNotesShortcut"
                   @blur="onNotesShortcutBlur"
@@ -671,12 +798,14 @@ onMounted(async () => {
                 <Keyboard :size="14" :stroke-width="2" class="shortcut-icon" />
                 <input
                   ref="shotInputRef"
-                  v-model="shotShortcut"
+                  :value="shotShortcutDisplay"
+                  @input="onShotShortcutInput"
+                  @focus="onShotShortcutFocus"
                   class="shortcut-input"
                   type="text"
                   spellcheck="false"
                   :readonly="shotListening"
-                  :placeholder="SC.shot"
+                  :placeholder="PH_SHOT"
                   @keydown="onShotShortcutKeydown"
                   @keydown.enter="commitShotShortcut"
                   @blur="onShotShortcutBlur"

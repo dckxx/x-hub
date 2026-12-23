@@ -60,6 +60,8 @@ pub fn init(app: &AppHandle) {
 }
 
 fn build_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    // 只有 Windows 分支会重新赋值（shadow(false)），macOS 上会报 unused_mut
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut builder =
         // 轻量入口 notice.html（P2）：只渲染通知卡片，不加载完整 SPA（内存优化，见 src/light/notice.ts）
         WebviewWindowBuilder::new(app, NOTICE_LABEL, WebviewUrl::App("notice.html".into()))

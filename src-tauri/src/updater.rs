@@ -252,18 +252,50 @@ fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     crate::market::version_cmp(a, b)
 }
 
-/// 解析平台条目：按目标平台取键（mac 移植版绝不消费 windows 工件；官方清单
-/// 无对应平台条目时按「无更新」处理）；便携版优先 portableUrl。
-fn platform_entry(manifest: &UpdateManifest) -> Option<(PlatformEntry, bool)> {
-    #[cfg(target_os = "windows")]
-    let key = "windows-x86_64";
-    // macOS：自动更新安装链路只实现了 Windows（.exe 自替换）。清单即便出现 darwin 键也
-    // 不能消费——会变成「能检测、能下载、重启装不上且 pending 永久残留」；空键取不到条目 = 无更新
+/// 更新清单里的平台键。
+///
+/// 清单是签名静态文档，键名必须与发布脚本写入的一致：
+///   - Windows：`windows-x86_64`（既有口径，不改，否则存量客户端全部失联）
+///   - macOS：按 CPU 架构分 `macos-aarch64`（Apple Silicon）/ `macos-x86_64`（Intel），
+///     两类产物互相跑不了，绝不能合并成一个键
+fn platform_key() -> &'static str {
     #[cfg(target_os = "macos")]
-    let key = "";
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let key = "";
-    let entry = manifest.platforms.get(key)?;
+    {
+        if cfg!(target_arch = "aarch64") {
+            "macos-aarch64"
+        } else {
+            "macos-x86_64"
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows-x86_64"
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        // Linux 等其它平台：与改动前一致（空键 → 取不到条目 → 「无更新」），
+        // 不要因为清单恰好出现 linux 键而走进仍是 Windows 语义的自替换流程
+        ""
+    }
+}
+
+/// 解析平台条目：按 [`platform_key`] 取键。
+///
+/// Windows 上还要区分便携版（portableUrl / portableSha256 优先）；macOS 的产物是
+/// `.app.zip`，没有「便携版」概念，恒走标准 `url`。
+#[cfg(target_os = "macos")]
+fn platform_entry(manifest: &UpdateManifest) -> Option<(PlatformEntry, bool)> {
+    let entry = manifest.platforms.get(platform_key())?;
+    if entry.url.is_empty() {
+        return None;
+    }
+    Some((entry.clone(), false))
+}
+
+/// Windows / Linux：原逻辑逐字保留（便携版优先 portableUrl）
+#[cfg(not(target_os = "macos"))]
+fn platform_entry(manifest: &UpdateManifest) -> Option<(PlatformEntry, bool)> {
+    let entry = manifest.platforms.get(platform_key())?;
     let portable = crate::paths::is_portable();
     let available = if portable {
         !entry.portable_url.is_empty()
@@ -351,7 +383,7 @@ pub async fn check_for_update(
     let (entry, portable) = match platform_entry(&manifest) {
         Some(p) => p,
         None => {
-            log::warn!("更新源无当前平台条目（mac 移植版不消费其它平台工件）");
+            log::warn!("更新源无当前平台条目（{}）", platform_key());
             return Ok(UpdateInfo::none(&current));
         }
     };
@@ -496,7 +528,7 @@ pub async fn download_update(
         ));
     }
     let (entry, portable) = platform_entry(&manifest).ok_or_else(|| {
-        format!("更新源无当前平台条目（mac 移植版不消费其它平台工件，目标 v{version}）")
+        format!("更新源无当前平台条目（{}，目标 v{version}）", platform_key())
     })?;
     let (url, sha256) = if portable {
         (entry.portable_url.clone(), entry.portable_sha256.clone())
@@ -754,6 +786,7 @@ fn read_pending() -> Option<PendingUpdate> {
 /// 还是旧版」的根因）。新实例再进这里时无标记，直接跳过，不会循环。
 /// 另外每次进入先清理上次升级残留的 .old（此刻已无进程占用，可安全删）。
 /// 拉起走 `relaunch_app`（先释放 single-instance 互斥，见其注释）。
+#[cfg(not(target_os = "macos"))]
 pub fn apply_pending_update(app: &tauri::AppHandle, current_version: &str) {
     // 清理上次自替换残留的 .old：升级时运行中进程的镜像被改名成了
     // exe.old，Windows 不允许删除运行中进程的镜像文件，当时必删失败；
@@ -880,6 +913,255 @@ pub fn apply_pending_update(app: &tauri::AppHandle, current_version: &str) {
     relaunch_app(app, false);
 }
 
+/// macOS：应用待更新版本（每次启动早期调用，幂等）。
+///
+/// Windows 换的是单个 exe；macOS 的安装单元是 **`.app` 包目录**（内含 Contents/MacOS
+/// 主程序、资源、签名）。所以这里整包替换：
+///   1. 清掉上次残留的 `<App>.app.old`；
+///   2. 解包 `.app.zip` 到 `updates/<ver>/.staging`；
+///   3. 在解包结果里找 `.app`（根或一层子目录）；
+///   4. `当前包 → 当前包.app.old`、`新包 → 当前包`（两步 rename）；
+///   5. 清理旧包与暂存目录，经 LaunchServices 重新拉起新包并退出。
+///
+/// 失败回滚：第二步 rename 失败时把 `.old` 还原成原包。装到 `/Applications` 时
+/// 普通用户没有写权限，rename 会报 `Permission denied`——这时**不弹提权框**（开机
+/// 阶段弹窗会被用户当成异常），改为把更新包留在原地并提示手动安装，绝不让启动失败。
+#[cfg(target_os = "macos")]
+pub fn apply_pending_update(app: &tauri::AppHandle, current_version: &str) {
+    let bundle = current_app_bundle();
+    // 先清掉上次替换留下的旧包（此刻已无进程占用）
+    if let Some(bundle) = &bundle {
+        let _ = std::fs::remove_dir_all(old_bundle_path(bundle));
+    }
+
+    let Some(pending) = read_pending() else {
+        return;
+    };
+    // 待应用版本不高于当前版本：清掉过期包与标记，避免降级
+    if version_cmp(&pending.version, current_version) != std::cmp::Ordering::Greater {
+        log::info!(
+            "待应用更新 v{} 不高于当前版本 v{}，清理过期更新包",
+            pending.version,
+            current_version
+        );
+        discard_pending(&pending);
+        return;
+    }
+    let zip_path = PathBuf::from(&pending.zip_path);
+    if !zip_path.is_file() {
+        log::warn!("待应用更新包不存在（{}），清理标记", zip_path.display());
+        discard_pending(&pending);
+        return;
+    }
+    let Some(bundle) = bundle else {
+        // 开发态（target/debug/x-hub 直接跑）没有 .app 包，自替换无从谈起
+        log::warn!("macOS 更新：当前进程不在 .app 包内（开发态），跳过自替换");
+        return;
+    };
+
+    let Ok(version_dir) = updates_root().map(|d| d.join(&pending.version)) else {
+        return;
+    };
+    let staging = version_dir.join(".staging");
+    let staging_tmp = version_dir.join(".staging.tmp");
+    let _ = std::fs::remove_dir_all(&staging);
+    let _ = std::fs::remove_dir_all(&staging_tmp);
+    if let Err(e) = extract_update_zip(&zip_path, &staging_tmp) {
+        log::warn!("更新包解包失败（{e}），跳过本次应用更新，稍后重试");
+        let _ = std::fs::remove_dir_all(&staging_tmp);
+        return;
+    }
+
+    let Some(new_bundle) = locate_new_bundle(&staging_tmp) else {
+        log::warn!("更新包内未找到 .app 应用包，跳过应用更新");
+        let _ = std::fs::remove_dir_all(&staging_tmp);
+        return;
+    };
+    if std::fs::canonicalize(&new_bundle).ok() == std::fs::canonicalize(&bundle).ok() {
+        log::warn!("更新包内 .app 与当前一致，疑似打包异常，跳过");
+        let _ = std::fs::remove_dir_all(&staging_tmp);
+        return;
+    }
+    if let Err(e) = std::fs::rename(&staging_tmp, &staging) {
+        log::warn!("更新暂存目录就位失败（{e}），跳过本次应用更新");
+        let _ = std::fs::remove_dir_all(&staging_tmp);
+        return;
+    }
+    // rename 后新包相对路径不变
+    let rel = new_bundle
+        .strip_prefix(&staging_tmp)
+        .unwrap_or_else(|_| std::path::Path::new(new_bundle.file_name().unwrap_or_default()));
+    let new_in_staging = staging.join(rel);
+
+    // 整包两步换位。macOS 允许移动正在运行的 .app（进程持有的是 inode）
+    // 跨卷（data_root 被设置到别的盘）：rename 会 EXDEV。先把新包用 ditto 复制到
+    // bundle 同目录的临时位置（同卷），后面的两步换位仍走同卷 rename。
+    let mut install_src = new_in_staging.clone();
+    let mut cross_tmp: Option<PathBuf> = None;
+    if !same_volume(&new_in_staging, &bundle) {
+        let tmp = bundle.with_file_name(format!(
+            ".{}.update-new-{}",
+            bundle.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let copied = std::process::Command::new("/usr/bin/ditto")
+            .arg(&new_in_staging)
+            .arg(&tmp)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !copied {
+            log::warn!("跨卷更新：新包复制到安装目录同卷失败，跳过本次更新");
+            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = std::fs::remove_dir_all(&staging);
+            return;
+        }
+        install_src = tmp.clone();
+        cross_tmp = Some(tmp);
+    }
+    let old = old_bundle_path(&bundle);
+    let _ = std::fs::remove_dir_all(&old);
+    if let Err(e) = std::fs::rename(&bundle, &old) {
+        log::warn!(
+            "备份当前 .app 失败（{e}）——多半是没有安装目录写权限（/Applications），更新包已保留，请手动安装"
+        );
+        let _ = std::fs::remove_dir_all(&staging);
+        if let Some(t) = &cross_tmp { let _ = std::fs::remove_dir_all(t); }
+        // 保留 zip 与标记：用户手动安装后下次启动按「不高于当前版本」自动清理
+        return;
+    }
+    if let Err(e) = std::fs::rename(&install_src, &bundle) {
+        log::error!("安装新版本失败（{e}），回滚到旧版本");
+        if let Err(re) = std::fs::rename(&old, &bundle) {
+            log::error!(
+                "回滚失败（{re}）：旧版本保留在 {}，请手动移回 {}",
+                old.display(),
+                bundle.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        if let Some(t) = &cross_tmp { let _ = std::fs::remove_dir_all(t); }
+        return;
+    }
+    // .app.old 留到下次启动开头再清（函数顶部的 remove_dir_all(old_bundle_path)）：
+    // 当前进程还在跑旧包，惰性读取包内资源时 old 仍要可读。
+    let _ = std::fs::remove_dir_all(&staging);
+    let _ = std::fs::remove_file(&zip_path);
+    let _ = remove_pending_file();
+    log::info!("应用已整包替换升级到 v{}", pending.version);
+
+    // 拉起新包并退出：当前进程的包已被换掉，原地继续跑仍是旧版本
+    relaunch_app(app, false);
+}
+
+/// 两个路径是否在同一卷（macOS 跨卷 std::fs::rename 会 EXDEV 失败）
+#[cfg(target_os = "macos")]
+fn same_volume(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+        _ => false,
+    }
+}
+
+/// macOS 更新包解包：走系统 `ditto -x -k` 保留包内元数据。
+///
+/// 通用 `market::extract_zip_read` 是 `File::create` + `io::copy` 写的：在 macOS 上
+/// 文件权限会变成 0644（丢掉可执行位）、zip 里的符号链接会变成普通文本文件。
+/// `ditto -c -k` 打出来的 `.app.zip` 正依赖这两样，直接用通用解包会让换装后的
+/// `.app` 主程序无法启动（更新一次把应用装坏）。所以 macOS 专用更新必须走 ditto。
+#[cfg(target_os = "macos")]
+fn extract_update_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dest).map_err(|e| format!("创建更新解包目录失败：{e}"))?;
+    let out = std::process::Command::new("/usr/bin/ditto")
+        .args(["-x", "-k"])
+        .arg(zip_path)
+        .arg(dest)
+        .output()
+        .map_err(|e| format!("无法执行 ditto：{e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ditto 解包失败（{}）：{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// 当前进程所在的 `.app` 包路径（开发态返回 None）
+#[cfg(target_os = "macos")]
+fn current_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    crate::paths::macos_bundle_path(&exe)
+}
+/// `<App>.app` → `<App>.app.old`（保留 .app 段，路径仍可读）
+#[cfg(target_os = "macos")]
+fn old_bundle_path(bundle: &Path) -> PathBuf {
+    let mut name = bundle.file_name().unwrap_or_default().to_os_string();
+    name.push(".old");
+    bundle.with_file_name(name)
+}
+
+/// 在解包目录（根或一层子目录）里找 `.app` 包；多个时取体积最大的
+#[cfg(target_os = "macos")]
+fn locate_new_bundle(dir: &Path) -> Option<PathBuf> {
+    let is_bundle = |p: &Path| -> bool {
+        p.extension()
+            .map(|e| e.eq_ignore_ascii_case("app"))
+            .unwrap_or(false)
+            && p.is_dir()
+    };
+    let scan = |dir: &Path| -> Option<PathBuf> {
+        let candidates: Vec<PathBuf> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| is_bundle(p))
+            .collect();
+        // 只有一个候选就直接返回：别为了「挑最大的」把整个 .app 目录树走一遍
+        // （apply_pending_update 在 setup 早期、主窗显示前执行，白走几百 MB 拖慢启动）。
+        if candidates.len() == 1 {
+            return candidates.into_iter().next();
+        }
+        candidates.into_iter().max_by_key(|p| dir_size(p))
+    };
+    if let Some(found) = scan(dir) {
+        return Some(found);
+    }
+    // 一层子目录
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = scan(&path) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 目录总大小（用于「多个 .app 时取最大的那个」）
+#[cfg(target_os = "macos")]
+fn dir_size(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => total += dir_size(&path),
+            Ok(meta) => total += meta.len(),
+            Err(_) => {}
+        }
+    }
+    total
+}
+
 /// 重启当前进程（以磁盘上的 exe 重新拉起后退出当前进程）。
 /// 供两处共用：① updater 自替换成功后接管启动；② 「立即重启」按钮
 /// （restart_app 命令，数据目录迁移/更新就绪后重启）。
@@ -933,26 +1215,72 @@ pub fn relaunch_app(app: &tauri::AppHandle, strip_hidden_arg: bool) {
             log::info!("重启已剥掉自启动静默参数，新进程将直接显示主窗口");
         }
     }
-    match std::process::Command::new(&exe)
-        .args(&args)
-        .spawn()
+    // macOS：单实例插件用的是 Unix socket（/tmp/<id>_si.sock）——新进程启动时会先
+    // connect，旧进程还持有它时新进程会通知旧进程后自己 exit(0)。所以**必须先 destroy
+    // 再拉起**（删掉 socket 文件），否则重启/升级后应用会直接消失。`open -n -g` 强制
+    // 新实例且不抢前台（tauri 自己的 restart_macos_app 也是这个组合）。
+    #[cfg(target_os = "macos")]
     {
-        Ok(_) => {
-            // 子进程已创建：此刻释放互斥与隐藏窗口（幂等），保证新实例的
-            // CreateMutexW 拿到的是全新互斥、必然成为主实例；随后本进程退出。
-            tauri_plugin_single_instance::destroy(app);
-            // 托盘图标同样要补发 NIM_DELETE：relaunch 走硬退不触发 RunEvent::Exit，
-            // 不清理的话自动重启/手动重启后托盘会留一个悬停才消失的幽灵图标。
-            // 新实例按自己的 hwnd+id 重新 NIM_ADD，二者互不影响。
-            let _ = app.remove_tray_by_id("main-tray");
-            log::info!("已拉起新进程接管启动，当前进程退出");
-            std::process::exit(0);
+        tauri_plugin_single_instance::destroy(app);
+        let result = match current_app_bundle() {
+            Some(bundle) => std::process::Command::new("/usr/bin/open")
+                .arg("-n")
+                .arg("-g")
+                .arg(&bundle)
+                .arg("--args")
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map(|o| {
+                    if !o.status.success() {
+                        log::error!("重启拉起失败（open: {}）", o.status);
+                    }
+                    o.status.success()
+                }),
+            // 开发态（不在 .app 包内）：直接跑当前 exe
+            None => std::process::Command::new(&exe).args(&args).spawn().map(|_| true),
+        };
+        match result {
+            Ok(true) => {
+                let _ = app.remove_tray_by_id("main-tray");
+                log::info!("已拉起新进程接管启动，当前进程退出");
+                std::process::exit(0);
+            }
+            Ok(false) => {
+                // 单实例 socket 已经 destroy（为了能让新实例起来）：再留这个「没有保护的
+                // 进程」继续跑，用户再点一次图标就会双实例。拉起失败就退出，等用户手动重开。
+                log::error!("重启拉起失败（open 返回非零）；当前进程退出以免失去单实例保护，请手动重新打开应用");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                log::error!("重启拉起失败（{e}）；当前进程退出以免失去单实例保护，请手动重新打开应用");
+                std::process::exit(0);
+            }
         }
-        // 拉起失败（如被安全软件拦截）：互斥与隐藏窗口原样保留，本进程仍是
-        // 唯一主实例（不会出现双实例窗口期）；磁盘上 exe 已就位（自替换或本就
-        // 该版本），用户下次手动启动即生效。
-        Err(e) => {
-            log::error!("重启拉起失败（{e}），请手动重启应用");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let spawn_result = std::process::Command::new(&exe).args(&args).spawn();
+
+        match spawn_result {
+            Ok(_) => {
+                // 子进程已创建：此刻释放互斥与隐藏窗口（幂等），保证新实例的
+                // CreateMutexW 拿到的是全新互斥、必然成为主实例；随后本进程退出。
+                tauri_plugin_single_instance::destroy(app);
+                // 托盘图标同样要补发 NIM_DELETE：relaunch 走硬退不触发 RunEvent::Exit，
+                // 不清理的话自动重启/手动重启后托盘会留一个悬停才消失的幽灵图标。
+                // 新实例按自己的 hwnd+id 重新 NIM_ADD，二者互不影响。
+                let _ = app.remove_tray_by_id("main-tray");
+                log::info!("已拉起新进程接管启动，当前进程退出");
+                std::process::exit(0);
+            }
+            // 拉起失败（如被安全软件拦截）：互斥与隐藏窗口原样保留，本进程仍是
+            // 唯一主实例（不会出现双实例窗口期）；磁盘上 exe 已就位（自替换或本就
+            // 该版本），用户下次手动启动即生效。
+            Err(e) => {
+                log::error!("重启拉起失败（{e}），请手动重启应用");
+            }
         }
     }
 }
@@ -1089,6 +1417,46 @@ mod tests {
         assert_eq!(m.minimum_upgradable, "0.1.0");
         let e = m.platforms.get("windows-x86_64").expect("有平台条目");
         assert_eq!(e.portable_url, "https://dist/x-hub-0.4.0-portable.zip");
+    }
+
+    /// 平台键必须与发布脚本写的清单键一致：错一个字符就永远收不到更新
+    #[test]
+    fn platform_key_matches_manifest_convention() {
+        let key = platform_key();
+        #[cfg(target_os = "windows")]
+        assert_eq!(key, "windows-x86_64");
+        #[cfg(target_os = "macos")]
+        assert!(
+            key == "macos-aarch64" || key == "macos-x86_64",
+            "macOS 平台键必须按架构区分，实际: {key}"
+        );
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        assert_eq!(key, "");
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        assert!(!key.is_empty());
+    }
+
+    /// macOS 没有便携版：只认标准 url，portableUrl 一律忽略
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_prefers_standard_url_over_portable() {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 1,
+                "version": "9.9.9",
+                "platforms": {
+                    platform_key(): {
+                        "url": "https://dist/mac.zip",
+                        "sha256": "aa",
+                        "portableUrl": "https://dist/mac-portable.zip",
+                        "portableSha256": "bb"
+                    }
+                }
+            }))
+            .unwrap();
+        let manifest = parse_manifest(&bytes).unwrap();
+        let (entry, portable) = platform_entry(&manifest).expect("应有平台条目");
+        assert_eq!(entry.url, "https://dist/mac.zip");
+        assert!(!portable, "macOS 不存在便携版");
     }
 
     #[test]

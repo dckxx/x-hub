@@ -1,4 +1,5 @@
-# upload-release.ps1 — 上传 dist-release 产物到分发端点，并清理 `releases/win-x64/` 下最近 N 版之外的旧 zip。
+# upload-release.ps1 — 上传 dist-release 产物到分发端点，并清理 `releases/<平台目录>/` 下最近 N 版之外的旧 zip。
+# 平台目录：win-x64（标准版 + 便携版 zip）、mac-x64 / mac-arm64（.app.zip，自动更新包，可选）。
 # 通道：-Target cos（默认，腾讯云 COS，现行唯一有效通道）/-Target sftp（备选，自建 Nginx）。
 # R2 通道已于 2026-09 摘除；详见 docs/self-hosted-distribution.md §6。
 # 用法:
@@ -109,7 +110,7 @@ if ($useHeader) {
 if ($LASTEXITCODE -ne 0) { Write-Error "update.json 上传失败。" }
 Write-Host "      update.json OK" -ForegroundColor Green
 
-Write-Host "[3/4] 上传 win-x64/** 包体 ..."
+Write-Host "[3/4] 上传 win-x64/** 与 mac-*/**.app.zip 包体 ..."
 # 只传发布 zip：win-x64 下若残留解压出来的便携版目录（含 data/app.db、剪贴板图片、日志），
 # 用 win-x64/** 会把整棵目录递归传到公网桶（v0.9.10 曾因此误传过本机数据）。
 if ($useHeader) {
@@ -118,18 +119,51 @@ if ($useHeader) {
   rclone copy $DistDir $dest --include "win-x64/*.zip" -P
 }
 if ($LASTEXITCODE -ne 0) { Write-Error "包体上传失败。" }
+# macOS：.app.zip 是自动更新包（mac-x64 → macos-x86_64，mac-arm64 → macos-aarch64）。
+# 本次没产 mac 包 / 没放 CI 产物就跳过，不影响 Windows 发版。
+# 注意：目录存在 ≠ 有包（可能是空目录或只有 .dmg）——rclone copy 无匹配仍返回 0，
+# 但远端目录不会建，随后 rclone lsf 列不存在的目录会报错（sftp 通道实锤）。
+foreach ($macDir in @('mac-x64', 'mac-arm64')) {
+  $macLocal = Join-Path $DistDir $macDir
+  $hasMacZip = (Test-Path -LiteralPath $macLocal) -and
+    (@(Get-ChildItem -LiteralPath $macLocal -File -Filter '*.app.zip' -ErrorAction SilentlyContinue).Count -gt 0)
+  if (-not $hasMacZip) {
+    Write-Host "      $macDir 无 .app.zip 本地产物，跳过"
+    continue
+  }
+  if ($useHeader) {
+    rclone copy $DistDir $dest --include "$macDir/*.app.zip" --header-upload $immutableHeader -P
+  } else {
+    rclone copy $DistDir $dest --include "$macDir/*.app.zip" -P
+  }
+  if ($LASTEXITCODE -ne 0) { Write-Error "$macDir 包体上传失败。" }
+}
 Write-Host "      packages OK" -ForegroundColor Green
 
-# --- 4. 保留策略：win-x64 下只留最近 N 版的 zip（按文件名内嵌版本号排序）---
-Write-Host "[4/4] 清理 win-x64 下旧版本（保留最近 $KeepVersions 版）..."
-$listed = rclone lsf $dest/win-x64 --files-only 2>&1
-if ($LASTEXITCODE -ne 0) { Write-Error "win-x64 列目录失败。" }
-$zips = @($listed | Where-Object { $_ -match '\.zip$' } | ForEach-Object { $_.Trim() } |
-  Sort-Object { if ($_ -match '-(\d+\.\d+\.\d+)-') { [version]$Matches[1].ToString() } else { [version]"0.0.0" } } -Descending)
-$toRemove = @($zips | Select-Object -Skip ($KeepVersions * 2))
-foreach ($f in $toRemove) {
-  rclone delete "$dest/win-x64/$f"
-  if ($LASTEXITCODE -eq 0) { Write-Host "  已清理: $f" }
+# --- 4. 保留策略：各平台目录只留最近 N 版的 zip（按文件名内嵌版本号排序）---
+foreach ($spec in @(
+    @{ Dir = 'win-x64';   PerVersion = 2 }   # 标准版 + 便携版
+    @{ Dir = 'mac-x64';   PerVersion = 1 }   # .app.zip 每版一个
+    @{ Dir = 'mac-arm64'; PerVersion = 1 }
+  )) {
+  $dir = $spec.Dir
+  # win-x64 与改前一致总是清理；mac 目录只在本次真有 .app.zip 上传时才清。
+  if ($dir -ne 'win-x64') {
+    $localDir = Join-Path $DistDir $dir
+    $hasLocalZip = (Test-Path -LiteralPath $localDir) -and
+      (@(Get-ChildItem -LiteralPath $localDir -File -Filter '*.app.zip' -ErrorAction SilentlyContinue).Count -gt 0)
+    if (-not $hasLocalZip) { continue }
+  }
+  Write-Host "[4/4] 清理 $dir 下旧版本（保留最近 $KeepVersions 版）..."
+  $listed = rclone lsf $dest/$dir --files-only 2>&1
+  if ($LASTEXITCODE -ne 0) { Write-Error "$dir 列目录失败。" }
+  $zips = @($listed | Where-Object { $_ -match '\.zip$' } | ForEach-Object { $_.Trim() } |
+    Sort-Object { if ($_ -match '-(\d+\.\d+\.\d+)-') { [version]$Matches[1].ToString() } else { [version]"0.0.0" } } -Descending)
+  $toRemove = @($zips | Select-Object -Skip ($KeepVersions * $spec.PerVersion))
+  foreach ($f in $toRemove) {
+    rclone delete "$dest/$dir/$f"
+    if ($LASTEXITCODE -eq 0) { Write-Host "  已清理: $f" }
+  }
 }
 
 # --- 5. 验证 HTTP 可访问性 ---
@@ -139,5 +173,22 @@ foreach ($p in "update.json", "update.json.sig") {
   $r = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 20
   "{0} -> HTTP {1} ({2} bytes)" -f $url, $r.StatusCode, $r.RawContentLength
   if ($r.StatusCode -ne 200) { Write-Error "$url 未返回 200" }
+}
+# 清单里声明的每个包 URL 都应可访问（含新增的 macos-aarch64 / macos-x86_64 的 .app.zip）。
+# 用 HEAD：只测可达不下载大包。清单缺该平台条目就不查。
+$localManifest = Get-Content -LiteralPath (Join-Path $DistDir 'update.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+foreach ($prop in $localManifest.platforms.PSObject.Properties) {
+  foreach ($u in @($prop.Value.url, $prop.Value.portableUrl)) {
+    if (-not $u) { continue }
+    # $ErrorActionPreference='Stop' 下 4xx/5xx 会在 Invoke-WebRequest 里直接抛异常（带不出
+    # 友好提示）；包成 try/catch 让失败时明确指出是哪个 URL。
+    try {
+      $r = Invoke-WebRequest -Uri $u -Method Head -UseBasicParsing -TimeoutSec 20
+      "{0} 包 -> HTTP {1}  {2}" -f $prop.Name, $r.StatusCode, $u
+      if ($r.StatusCode -ne 200) { Write-Error "$u 未返回 200" }
+    } catch {
+      Write-Error "校验清单里的包 URL 失败（$u）: $($_.Exception.Message)"
+    }
+  }
 }
 Write-Host "全部完成 ✔ 升级清单现已可访问: $urlBase/releases/update.json" -ForegroundColor Green

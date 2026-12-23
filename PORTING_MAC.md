@@ -8,13 +8,13 @@
 
 | 文件 | 改动 | 说明 |
 | --- | --- | --- |
-| `src-tauri/src/autostart.rs` | ~~macOS LaunchAgent 自启动~~ **已按用户要求移除**（2026-10-31） | 用户明确要求去掉：设置页开关、store/api 调用链整体下线；启动时静默清理历史残留（配置开关置回 false + 删除可能存在的 LaunchAgent），防止「无 UI 可关」的僵尸自启动。后端 get/set 命令保留作后续恢复入口 |
+| `src-tauri/src/autostart.rs` | **macOS LaunchAgent 登录自启动（已恢复）** | 设置页开关「登录时启动」；mac 走 LaunchAgent（`/usr/bin/open -a <bundle> --args --autostart-hidden`、`launchctl bootstrap`/`bootout`、`print-disabled` 探测、路径变化自愈）；启动时按 `run_at_startup` 决定是否 `ensure_registered()` |
 | `src-tauri/src/app_icon.rs` | **新增 macOS .app 图标提取** | 读 `.app` 包 `Contents/Info.plist` 的 `CFBundleIconFile`，用系统 `plutil` 取值、`sips` 把 `.icns` 转 PNG（无新增 Rust 依赖、失败优雅回退）；Windows 的 `exe/.lnk` COM 提取仅 Windows 编译 |
 | `src-tauri/src/process.rs` | 新增 macOS `.app` 包启动 | 路径为 `.app` 目录时改走系统 `open`（否则 `Command::new` 无法直接启动目录），参数经 `open --args` 传入 |
 | `src-tauri/Cargo.toml` | 门控 Windows 专用 crate | `webview2-com`、`windows-core` 移入 `[target.'cfg(target_os="windows")'.dependencies]`，macOS 不再编译它们；并为 `tauri` 增加 `macos-private-api` feature（启用 macOS 的透明/无阴影窗口能力） |
 | `src-tauri/src/main.rs` | 门控 `windows_subsystem` | 该属性仅 Windows 生效，改为 `cfg_attr(all(not(debug_assertions), target_os="windows"), …)` |
-| `src-tauri/tauri.conf.json` | macOS 打包配置 | `identifier` 改为反域名 `com.xhub.app`；`bundle.active=true`、`targets=["app","dmg"]`；主窗去掉 Windows 专用 `additionalBrowserArgs`；`app.macOSPrivateApi: true`（配合 Cargo feature，非窗口字段） |
-| `src-tauri/src/clipboard_mac.rs` | **新增 macOS 剪贴板模块** | 原 `clipboard.rs` 依赖 Windows 剪贴板 API（WM_CLIPBOARDUPDATE、鼠标钩子、SendInput 注入），在 macOS 链接不过。改为平台分流：Windows 用 `clipboard.rs`，macOS 用 `clipboard_mac.rs`（`pbpaste`/`pbcopy` 实现文本读写 + 后台轮询历史 + 剪贴板浮层窗口；图片/文件/富文本本版暂不支持） |
+| `src-tauri/tauri.conf.json` | macOS 打包配置 | `identifier` 改为反域名 `com.xhub.app`；`bundle.active=true`、`targets=["app","dmg"]`；主窗的 Windows 专用 `additionalBrowserArgs` **仍保留**（macOS 上 Tauri 会忽略它；`webview_mem.rs` 守卫测试要求两处逐字一致，绝不能删）；`app.macOSPrivateApi: true`（配合 Cargo feature，非窗口字段） |
+| `src-tauri/src/clipboard_mac.rs` | **新增 macOS 剪贴板模块** | 原 `clipboard.rs` 依赖 Windows 剪贴板 API（WM_CLIPBOARDUPDATE、鼠标钩子、SendInput 注入），在 macOS 链接不过。改为平台分流：Windows 用 `clipboard.rs`；macOS 用 `clipboard_mac.rs`（本项目当前为 objc2 原生 NSPasteboard 实现，见下文「本轮新增」） |
 | `src-tauri/src/ext_protocol.rs` + `proxy.rs` + `lib.rs` | **macOS 扩展内容改走本地 HTTP** | WKWebView 实测限制：主窗是自定义协议（`tauri://localhost`）时，指向**另一个**自定义协议（`xhub-ext://`）的 iframe 子帧请求不会派发给 scheme handler，扩展页永远空白（8 秒后前端看门狗判白屏）；Windows 无此问题（WebView2 把自定义协议映射成 `http://…localhost`）。修复：macOS 上扩展内容由既有本地服务器承载（复用 proxy.rs 的 127.0.0.1 动态端口，扩展内容占根命名空间 `/<extId>/<rel>`，`/svc/` 仍为后端代理前缀），入口 URL 变为 `http://e-<hash>.localhost:<port>/…`——`*.localhost` 在 macOS 解析到 127.0.0.1，每扩展仍独立 origin；Host 身份比对天然挡住 DNS 重绑定；CSP frame-src/img-src 加 `http://*.localhost:*` 端口通配。**ATS/本地网络例外（2026-12-20 补）**：`src-tauri/Info.plist` 必须带 `NSAppTransportSecurity`（`NSAllowsLocalNetworking` + `NSExceptionDomains.localhost` 的 `NSIncludesSubdomains`/`NSExceptionAllowsInsecureHTTPLoads`）以及 `NSLocalNetworkUsageDescription`（macOS 15+ 本地网络隐私）——macOS 14+ 的 ATS 会拦掉未声明的本地 HTTP 请求，表现为 v0.11.1 侧栏自定义图标消失/退回通用拼图且扩展打不开（v0.10.1 mac 用 `xhub-ext://` 自定义协议，不走 ATS，故旧版正常） |
 | `src-tauri/src/runtime.rs` | **Node 探测增强** | GUI 启动的进程不继承登录 shell 的 PATH（launchd 默认只有 `/usr/bin:/bin:/usr/sbin:/sbin`），service 扩展后端找不到 node。修复：PATH 找不到时按序探测 `/opt/homebrew/bin`、`/usr/local/bin`、volta、nvm（取最高版本）、本机 AI 助手捆绑运行时（`~/.local/share/TeleAgent/runtimes/node/bin/node`）等常见位置，并返回**绝对路径**给后端 spawn |
 | `src-tauri/src/lib.rs` + `proxy.rs` | **扩展内容请求日志与诊断探针** | 内容路由每次请求记 `[扩展内容]` 日志（有无请求是白屏排查的分水岭证据）；`XHUB_EXT_DIAG=<扩展id>` 启动时向主窗自动注入探针 iframe，事件（onload/桥消息/文档状态）双通道回传（document.title 轮询 + Image()→403 日志），headless 即可定位扩展加载问题 |
@@ -25,12 +25,11 @@
 | `src-tauri/src/secret.rs` + `Cargo.toml` | **备注落盘加密补齐（原非 Windows 直接报错）** | 原「备注加密仅支持 Windows」——macOS 上给速达资源设备注会直接报错，旧库里的 `dp1:` 密文也读不出。补齐为 AES-256-GCM（新增 `aes-gcm` 依赖，仅非 Windows 编译）：密钥 32 字节随机，存**数据目录之外**的 `<config_dir>/x-hub-security/remark.v1.key`（0600），与 DPAPI「凭据不随数据目录迁移」语义对齐（同机同用户可解，数据目录搬走后按无备注处理）；选密钥文件而非钥匙串，避免本地 ad-hoc 重签后失去钥匙串 ACL；两平台共用 `dp1:` 前缀，跨平台残值互解不开 → None，不会误当明文 |
 | `src-tauri/src/process.rs` | **`exe_file_name` 双分隔符解析** | 原用 `Path::file_name` 只认平台分隔符，macOS 上把整串 `C:\…\chrome.exe` 当文件名，跨平台同步的速达资源进程名匹配全废；改为按 `/` 与 `\` 双分隔符取末段（尾分隔符行为与 `Path` 对齐） |
 | `src-tauri/src/process.rs` | **`launch_program` 存在性校验** | `sh -c` 对不存在路径与 Windows `cmd /C` 一样「假成功」（spawn 成功、命令在 shell 内才失败），点错路径界面毫无反应。对单一路径形态（无空白、含分隔符）目标先校验直接报错；带空白的 shell 片段与裸命令名（如 `code`，PATH 查找）保持 cmd /C 等价能力不变 |
-| `src-tauri/src/webview_mem.rs` | 守卫测试平台门控 | `additionalBrowserArgs` 是 WebView2 专属字段，主窗配置在 macOS 上有意移除；对应 P3 守卫测试改为仅 Windows 生效，防止平台差异被误「修」回来 |
-| `.cargo/config.toml` | crates.io 国内镜像（项目级） | 环境网络拉取 crates.io 索引超时，配置 rsproxy.cn sparse 镜像加速依赖解析；仅本项目生效、不动全局环境，网络通畅时可删除 |
-| 设置页快捷键 UI 全面 mac 化（`useShortcutRecorder.ts` + `GeneralPanel/TitleBar/GlobalSearch/NoteEditor/ClipboardOverlay.vue`） | **快捷键展示/录入/占位平台化** | 代码审查结论：快捷键的注册/改绑/启用链路（tauri-plugin-global-shortcut 2.3.2 + global-hotkey 0.8.0，Carbon RegisterEventHotKey）与前后端分发代码均跨平台健全，启动日志注册成功；但展示层全是 Windows 写法：mac 上显示原始 token「CommandOrControl+…」、占位/兑底硬编码「Ctrl+…」、自启文案写死「登录 Windows 后…驻留托盘」。修复：mac 展示别名 CommandOrControl→Cmd、Alt→Option（存储值仍为规范串，手工输入别名在保存前经 formatShortcutTokens 归一）；占位/兑底按平台给出；标题栏/搜索弹窗/速记提示同步平台化 |
-| `settings/FeaturesPanel.vue` | **mac 上两项无效设置的诚实标注** | 「粘贴方式」（Windows 的 SendInput 注入专属，clipboard_mac 不消费）与「隐藏窗口时降低内存占用」（webview_mem.rs 全部 cfg(windows)）在 mac 上是死开关：不隐藏而是置灰 + 说明文案（mac 剪贴板行为：点记录项后按 Cmd+V 粘贴；WKWebView 由系统自动管理内存） |
+| `src-tauri/src/webview_mem.rs` | 守卫测试平台门控 | `additionalBrowserArgs` 是 WebView2 专属字段，macOS 上 Tauri 会忽略它；主窗配置与 `lib.rs` 常量仍**保留且必须逐字一致**（守卫测试），不要误删 |
+| 设置页快捷键 UI 全面 mac 化（`useShortcutRecorder.ts` + `GeneralPanel/TitleBar/GlobalSearch/NoteEditor/ClipboardOverlay.vue`） | **快捷键展示/录入/占位平台化** | 代码审查结论：快捷键的注册/改绑/启用链路（tauri-plugin-global-shortcut 2.3.2 + global-hotkey 0.8.0，Carbon RegisterEventHotKey）与前后端分发代码均跨平台健全，启动日志注册成功；但展示层全是 Windows 写法：mac 上显示原始 token「CommandOrControl+…」、占位/兑底硬编码「Ctrl+…」、自启文案写死「登录 Windows 后…驻留托盘」。修复：mac 展示为系统符号（⇧⌘K / ⇧⌘空格 等，由 `utils/platform.ts` 的 `formatShortcutForDisplay` 负责）；Windows 仍显示 Ctrl+… 原样（逐字不变）；存储值始终是规范串（手工输入别名在保存前经 formatShortcutTokens 归一）；占位/兜底按平台给出；标题栏/搜索弹窗/速记提示同步平台化 |
+| `settings/FeaturesPanel.vue` | **mac 上无效设置的诚实标注** | 「隐藏窗口时降低内存占用」（webview_mem.rs 全部 cfg(windows)）在 mac 上是死开关：置灰 + 说明文案（WKWebView 由系统自动管理内存）；剪贴板自动粘贴已由 objc2 原生实现（见「本轮新增」） |
 | `src-tauri/src/floating_ball.rs` | **悬浮球 macOS 移植（原 Windows-only，窗口在 mac 从不创建）** | 核心链路全面跨平台化：窗口创建（透明/置顶/无阴影/不抢焦点/跨 Space 常驻）、初始位（work_area = NSScreen.visibleFrame 同口径）、主窗显隐联动、环形菜单开合几何（expand/reapply）、设置即时生效（save_settings→apply_enabled）。**贴边半隐/滑出全套移植（2026-11-01）**：edge_tick/dock_snap/救球/落位补齐/settle_drag 常量与状态机整体 un-cfg；mac 输入源 = HIGetMousePosition（Carbon HIToolbox FFI，逻辑点）+ CGEventSourceButtonState(stateID,button)（真实签名无需 source 引用）；光标逻辑点→物理 px 按所在显示器 scale 换算（显示器 2s 缓存，本机实测与 NSEvent y-翻转×scale 期望值零偏差）；松手判定双保险（左键已松 + Moved 停跳≥250ms）；8 个几何不变式测试 + 4 个 mac FFI/换算测试首次在 mac 启用 |
-| `src-tauri/src/clipboard_mac.rs` | **剪贴板图片/文件/富文本补齐（原仅文本）** | JXA（osascript -l JavaScript）桥接 NSPasteboard，无新增原生依赖：probe_meta 读 changeCount 统一门控（1.2s 轮询，~43ms/跳，计数未变整跳跳过）；图片 public.png/tiff 直落 PNG 快照（tiff 转码失败存 .tiff 兜底，写回剪贴板时再转）；文件 readObjectsForClasses 读 NSURL 列表（写入走 writeObjects NSURL 直写，自动补 NSFilenamesPboardType 传统类型，Finder 同款）；富文本 public.html 随文本入库/写回双类型；回声抑制/去重/暂停与 Windows 同口径。**JXA 桥接坑（实测）**：零参方法（clearContents）属性访问即调用、NSInteger 属性（changeCount）经 JSON.stringify 变字符串需 Number() 转回、CGEventSourceGetCursorPosition 函数根本不存在。另修 paste_to_previous_window：图片/文件粘贴传空内容时不可再写剪贴板（会把刚写入的数据覆盖成空文本），只收浮层还焦点 |
+| `src-tauri/src/clipboard_mac.rs` | **剪贴板图片/文件/富文本补齐（历史：早期 JXA 桥接；现已换为 objc2 原生实现，见「本轮新增」）** | JXA（osascript -l JavaScript）桥接 NSPasteboard，无新增原生依赖：probe_meta 读 changeCount 统一门控（1.2s 轮询，~43ms/跳，计数未变整跳跳过）；图片 public.png/tiff 直落 PNG 快照（tiff 转码失败存 .tiff 兜底，写回剪贴板时再转）；文件 readObjectsForClasses 读 NSURL 列表（写入走 writeObjects NSURL 直写，自动补 NSFilenamesPboardType 传统类型，Finder 同款）；富文本 public.html 随文本入库/写回双类型；回声抑制/去重/暂停与 Windows 同口径。**JXA 桥接坑（实测）**：零参方法（clearContents）属性访问即调用、NSInteger 属性（changeCount）经 JSON.stringify 变字符串需 Number() 转回、CGEventSourceGetCursorPosition 函数根本不存在。另修 paste_to_previous_window：图片/文件粘贴传空内容时不可再写剪贴板（会把刚写入的数据覆盖成空文本），只收浮层还焦点 |
 | `src-tauri/src/notify.rs` | 补非 Windows `hide_window` | 该函数原仅 Windows 定义但被无条件调用，macOS 补 `win.hide()` 实现 |
 | `settings/GeneralPanel.vue` | 悬浮球「贴边自动隐藏」mac 解禁 | 贴边监视移植完成后开关恢复可用（2026-11-01，原先行内曾置灰） |
 | `src-tauri/src/clipboard.rs` | 门控 `is_main_window` 的 `hwnd()` | `hwnd()` 是 Windows 专属方法，非 Windows 恒返回 false |
@@ -44,6 +43,23 @@
 
 **前端无需大改**：`src/stores/workbench.ts`、`src/composables/useShortcutRecorder.ts` 已通过 `navigator.userAgent/platform` 检测，把默认全局快捷键自动切成 `CommandOrControl+…`；`shortcut.rs` 后端也已有 `#[cfg(target_os = "macos")]` 的 Cmd 默认值。
 
+> 仓库里**没有** `.cargo/config.toml` 镜像配置（git 历史从未出现），依赖下载按本机 / CI 环境为准；`docs/macos-gap-analysis.md` 是本次对比的分析过程产物（`docs/` 被 gitignore，不入库）。
+
+### 本轮新增（v0.11.x 之后与 master 合并）
+
+- **原生中文应用菜单**：`macos.rs` 装配「x-hub / 编辑 / 显示 / 窗口」菜单（含关于、设置… ⌘,、隐藏、退出、全屏、重启 ⌘⇧R）；Edit 菜单是 WKWebView 里 ⌘C/⌘V 可用的前提。`on_menu_event` 与托盘/悬浮球菜单监听共存。
+- **Dock 图标唤回**：`RunEvent::Reopen` → `macos::handle_reopen`，主窗隐藏时点 Dock 图标重新显示。
+- **应用级激活**：`macos::activate`（`set_activation_policy(Regular)` + `app.show()`）在 `show_window` 与「被盖住提升前台」分支调用，后台应用也能被快捷键/托盘拉到前台。
+- **菜单栏模板图标 + 左键弹菜单**：mac 用 `template_tray_icon()`（22×22 模板图自适应明暗）并 `show_menu_on_left_click(true)`；同时门控掉左键 `toggle_window`，不会「弹菜单同时显隐主窗」。Windows 仍是左键切主窗、右键弹菜单。
+- **系统权限引导**：命令 `macos_permission_status` / `macos_open_privacy_pane` + 设置 → 常规 →「系统权限」区（辅助功能 / 屏幕录制状态与一键跳转）。
+- **剪贴板**：`clipboard_mac.rs` 改为 objc2 原生 NSPasteboard 轮询 + CGEvent 合成 ⌘V 自动粘贴 + 失焦收起 + 光标锚定（保留 master 的缩略图预生成、HTML 兜底、文件哈希能力）。
+- **macOS 窗口体验**：左上红黄绿交通灯标题栏、快捷键符号化展示（⇧⌘K 等）。
+- **速达 `.app` 启动修复（P0）**：`launch_program` 先识别 `.app` 目录再走 `open`，不再误报「找不到对应程序」。
+- **登录时启动恢复**：`autostart.rs` 的 macOS LaunchAgent（`/usr/bin/open -a <bundle> --args --autostart-hidden`、`launchctl bootstrap/bootout`、`print-disabled` 探测、路径自愈）；标签沿用 `com.xhub.app`，清理时一并删除旧 `com.x-hub.desktop.autostart.plist`。
+- **更新器整包替换**：平台键 `macos-aarch64` / `macos-x86_64`；下载 `.app.zip` 后用系统 `ditto -x -k` 解包（保留可执行位/符号链接），再整包两步 rename（当前包 → `.old`、新包 → 当前包，失败回滚），无写权限时保留更新包并提示手动安装；`relaunch_app` 走 `open -n -g <bundle> --args`（先释放单实例 socket 再拉起新实例）。
+- **便携模式修复**：`paths.rs::exe_dir` 在 macOS 上从 `.app/Contents/MacOS/<bin>` 上溯到 `.app` 所在目录，`portable` 标志与 `data/` 落在 `.app` 同级，不写进包内。
+- **构建脚本**：`scripts/build-mac.sh` 支持 `--arch native|arm64|x64`、`--debug`、`--dev`、`--test`，构建后 `codesign --verify --deep --strict` 复验并用 `lipo -info` 核对架构。
+
 ## 二、macOS 上已天然可用的部分（无需改动）
 
 - **路径**：`paths.rs` 用 `dirs::config_dir()` → macOS 落在 `~/Library/Application Support/x-hub`，数据根解析/便携版逻辑已跨平台
@@ -53,7 +69,7 @@
 - **系统资源监视**：`sysinfo`（跨平台）
 - **速达、全局搜索**：均有 `cfg(not(target_os = "windows"))` 兜底；**速达「扫描已安装应用 / 桌面 / 浏览器书签（含 Safari）」已补齐 mac 实现**（2026-12-09，见上表）；**悬浮球已完整移植**（见上表）
 - **云端/账号/AI 对话/更新**：纯 Rust + reqwest + keyring，与平台无关（keyring 已启用 `apple-native`）
-- **剪贴板历史**：macOS 用独立的 `clipboard_mac.rs`（见上表），文本、图片、文件、富文本均已支持（2026-11-01 用 JXA 补齐图片/文件/富文本并实测）
+- **剪贴板历史**：macOS 用独立的 `clipboard_mac.rs`，文本、图片、文件、富文本均已支持；现已换为 objc2 原生 NSPasteboard + 自动粘贴（见「本轮新增」）
 
 ## 三、在 macOS 上构建运行
 
@@ -113,7 +129,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 1. **首启网关**：已配置 ad-hoc 签名（`bundle.macOS.signingIdentity: "-"`）——Tauri 会为 `.app` 产出完整的 `_CodeSignature` 密封，`codesign --verify --deep --strict` 应通过；因为没有 Apple Developer ID，首次打开仍提示「未识别开发者」，到 系统设置 → 隐私与安全性 →「仍要打开」即可。若看到「已损坏，无法打开」那是签名密封坏了（issue #61 的根因：此前未配 signingIdentity，Tauri 跳过签名，arm64 主二进制只剩链接器 ad-hoc 印记、没有 bundle 级资源密封），不是正常的首次打开提示。
 2. **全局快捷键/剪贴板**：首次会请求「辅助功能」/「输入监控」权限，需到 系统设置 → 隐私与安全性 里勾选 x-hub。
-3. **自启动**：已按用户要求移除（2026-10-31）；启动时会自动清理历史残留的 `~/Library/LaunchAgents/com.xhub.app.plist`。
+3. **登录时启动**：已恢复 LaunchAgent 登录项（`~/Library/LaunchAgents/com.xhub.app.plist`），设置里开关叫「登录时启动」；启动时按配置自愈（app 移动/重装后重写路径），关闭时注销并删除 plist（兼容清理旧标签 `com.x-hub.desktop.autostart.plist`）。
 4. **签名/公证**：ad-hoc 签名（`signingIdentity: "-"`）只保证包结构有效、能通过本机验证，没有 Apple Developer ID 身份、也没有公证；若要分发并避免「未识别开发者」警告，仍需配置 Developer ID 签名 + notarization（见 Tauri macOS signing 文档）。
 5. **「天翼云电脑」剪贴板同步干扰（环境因素，非本应用缺陷）**：云桌面客户端开着时会双向同步剪贴板，把本机内容经云端 Windows（GBK 代码页）回写——中文文本会被改写成 GBK 字节、多文件列表被展平成只留第一个。实测铁证：同进程写入后立即读回码点完全正确，300ms 后跨进程读被改成 GBK。排查剪贴板问题时先关云客户端对照，勿误判为应用 bug。
 6. **截图/GIF 录屏需要「屏幕录制」权限**（上游 v0.9.6 功能）：首次按 Cmd+Shift+A/G 时系统弹「"x-hub"想要录制屏幕」，需在 系统设置 → 隐私与安全性 → 屏幕录制 里勾选 x-hub；拒绝后采集报错（选区层无画面）。每次重新构建换装后签名变化，系统可能要求重新授权，勾选后需重启应用。已知 mac 缺项：GIF 内不叠加鼠标光标、选区层无「光标下窗口自动识别高亮」（上游均为 Windows 分支，需时再移植）；选区层坐标已统一物理口径（2026-11-01 修复，见一、表格 recorder.rs 行），混合 DPI 多屏布局有已知换算误差，同 scale 布局不受影响
@@ -124,7 +140,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 | 功能 | 修复 |
 | --- | --- |
-| **更新器平台键（高危）** | 原 `platform_entry` 写死 `windows-x86_64`——mac 上会提示安装 **Windows 更新包**（点了会装 exe）。改为按目标平台取键（macOS 查 `darwin-aarch64`），官方清单无对应条目即按「无更新」处理。⚠️ 修复前的包里**别在 设置→关于 手动点「检查更新」** |
+| **更新器平台键（高危）** | 原 `platform_entry` 写死 `windows-x86_64`——mac 上会提示安装 **Windows 更新包**（点了会装 exe）。改为按目标平台取键：macOS 按架构查 `macos-aarch64` / `macos-x86_64`；官方清单无对应条目即按「无更新」处理。⚠️ 修复前的包里**别在 设置→关于 手动点「检查更新」** |
 | 速达右键「以管理员身份运行」 | UAC 提权无 mac 对应语义，菜单项在 mac 上隐藏（原来显示、点了报错） |
 | 速达右键「打开文件所在位置」 | mac 改用 `open -R`（Finder 中定位并选中，与 explorer /select 同语义；原实现只打开父目录不选中） |
 | 通知窗 mac 锚定 | 原用整屏尺寸（通知会被程序坞压住），改用 `work_area`（NSScreen.visibleFrame，自动避让菜单栏/程序坞） |
@@ -140,14 +156,14 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ### C. 不需要移植（平台语义不存在，UI 已置灰/隐藏或按设计保留）
 
 - `webview_mem` WebView2 内存级别（mac 系统自动管理）→ 开关置灰
-- 「粘贴方式」按键注入（mac 无自动粘贴，点记录项→收浮层→手动 Cmd+V）→ 置灰
+- 「粘贴方式」按键注入（mac 现走 objc2 原生自动粘贴，不再手动 Cmd+V）
 - `win_taskbar` 任务栏 API、UWP/AUMID 启动、AppxManifest/.lnk/.exe 图标（mac 只有 .app）、service 防火墙 COM（mac 无防火墙弹窗）、secret DPAPI 分支（mac 有对等 AES-GCM）
 - ~~NSWorkspace 激活已有实例~~：mac 的 `open` 本身就会切回已运行实例，**无需移植**（关闭原 Roadmap 条目）
 
 ### D. 剩余待移植 backlog（按建议优先级）
 
 1. **使用说明**：内联渲染的 docs/user-guide.md 是 Windows 手册（教 UAC/资源管理器等）——需内容级 mac 适配
-2. **工程化**：mac 构建已有独立 `release-macos.yml`（arm64 + x64 交叉编译，产出 .dmg）；ad-hoc 签名（issue #61）已落地，工作流打包前用 `codesign --verify --deep --strict` 强制复验，坏包不让发；免警告分发仍需 Developer ID 签名 + 公证；更新链路（COS + Ed25519）的 mac 安装/替换路径未实现——updater 在 mac 上统一按「无更新」处理（清单出现 darwin 键也暂不消费，避免「能下载、装不上」）
+2. **工程化**：mac 构建已有独立 `release-macos.yml`（arm64 + x64 交叉编译，产出 .dmg）；ad-hoc 签名（issue #61）已落地，工作流打包前用 `codesign --verify --deep --strict` 强制复验，坏包不让发；免警告分发仍需 Developer ID 签名 + 公证。更新器 macOS 整包替换已实现（平台键 `macos-aarch64` / `macos-x86_64`）；发布端已补齐（见第六节）：`publish-release.ps1` 追加 mac 清单条目、`release-macos.yml` 产 `.app.zip` + `.sha256`、`upload-release.ps1` 上传 mac 目录并校验。**仍待做**：服务端实际按第六节跑一遍发版、把 mac 条目推上 COS；真正的无感更新（TCC 授权不被每次 ad-hoc 换包重置）需要 Developer ID 签名 + 公证
 3. ~~**速达裁剪/本地化**~~ **已取消（2026-12-09 用户决定：速达仍然需要，保留与 Windows 版的一致性）**：本轮已把三个扫描能力（已安装应用 / 桌面 / 浏览器书签，外加 Safari 源）的 macOS 实现补齐，见第一节表格。后续同步上游速达相关改动时**不得**再以「mac 有访达、速达价值不大」为由裁剪、隐藏或置灰速达功能——平台语义确实不存在的能力（UAC 提权、任务栏 API 等）除外，那些按既有做法在 mac 上隐藏并注明原因。
 
 > AI生成
@@ -158,14 +174,45 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 0. **更新地址说明**：
    - 源代码上游（同步对象）：`https://github.com/dckxx/x-hub`（Releases/tag 判断新版）
-   - 应用内更新器（**mac 不走这条线**）：`https://x-hub.xfactor.top/api/v1/app/update`（上游作者服务端，官方清单只含 `windows-x86_64` 条目）——updater.rs 已按目标平台查键（mac 查 `darwin-aarch64`），无条目即「无更新」，不会误装 Windows 包；mac 更新 = 本 SOP 的源码同步 + 本地构建 + 换装
+   - 应用内更新器：`https://x-hub.xfactor.top/api/v1/app/update`（服务端清单的 mac 条目由 `publish-release.ps1` 写入 `macos-x86_64` / `macos-aarch64`，见第六节）——updater.rs 按目标平台查键，无条目即「无更新」，不会误装 Windows 包
    - 版本号锚点：维护者本地另存一份版本记录（同步后更新），四处版本号须一致
 
 1. **拉取上游两版源码**：`.temp/upstream` 浅 fetch 上一 tag 与新 tag（如 v0.9.5 / v0.9.6）
 2. **生成 patch 并预检**：`git diff <旧tag> <新tag> > patch`，到项目根 `git apply --check` 分出「干净可应用」与「冲突」两组
-3. **应用**：干净文件直接 `git apply --exclude=<冲突文件>...`；冲突文件逐个处理——lock 文件（Cargo.lock / package-lock.json）直接取上游，实质文件（Cargo.toml / tauri.conf.json / tauri.ts / TitleBar / GeneralPanel 等）手工合并，**保留本地 mac 移植改动**（tiff、自启移除、贴边、快捷键平台化、JXA 剪贴板桥等）
+3. **应用**：干净文件直接 `git apply --exclude=<冲突文件>...`；冲突文件逐个处理——lock 文件（Cargo.lock / package-lock.json）直接取上游，实质文件（Cargo.toml / tauri.conf.json / tauri.ts / TitleBar / GeneralPanel 等）手工合并，**保留本地 mac 移植改动**（`macos.rs` 平台层、objc2 原生剪贴板、LaunchAgent 登录自启动、模板托盘 + 红绿灯标题栏、快捷键平台化等）
 4. **平台缺口排查**：新功能若引用 Windows-only API，先 `cargo check` 探明真实缺口再补 mac 实现（recorder 例：上游自带 xcap 平台分支，只缺 clipboard 的 `set_clipboard_image_bytes`）
 5. **验证**：`cargo test` 全量 → `npm run test:utils` → `npm run build` → `npx tauri build` → 换装（quit → 旧包入废纸篓 → ditto → open）→ 启动日志核对（快捷键注册/悬浮球/剪贴板线程）
 6. **版本号跟随上游**（用户规则，2026-11-01 定）：上游升版后本机同步更新，不自行起号；`package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml` 三处版本号一致，lock 文件随上游取
+
+## 六、macOS 发版与自动更新清单（发布端）
+
+客户端链路（`updater.rs`）：按 `platform_key()` 查 `macos-x86_64`（Intel）/ `macos-aarch64`（Apple Silicon）→ 下载 `.app.zip` → sha256 校验 → 写 pending → **下次启动** `apply_pending_update` 解包整包替换（当前 → `.app.old`、新 → 当前；失败回滚）→ `open -n -g` 重启。
+
+发布端（与 Windows 同一次发版，同一份 `update.json`）：
+
+1. Actions 手动跑 `release-macos.yml`，下载 artifact `x-hub-macos`：内含
+   `x-hub-<ver>-mac-x64.app.zip`、`x-hub-<ver>-mac-arm64.app.zip`（以及各自的 `.sha256` 和 `.dmg`）。
+2. 跑 `publish-release.ps1` 时把两个 zip 传进去：
+
+   ```powershell
+   ./scripts/publish-release.ps1 -ExePath src-tauri\target\release\x-hub.exe -Version <ver> -SignKey <key> `
+     -MacX64Zip .\x-hub-<ver>-mac-x64.app.zip -MacArm64Zip .\x-hub-<ver>-mac-arm64.app.zip
+   ```
+
+   脚本把 zip 复制到 `dist-release/mac-x64/`、`dist-release/mac-arm64/`（标准名 `x-hub-<ver>-mac-<arch>.app.zip`），
+   在 `update.json.platforms` 追加 `macos-x86_64` / `macos-aarch64` 条目（`url` + `sha256` + `size`；无便携版字段），
+   并做结构预检：zip 根或一层子目录下必须有 `*.app/Contents/Info.plist`，否则直接报错。
+   不传两个 zip 时清单只有 `windows-x86_64`（mac 客户端该版本显示「无更新」——不会装错包）。
+3. `upload-release.ps1` 照常跑：会顺带上传 `mac-x64/*.app.zip`、`mac-arm64/*.app.zip`，
+   各平台目录保留最近 `KeepVersions` 版，并用 HEAD 校验清单里每个包 URL 都 200。
+
+要点：
+
+- 键名是 `macos-x86_64` / `macos-aarch64`（不是 `darwin-*`），与 `updater.rs::platform_key` 一一对应；
+  arm64 zip → `macos-aarch64`，x64 zip → `macos-x86_64`，两个 zip 互不通用，**漏传一个只会让该架构无更新**。
+- 更新只从 `.app` 包内运行才生效（开发态 `target/debug` 跳过自替换）。
+- App 所在目录不可写（只读 DMG / 受限的 `/Applications`）时不弹提权框：保留更新包并提示手动安装。
+- 当前是 ad-hoc 签名（`signingIdentity: "-"`）→ 每次换包 cdhash 变，**TCC（辅助功能 / 屏幕录制）与部分钥匙串授权要重新授权**；
+  想稳定保留需 Developer ID 签名 + 公证。
 
 > AI生成

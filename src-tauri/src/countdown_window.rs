@@ -54,6 +54,8 @@ pub fn create_or_focus(
         _ => initial_position(app).unwrap_or((240.0, 200.0)),
     };
 
+    // 只有 Windows 分支会重新赋值（shadow(false)），macOS 上会报 unused_mut
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut builder = tauri::WebviewWindowBuilder::new(
         app,
         &label,

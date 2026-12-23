@@ -1071,3 +1071,21 @@
 }
 
 /* 更改数据存储路径弹窗 */
+
+/* ---- macOS 隐私权限行（常规 → 系统权限）----
+   状态徽标用语义色令牌；按钮复用 master 全局 .ghost-btn（不在这里覆盖它，
+   否则会改掉设置页所有按钮的形状）---- */
+.settings-view .mac-perm-actions{
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.settings-view .mac-perm-state{
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-red);
+}
+.settings-view .mac-perm-state.ok{
+  color: var(--c-green);
+}

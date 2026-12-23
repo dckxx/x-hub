@@ -10,6 +10,29 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+
+# TestArgs 约定同 cargo test：[cargo 选项... [TESTNAME]] [-- [libtest 参数...]]
+# cargo 侧选项（如 --lib 只跑 lib 单元测试）不能原样传给测试 exe——
+# --lib 不是 libtest 选项，原样传会报 `Unrecognized option: 'lib'`。
+# 但 cargo test 的 TESTNAME 是**位置参数**：cargo 只在编译阶段按它筛目标，真正
+# 按名字过滤测试是测试 exe 的活——所以裸词（不以 - 开头、且不是某个选项的值）
+# 也要原样传给 exe，否则 Windows 上会被静默跑成全量（旧脚本把 TestArgs 全传给 exe）。
+$cargoArgs = @()
+$exeArgs = @()
+$afterDash = $false
+# 需要一个值的 cargo 选项：紧跟其后的词不是 TESTNAME
+$valueOpts = @('-p', '--package', '--manifest-path', '--target', '--target-dir', '--features', '-F',
+  '--profile', '--jobs', '-j', '--exclude', '--message-format', '--color', '--config',
+  '--test', '--bench', '--bin', '--example')
+$skipNext = $false
+foreach ($a in $TestArgs) {
+  if ($a -eq '--' -and -not $afterDash) { $afterDash = $true; continue }
+  if ($afterDash) { $exeArgs += $a; continue }
+  $cargoArgs += $a
+  if ($skipNext) { $skipNext = $false; continue }
+  if ($valueOpts -contains $a) { $skipNext = $true; continue }
+  if ($a -notmatch '^-') { $exeArgs += $a }
+}
 $manifest = Join-Path $root 'src-tauri\windows\app.manifest'
 $cargoToml = Join-Path $root 'src-tauri\Cargo.toml'
 
@@ -19,7 +42,7 @@ $mt = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\mt.exe' -E
 if (-not $mt) { throw '未找到 Windows SDK mt.exe' }
 
 # 1) 构建测试产物（不运行），从 cargo JSON 输出提取测试 exe 路径
-$artifacts = cargo test --manifest-path $cargoToml --no-run --message-format=json @TestArgs 2>$null |
+$artifacts = cargo test --manifest-path $cargoToml --no-run --message-format=json @cargoArgs 2>$null |
   ForEach-Object {
     try { $j = $_ | ConvertFrom-Json } catch { return }
     if ($j.reason -eq 'compiler-artifact' -and $j.executable -and $j.profile.test) { $j.executable }
@@ -40,7 +63,7 @@ Write-Host ("已为 {0} 个测试 exe 嵌入 Common-Controls v6 manifest" -f @($
 $failed = $false
 foreach ($exe in $artifacts) {
   Write-Host ("运行测试: {0}" -f (Split-Path -Leaf $exe))
-  & $exe @TestArgs
+  & $exe @exeArgs
   if ($LASTEXITCODE -ne 0) { $failed = $true }
 }
 exit $(if ($failed) { 1 } else { 0 })

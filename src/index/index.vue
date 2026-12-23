@@ -942,6 +942,11 @@ onMounted(async () => {
       if (e.payload === 'account') onOpenAccountSettings()
       else onOpenChatSettings()
     })
+    // macOS 原生应用菜单「设置…」（⌘,）：Rust 侧先显示主窗，再广播本事件；
+    // 从任意视图都切到设置 → 常规（主窗常驻，监听在启动时即已挂好）
+    unlistenMenuOpenSettings = await on('menu-open-settings', () => {
+      openSettingsFromMenu()
+    })
     // 搜索快捷键（全局注册，Rust 分发）**不在主窗监听**：Rust 侧直接唤起独立的
     // 搜索浮窗（search_window::toggle），主窗可以一直藏着。若这里也监听同名事件
     // 去 toggle 内嵌弹窗，会与浮窗双触发、两次 toggle 相互抵消（表现「按了没反应」）。
@@ -1031,6 +1036,7 @@ let unlistenTodoTagsChanged: (() => void) | null = null
 let unlistenTodoRemind: (() => void) | null = null
 let unlistenBallAction: (() => void) | null = null
 let unlistenOpenChatSettings: (() => void) | null = null
+let unlistenMenuOpenSettings: (() => void) | null = null
 let unlistenSearchOpenNote: (() => void) | null = null
 let unlistenSearchOpenTodo: (() => void) | null = null
 let unlistenSearchOpenSettings: (() => void) | null = null
@@ -1056,6 +1062,7 @@ onUnmounted(() => {
   unlistenTodoRemind?.()
   unlistenBallAction?.()
   unlistenOpenChatSettings?.()
+  unlistenMenuOpenSettings?.()
   unlistenSearchOpenNote?.()
   unlistenSearchOpenTodo?.()
   unlistenSearchOpenSettings?.()
@@ -1114,6 +1121,9 @@ const promptManageVisible = ref(false)
 // 正在配置内容的工作台「自定义速达」槽位 id（suda1..suda4；null = 弹窗关闭）
 const sudaCustomEditId = ref<string | null>(null)
 const settingsSection = ref('')
+// macOS 应用菜单「设置…」的重挂载计数：SettingsView 只在 onMounted 读一次 initialSection，
+// 已在设置页别的大类时单改 settingsSection 不会生效，靠换 key 强制它重新挂载落到「常规」
+const settingsMenuNonce = ref(0)
 
 function onOpenTodo(t: Todo) {
   searchVisible.value = false
@@ -1260,6 +1270,16 @@ function onOpenChatSettings() {
 function onOpenAccountSettings() {
   settingsSection.value = 'account'
   if (chatOpen.value) toggleChat()
+  activeView.value = 'settings'
+}
+
+/** macOS 原生应用菜单「设置…」（⌘,）→ 设置页「常规」。
+ *  Rust 侧已先 show_window 再 emit menu-open-settings；这里负责切视图 + 定位分区。 */
+function openSettingsFromMenu() {
+  searchVisible.value = false
+  if (chatOpen.value) toggleChat()
+  settingsSection.value = 'general'
+  settingsMenuNonce.value++
   activeView.value = 'settings'
 }
 
@@ -1657,6 +1677,7 @@ provide('showToast', showToast)
         <!-- 设置：独立视图 -->
         <section v-else-if="activeView === 'settings'" class="view view-settings" tabindex="-1" aria-label="设置">
           <SettingsView
+            :key="settingsMenuNonce"
             :initial-section="settingsSection"
             @open-layout-editor="openLayoutEditor"
             @open-extensions="onOpenExtensionsView"

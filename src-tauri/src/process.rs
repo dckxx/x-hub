@@ -56,6 +56,173 @@ fn looks_like_file_path(path: &str) -> bool {
     !p.is_empty() && (p.contains('\\') || p.contains('/'))
 }
 
+/// macOS：目标是否为 `.app` 应用包（启动单元是包本身，不是包内二进制）。
+#[cfg(target_os = "macos")]
+fn is_app_bundle(path: &str) -> bool {
+    std::path::Path::new(path.trim())
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("app"))
+        .unwrap_or(false)
+}
+
+/// macOS：文件是否带可执行位（`chmod +x`）。没可执行位的脚本/binary 直接 spawn 会
+/// 报 `Permission denied`，交给 LaunchServices 用关联程序打开才有意义。
+#[cfg(target_os = "macos")]
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+/// macOS：`open -a <包> [--args ...]` 启动应用包。
+///
+/// 与双击完全同路径：LaunchServices 负责单实例复用（已在运行则激活现有窗口）、
+/// Dock 图标与应用激活。失败时把退出码带出来，便于前端提示「应用已删除」。
+#[cfg(target_os = "macos")]
+fn open_app_bundle(app: &str, args: &[String]) -> Result<(), String> {
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.args(["-a", app]);
+    if !args.is_empty() {
+        cmd.arg("--args");
+        cmd.args(args);
+    }
+    match cmd.status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!(
+            "启动应用失败「{}」: open 退出码 {}",
+            app,
+            s.code().unwrap_or(-1)
+        )),
+        Err(e) => Err(format!("启动应用失败「{}」: {}", app, e)),
+    }
+}
+
+/// macOS：交给 LaunchServices 用默认关联程序打开（文件/目录/URL）。
+#[cfg(target_os = "macos")]
+fn open_via_launch_services(target: &str, args: &[String]) -> Result<(), String> {
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.arg(target);
+    if !args.is_empty() {
+        cmd.arg("--args");
+        cmd.args(args);
+    }
+    match cmd.status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!(
+            "打开失败「{}」: open 退出码 {}",
+            target,
+            s.code().unwrap_or(-1)
+        )),
+        Err(e) => Err(format!("打开失败「{}」: {}", target, e)),
+    }
+}
+
+/// macOS：从 `.app` 包里解析主程序路径（Info.plist 的 `CFBundleExecutable`）。
+///
+/// 提权启动时必须以 root 跑真实二进制：直接 `do shell script open -a ...` 会让 GUI
+/// 以 root 起，Dock/TCC 归因错乱。plutil 是系统自带工具，读 plist 比手写 XML 解析可靠。
+#[cfg(target_os = "macos")]
+fn bundle_executable(bundle: &str) -> Option<std::path::PathBuf> {
+    let plist = std::path::Path::new(bundle).join("Contents/Info.plist");
+    let out = Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(&plist)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let exe = json.get("CFBundleExecutable")?.as_str()?;
+    let path = std::path::Path::new(bundle).join("Contents/MacOS").join(exe);
+    path.is_file().then_some(path)
+}
+
+/// POSIX shell 单引号引用（提权命令串拼接用）
+#[cfg(target_os = "macos")]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// AppleScript 字符串字面量转义（用在 `do shell script "..."` 里）
+#[cfg(target_os = "macos")]
+fn escape_for_applescript(s: &str) -> String {
+    s.replace('\\', r"\\").replace('"', "\\\"")
+}
+
+/// macOS：启动入口。三分支——`.app` 包 / 磁盘文件 / 裸应用名。
+///
+/// 与 Windows 的差异：macOS 的可启动单元是 `.app` 包（目录），没有 `.exe`；
+/// 也没有 `cmd /C` 这种「命令行走 PATH」的兜底，裸名字按**应用名**交给
+/// `open -a`（`code`、`Sublime Text` 这类都是合法引用），失败再按 PATH 找命令。
+#[cfg(target_os = "macos")]
+pub fn launch_program(path: &str, args: Option<&str>) -> Result<(), String> {
+    let raw = path.trim();
+    if raw.is_empty() {
+        return Err("启动目标为空".to_string());
+    }
+    let arg_list = args.map(split_args).unwrap_or_default();
+    let target = std::path::Path::new(raw);
+
+    // 1) 应用包：存在性先查，再交给 LaunchServices（顺带激活已运行实例）
+    if is_app_bundle(raw) {
+        if !target.exists() {
+            return Err(format!(
+                "TARGET_NOT_FOUND: 找不到对应应用「{}」（可能已卸载或移动）",
+                raw
+            ));
+        }
+        return open_app_bundle(raw, &arg_list);
+    }
+
+    // 2) 磁盘路径
+    if looks_like_file_path(raw) {
+        if !target.exists() {
+            return Err(format!(
+                "TARGET_NOT_FOUND: 找不到对应程序「{}」（可能已卸载或移动）",
+                raw
+            ));
+        }
+        if target.is_file() && is_executable(target) {
+            let mut cmd = Command::new(target);
+            if let Some(dir) = target.parent() {
+                cmd.current_dir(dir);
+            }
+            cmd.args(&arg_list);
+            return match cmd.spawn() {
+                Ok(child) => {
+                    reap_child(child);
+                    Ok(())
+                }
+                Err(e) => Err(format!("启动程序失败「{}」: {}", raw, e)),
+            };
+        }
+        // 目录（非 .app）/无可执行位的文件：用默认关联程序打开
+        return open_via_launch_services(raw, &arg_list);
+    }
+
+    // 3) 裸名字：优先按应用名，其次按 PATH 里的命令
+    let mut as_app = Command::new("/usr/bin/open");
+    as_app.args(["-a", raw]);
+    if !arg_list.is_empty() {
+        as_app.arg("--args").args(&arg_list);
+    }
+    if matches!(as_app.status(), Ok(s) if s.success()) {
+        return Ok(());
+    }
+    let mut cmd = Command::new(raw);
+    cmd.args(&arg_list);
+    match cmd.spawn() {
+        Ok(child) => {
+            reap_child(child);
+            Ok(())
+        }
+        Err(e) => Err(format!("启动失败「{}」: {}", raw, e)),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn launch_program(path: &str, args: Option<&str>) -> Result<(), String> {
     // MSIX/Store 打包应用（issue #20/#32）：shell:AppsFolder\<AUMID> 不是磁盘文件，
     // 走 cmd /C 会「假成功」——cmd 报「不是内部或外部命令」但进程本身 spawn 成功，
@@ -79,12 +246,6 @@ pub fn launch_program(path: &str, args: Option<&str>) -> Result<(), String> {
         ));
     }
     let target = std::path::Path::new(path);
-    // macOS：路径是 .app 包（目录而非文件），不能用 Command::new 直接启动，须走 `open`
-    // 让系统按 bundle 语义拉起（保持与应用正常启动一致，也能正确切回已有实例）。
-    #[cfg(target_os = "macos")]
-    if target.is_dir() {
-        return open_macos_app(path, args);
-    }
     // 非 Windows：`sh -c` 对不存在路径与 Windows cmd /C 一样「假成功」（spawn 成功、
     // 命令在 shell 内才失败），点错路径界面上毫无反应。对「单一路径形态」的目标
     // （无空白、含分隔符）先做存在性校验直接报错；带空白的 shell 片段（如
@@ -258,26 +419,6 @@ fn reap_child(mut child: std::process::Child) {
     });
 }
 
-/// 用 macOS 系统 `open` 启动 .app 包。参数经 `--args` 透传（`open` 会按 bundle 接收）。
-#[cfg(target_os = "macos")]
-fn open_macos_app(path: &str, args: Option<&str>) -> Result<(), String> {
-    let mut cmd = std::process::Command::new("open");
-    cmd.arg(path);
-    if let Some(a) = args {
-        if !a.trim().is_empty() {
-            cmd.arg("--args");
-            for arg in split_args(a) {
-                cmd.arg(arg);
-            }
-        }
-    }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("启动应用失败「{path}」: {e}"))?;
-    reap_child(child);
-    Ok(())
-}
-
 /// ShellExecuteExW 打开 shell:AppsFolder\<AUMID>（Windows）。失败码如实上抛：
 /// 错误 2 = ERROR_FILE_NOT_FOUND，即 AUMID 不存在/应用已卸载，可指引重新扫描。
 #[cfg(target_os = "windows")]
@@ -314,9 +455,55 @@ fn shell_execute_app(target: &str) -> Result<(), String> {
     }
 }
 
+/// 以管理员权限启动（触发提权确认）。
+/// 两条入口：launch_program 撞错误 740（Windows 程序清单要求提权）时的自动兜底，
+/// 与 launch_resource_as_admin（速达右键「以管理员身份运行」）的用户显式提权。
+///
+/// Windows：PowerShell `Start-Process -Verb RunAs`（弹 UAC）。
+/// macOS：`osascript` 的 `do shell script … with administrator privileges`（弹系统授权框）。
+/// 以 root 跑的必须是真实二进制，故 `.app` 包先解析出包内主程序再执行。
+#[cfg(target_os = "macos")]
+pub(crate) fn launch_elevated(path: &str, args: Option<&str>) -> Result<(), String> {
+    let target = if is_app_bundle(path) {
+        bundle_executable(path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("无法解析应用包主程序，不能提权启动「{}」", path))?
+    } else {
+        path.trim().to_string()
+    };
+    let mut cmdline = shell_quote(&target);
+    if let Some(a) = args {
+        if !a.trim().is_empty() {
+            // 与 launch_program 同一口径：先按空白拆 argv，再逐个 shell 单引号引用。
+            // 绝不能把 args 原样拼进命令行——`do shell script` 交给 `/bin/sh -c` 以
+            // root 执行，`;`、`$(...)`、反引号等会被当成命令（args 可由扩展桥写入
+            // 速达资源，属可注入面）。
+            for arg in split_args(a) {
+                cmdline.push(' ');
+                cmdline.push_str(&shell_quote(&arg));
+            }
+        }
+    }
+    let script = format!(
+        "do shell script \"{}\" with administrator privileges",
+        escape_for_applescript(&cmdline)
+    );
+    match Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .spawn()
+    {
+        Ok(child) => {
+            reap_child(child);
+            Ok(())
+        }
+        Err(e) => Err(format!("提权启动失败「{}」: {}", path, e)),
+    }
+}
+
 /// 以管理员权限启动（触发 UAC 提权确认）：PowerShell Start-Process -Verb RunAs。
 /// 两条入口：launch_program 撞错误 740（程序清单要求提权）时的自动兜底，
 /// 与 launch_resource_as_admin（速达右键「以管理员身份运行」）的用户显式提权。
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn launch_elevated(path: &str, args: Option<&str>) -> Result<(), String> {
     let has_args = args.map(|a| !a.trim().is_empty()).unwrap_or(false);
     let script = if has_args {
@@ -360,6 +547,8 @@ fn split_args(s: &str) -> Vec<String> {
 
 /// smb:// URL → Windows UNC 路径（纯函数）。非 smb 协议或无主机名返回 None。
 /// 例：`smb://nas/media/docs/` → `\\nas\media\docs`
+/// 仅 Windows 使用（mac/Linux 的 LaunchServices / xdg-open 原生认 smb:）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn smb_url_to_unc(url: &str) -> Option<String> {
     let rest = url.strip_prefix("smb://")?;
     let rest = rest.trim_end_matches('/');
@@ -372,7 +561,9 @@ fn smb_url_to_unc(url: &str) -> Option<String> {
 pub fn open_url(url: &str) -> Result<(), String> {
     // smb://host/share/path → UNC \\host\share\path 交给资源管理器：Windows 不注册 smb:
     // 协议（ShellExecute 报「没有与之关联的应用」），网络共享的原生写法就是 UNC；
+    // mac/Linux 的 LaunchServices / xdg-open 原生认 smb:，照常走 opener；
     // ftp/ftps/sftp 系协议系统有处理器（浏览器/资源管理器），照常走 opener
+    #[cfg(target_os = "windows")]
     if let Some(unc) = smb_url_to_unc(url) {
         return open_path(&unc);
     }
@@ -398,10 +589,37 @@ pub fn open_with_browser(browser_exe: &str, url: &str) -> Result<(), String> {
     }
 }
 
-/// macOS：浏览器是 .app 目录（is_file 不成立），交给 `open -a`——它自带
-/// 「复用已运行实例 + 激活置前」语义（等价 Windows 版 activate_existing 的效果），
-/// 新 URL 由浏览器以新标签页打开。兼容直接传 .app 内部二进制的罕见场景。
-#[cfg(not(target_os = "windows"))]
+/// 用指定浏览器打开 URL（browser_exe 必须存在；URL 仅放行 http/https，由调用方校验）
+///
+/// macOS 上 `browser_exe` 是 `.app` 包路径（或应用名，如 `Safari`），统一走
+/// `open -a <浏览器> <url>`：浏览器已在运行时会开新标签并激活，不会另起实例。
+#[cfg(target_os = "macos")]
+pub fn open_with_browser(browser_exe: &str, url: &str) -> Result<(), String> {
+    let app = browser_exe.trim();
+    if app.is_empty() {
+        return Err("未指定浏览器".to_string());
+    }
+    // 存的是包路径就校验存在性；存的是应用名（Safari 兜底项）交给 LaunchServices 解析
+    if app.contains('/') && !std::path::Path::new(app).exists() {
+        return Err(format!("浏览器不存在: {}", browser_exe));
+    }
+    match Command::new("/usr/bin/open")
+        .args(["-a", app, url])
+        .status()
+    {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!(
+            "启动浏览器失败「{}」: open 退出码 {}",
+            browser_exe,
+            s.code().unwrap_or(-1)
+        )),
+        Err(e) => Err(format!("启动浏览器失败「{}」: {}", browser_exe, e)),
+    }
+}
+
+/// 用指定浏览器打开 URL（browser_exe 必须存在；URL 仅放行 http/https，由调用方校验）
+/// Linux 等其余平台：浏览器是磁盘上的可执行文件（或目录），直接 spawn。
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub fn open_with_browser(browser_exe: &str, url: &str) -> Result<(), String> {
     let path = std::path::Path::new(browser_exe);
     if path.is_dir() {
@@ -445,6 +663,22 @@ pub fn open_with_browser(browser_exe: &str, url: &str) -> Result<(), String> {
 ///
 /// 只有「目标确实是一个可执行文件、且找得到一个像主窗口的可见顶层窗口」才返回 true；
 /// 非 Windows 平台恒返回 false。
+/// macOS：`.app` 包的「激活已运行实例」= `open -a <包>`（LaunchServices 单实例复用）。
+/// 非应用包（普通可执行文件）macOS 没有等价的「找到同名进程并把窗口拉出来」稳定接口，
+/// 返回 false 由调用方照常启动。
+#[cfg(target_os = "macos")]
+pub fn activate_existing(exe_path: &str) -> bool {
+    if !is_app_bundle(exe_path) || !std::path::Path::new(exe_path).exists() {
+        return false;
+    }
+    Command::new("/usr/bin/open")
+        .args(["-a", exe_path])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn activate_existing(exe_path: &str) -> bool {
     if !std::path::Path::new(exe_path).is_file() {
         return false;
@@ -456,6 +690,8 @@ pub fn activate_existing(exe_path: &str) -> bool {
 }
 
 /// 取可执行文件名（按进程名匹配用；输入可以是完整路径）
+/// macOS 的 activate_existing 走 `open -a`（不看进程名），仅单测用到本函数。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn exe_file_name(path: &str) -> Option<String> {
     // 两种分隔符都要认（数据可从 Windows 同步而来，如速达资源）：Path::file_name
     // 只认本平台分隔符，macOS 上会把整串 "C:\…\chrome.exe" 当成文件名，
@@ -500,6 +736,7 @@ fn activate_existing_by_name(exe_name: &str) -> bool {
 /// 停留在隐藏前的最后一帧不再重绘（一片空白）；隐藏态还常并存带标题的大面积辅助窗
 /// （微信 `WxTrayIconMessageWindow`，实测 1440×753 比真主窗还大），打分极易选错。
 /// 隐藏态返回 false 让调用方重启 exe、走应用自带单实例的正规唤起路径（两例均实测通过）。
+#[cfg(target_os = "windows")]
 fn is_focus_candidate(visible: bool, title_len: i32, ex_style: u32, area: i64) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
     visible && title_len > 0 && ex_style & WS_EX_NOACTIVATE == 0 && area > 0
@@ -587,7 +824,7 @@ fn focus_windows_of(pids: &[u32]) -> bool {
     true
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn activate_existing_by_name(_exe_name: &str) -> bool {
     false
 }
@@ -680,29 +917,32 @@ pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
             .map_err(|e| format!("打开文件所在位置失败: {}", e))?;
         return Ok(());
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        // macOS：`open -R` 在 Finder 中定位并选中该项（与 explorer /select 同语义，
-        // 文件与文件夹通用——文件夹会在其父目录中被选中）
-        #[cfg(target_os = "macos")]
-        {
-            if !target.exists() {
-                return Err(format!("路径不存在: {path}"));
-            }
-            let child = Command::new("open")
+        // Finder 的「显示在 Finder 中」：`open -R <路径>` 会打开父目录并选中该项。
+        // 目标已不存在（被删）时退回打开父目录，避免「点了没反应」。
+        let abs = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        if abs.exists() && !abs.is_dir() {
+            let child = Command::new("/usr/bin/open")
                 .arg("-R")
-                .arg(target)
+                .arg(&abs)
                 .spawn()
-                .map_err(|e| format!("打开文件所在位置失败: {}", e))?;
+                .map_err(|e| format!("在 Finder 中显示失败: {e}"))?;
             reap_child(child);
             return Ok(());
         }
+        let dir = if abs.is_dir() {
+            abs.clone()
+        } else {
+            abs.parent().unwrap_or(&abs).to_path_buf()
+        };
+        return opener::open(&dir).map_err(|e| format!("打开所在文件夹失败: {e}"));
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
         // 其余平台无「选中」等价语义：退回打开其所在目录
-        #[cfg(not(target_os = "macos"))]
-        {
-            let dir = if target.is_dir() { target } else { target.parent().unwrap_or(target) };
-            opener::open(dir).map_err(|e| format!("打开所在文件夹失败: {}", e))
-        }
+        let dir = if target.is_dir() { target } else { target.parent().unwrap_or(target) };
+        opener::open(dir).map_err(|e| format!("打开所在文件夹失败: {}", e))
     }
 }
 
@@ -873,6 +1113,7 @@ mod tests {
         assert_eq!(split_shell_aumid("shell:AppsFolder\\"), None);
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn focus_candidate_rejects_hidden_windows() {
         // 2026-09-29 微信 4.1.13「关窗挂托盘」态实测值（同一进程并存的窗口）：

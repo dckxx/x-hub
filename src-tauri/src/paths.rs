@@ -44,7 +44,47 @@ fn bootstrap_file() -> PathBuf {
         .join(BOOTSTRAP_FILE)
 }
 
-/// exe 所在目录
+/// `.app` 包定位：从可执行路径回溯到包本身（`…/Foo.app/Contents/MacOS/Foo` → `…/Foo.app`）。
+///
+/// 三段目录名逐级校验，避免误伤恰好叫 `Contents` 的普通目录；开发态
+/// `target/debug/x-hub` 不在包内，返回 None。供 portable 锚点、自启动、更新器共用。
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_bundle_path(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()? != "MacOS" {
+        return None;
+    }
+    let contents = macos_dir.parent()?;
+    if contents.file_name()? != "Contents" {
+        return None;
+    }
+    let bundle = contents.parent()?;
+    if !bundle
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("app"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    Some(bundle.to_path_buf())
+}
+
+/// exe 所在目录（便携版标志与数据目录的锚点）。
+///
+/// macOS 上可执行文件位于 `.app` 包内时，返回**包所在目录**，让便携版标记与
+/// `data/` 落在 `.app` 同级，而不是塞进包内的 `Contents/MacOS/`（破坏签名且
+/// Finder 中不可见）。Windows 的 exe 目录逻辑保持原样。
+#[cfg(target_os = "macos")]
+fn exe_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    if let Some(bundle) = macos_bundle_path(&exe) {
+        return bundle.parent().map(|p| p.to_path_buf());
+    }
+    exe.parent().map(|p| p.to_path_buf())
+}
+
+/// exe 所在目录（Windows 及其它平台保持原语义）
+#[cfg(not(target_os = "macos"))]
 fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()?
@@ -237,6 +277,29 @@ mod tests {
     #[test]
     fn default_root_is_absolute() {
         assert!(default_data_root().is_absolute());
+    }
+
+    /// macOS：`.app/Contents/MacOS/<bin>` 能定位到包本身，开发态普通路径不误判
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_bundle_path_finds_app_bundle() {
+        assert_eq!(
+            macos_bundle_path(Path::new("/Applications/x-hub.app/Contents/MacOS/x-hub")),
+            Some(PathBuf::from("/Applications/x-hub.app"))
+        );
+        assert_eq!(
+            macos_bundle_path(Path::new("/Users/me/x-hub/target/debug/x-hub")),
+            None
+        );
+        // 缺少 .app 扩展名 / 目录层级不对都不算
+        assert_eq!(
+            macos_bundle_path(Path::new("/Applications/Foo/Contents/MacOS/x-hub")),
+            None
+        );
+        assert_eq!(
+            macos_bundle_path(Path::new("/Applications/x-hub.app/Contents/Resources/x-hub")),
+            None
+        );
     }
 
     #[test]

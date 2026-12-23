@@ -10,6 +10,9 @@ import { Bot, CircleHelp, Database, Info, LayoutGrid, Palette, Puzzle, Settings,
 export const SECTIONS = [
   { id: 'general', label: '常规' },
   { id: 'ball', label: '悬浮球' },
+  // macOS 系统权限（辅助功能 / 屏幕录制）：只在 macOS 上渲染（GeneralPanel 的 section 带 v-if="IS_MAC"），
+  // Windows 的左栏与搜索不能出现这个空分区——消费方用 MAC_ONLY_SECTION_IDS 过滤
+  { id: 'permissions', label: '系统权限' },
   { id: 'assistant', label: '助手' },
   { id: 'ai', label: '面板' },
   { id: 'credit', label: '额度' },
@@ -38,6 +41,9 @@ export const SECTIONS = [
 
 export type SectionId = (typeof SECTIONS)[number]['id']
 
+/** 仅 macOS 存在的分区 id：Windows 不参与到左栏、搜索与跳转（见 SettingsView / GlobalSearch 的过滤） */
+export const MAC_ONLY_SECTION_IDS: ReadonlySet<string> = new Set(['permissions'])
+
 /** 左栏 10 大类 */
 export const GROUPS = [
   { id: 'general', label: '常规', icon: Settings },
@@ -61,6 +67,7 @@ export type GroupId = (typeof GROUPS)[number]['id']
 export const SECTION_GROUP: Record<SectionId, GroupId> = {
   general: 'general',
   ball: 'general',
+  permissions: 'general',
   shortcut: 'general',
   appearance: 'appearance',
   workbench: 'workbench',

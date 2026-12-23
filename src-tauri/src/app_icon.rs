@@ -62,6 +62,7 @@ fn ink_box(w: u32, h: u32, buf: &[u8]) -> Option<(u32, u32, u32, u32)> {
 }
 
 /// 墨迹最长边占画布最长边的比例（无墨迹记 0）：垫图判定与「重提是否更优」共用。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn ink_fill_ratio(w: u32, h: u32, buf: &[u8]) -> f64 {
     match ink_box(w, h, buf) {
         Some((_, _, iw, ih)) => iw.max(ih) as f64 / w.max(h) as f64,
@@ -70,6 +71,7 @@ fn ink_fill_ratio(w: u32, h: u32, buf: &[u8]) -> f64 {
 }
 
 /// 吸附到 ≥ n 的最小档位（n 超出 256 按 256——上游画布守卫已限制到 ≤512）
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn snap_up(n: u32) -> u32 {
     SNAP_SIZES
         .iter()
@@ -81,6 +83,7 @@ fn snap_up(n: u32) -> u32 {
 /// 判定 DIB 是否「小帧居中垫图」并给出重提尺寸：墨迹任一边不足画布一半 → 视为
 /// 垫图，按墨迹最长边吸附档位重提（按帧尺寸请求画布即被字形铺满）。非垫图或
 /// 无墨迹（全透明等，交由既有 opaque 兜底口径）返回 None。纯函数，单测锁定。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn padded_retry_size(w: u32, h: u32, buf: &[u8]) -> Option<i32> {
     let (_, _, iw, ih) = ink_box(w, h, buf)?;
     let m = iw.max(ih);
@@ -261,106 +264,70 @@ pub fn icon_png_padded(path: &std::path::Path) -> bool {
     }
 }
 
+/// macOS：用 `NSWorkspace.iconForFile` 取图标（.app 包 / 文件 / 文件夹通吃），
+/// 再经 `NSBitmapImageRep` 转成 PNG。
+///
+/// 与 Windows 的 Shell COM 链路同目标（进程内、无子进程、要 256+ 的清晰图）：
+/// `.app` 里的 `.icns` 通常带 512×512 帧，`TIFFRepresentation` 会保留最大帧，
+/// 故高分屏下不糊。取不到（路径不存在/无关联图标）返回 None，调用方回退旧缓存
+/// 或名称首字母——图标是锦上添花，绝不因取不到而阻断导入。
 #[cfg(target_os = "macos")]
 pub fn extract_icon_png(path: &str) -> Option<Vec<u8>> {
-    // macOS 上程序以 .app 包存在：图标是 Contents/Resources 里的 .icns（或 png/tiff）。
-    let app = std::path::Path::new(path);
-    if !app.is_dir() || app.extension().and_then(|e| e.to_str()) != Some("app") {
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSWorkspace};
+    use objc2_foundation::{NSDictionary, NSString};
+
+    if path.trim().is_empty() {
         return None;
     }
-    let info = app.join("Contents").join("Info.plist");
-    let resources = app.join("Contents").join("Resources");
-    if !resources.is_dir() {
-        return None;
-    }
-    // 1) 优先按 CFBundleIconFile 精确定位（用 plutil 读 plist，兼容二进制 plist）。
-    //    名称可能带或不带扩展名，补全后先在 Resources 里找 .icns。
-    let icon_name = plutil_string(&info, "CFBundleIconFile");
-    let mut icns = icon_name
-        .map(|name| {
-            let full = if name.ends_with(".icns") { name } else { format!("{name}.icns") };
-            resources.join(full)
-        })
-        .filter(|p| p.is_file());
-    // 2) 兜底：Resources 里扫第一个 .icns（很多应用只有一个）。
-    if icns.is_none() {
-        icns = find_first_icns(&resources);
-    }
-    let icns = icns?;
-    icns_to_png(&icns)
-}
-
-/// macOS 应用图标：.icns → PNG（走系统自带 `sips`，无新 Rust 依赖、跨架构稳定）。
-/// 转换失败返回 None（图标是锦上添花，调用方回退旧缓存或名称首字母）。
-#[cfg(target_os = "macos")]
-static ICON_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[cfg(target_os = "macos")]
-fn icns_to_png(icns: &std::path::Path) -> Option<Vec<u8>> {
-    use std::process::Command;
-    // 同进程并发（扫描/拖入/清扫同时提图标）不能共用同名临时文件：加进程内序号
-    let seq = ICON_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!("xhub-icon-{}-{seq}.png", std::process::id()));
-    let out = Command::new("sips")
-        .arg("-s").arg("format").arg("png")
-        .arg(icns)
-        .arg("--out").arg(&tmp)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&tmp);
-        return None;
-    }
-    let bytes = std::fs::read(&tmp).ok();
-    let _ = std::fs::remove_file(&tmp);
-    bytes
-}
-
-/// 用 `plutil` 读 Info.plist 的字符串键（返回去掉引号/原始值后的值；失败返回 None）。
-#[cfg(target_os = "macos")]
-fn plutil_string(info: &std::path::Path, key: &str) -> Option<String> {
-    use std::process::Command;
-    let out = Command::new("plutil")
-        .arg("-extract").arg(key)
-        .arg("raw")
-        .arg("-o").arg("-")
-        .arg(info)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8(out.stdout).ok()?;
-    let s = s.trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
-}
-
-/// 在 Resources 里找第一个 .icns（简单场景兜底；偏好尺寸大的，现代 app 常带多尺寸）。
-#[cfg(target_os = "macos")]
-fn find_first_icns(resources: &std::path::Path) -> Option<std::path::PathBuf> {
-    let mut best: Option<(u64, std::path::PathBuf)> = None;
-    let entries = std::fs::read_dir(resources).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("icns") {
-            continue;
+    // 调用方是 spawn_blocking 线程（不在主线程 runloop 的 pool 里）：自己包一层
+    // autoreleasepool，否则每次提取的 NSImage/TIFF/PNG NSData 会滞留到线程结束。
+    objc2::rc::autoreleasepool(|_| {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let image = workspace.iconForFile(&NSString::from_str(path));
+        // NSImage → TIFF（保留最大位图表示）→ NSBitmapImageRep → PNG
+        let tiff = image.TIFFRepresentation()?;
+        let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+        let props =
+            NSDictionary::<objc2_app_kit::NSBitmapImageRepPropertyKey, objc2::runtime::AnyObject>::new();
+        let png = unsafe {
+            rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
+        }?;
+        let bytes = png.to_vec();
+        if bytes.is_empty() {
+            None
+        } else {
+            Some(bytes)
         }
-        let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-        if best.as_ref().map_or(true, |(s, _)| size > *s) {
-            best = Some((size, p));
-        }
-    }
-    best.map(|(_, p)| p)
+    })
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+/// macOS：解析「看起来像快捷方式」的路径到真实目标。
+///
+/// macOS 没有 Windows 的 `.lnk`：等价物是**符号链接**与 Finder 别名（`.alias`）。
+/// 符号链接直接 canonicalize；`.app` 包本身就是启动目标，原样返回；其余情况返回
+/// 原路径（存在性由调用方先查）。别名文件的完整解析需要 NSURL bookmark 支持，
+/// 这里不处理——Finder 拖进来的别名会落到「不支持」分支，由前端提示手动选择。
+#[cfg(target_os = "macos")]
+pub fn resolve_lnk_target(lnk_path: &str) -> Result<String, String> {
+    let path = std::path::Path::new(lnk_path);
+    if !path.exists() {
+        return Err(format!("路径不存在: {lnk_path}"));
+    }
+    match std::fs::canonicalize(path) {
+        Ok(real) => Ok(real.to_string_lossy().into_owned()),
+        // canonicalize 失败（权限/父目录已被移走）时保留原路径，让上层按原值处理
+        Err(_) => Ok(lnk_path.to_string()),
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub fn extract_icon_png(_path: &str) -> Option<Vec<u8>> {
     None
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub fn resolve_lnk_target(_lnk_path: &str) -> Result<String, String> {
-    Err("仅支持 Windows".into())
+    Err("当前平台不支持快捷方式解析".into())
 }
 
 /// 32bpp DIB 是「预乘 alpha」的 **BGRA** 字节序（Shell 图标位图一贯如此），PNG 要

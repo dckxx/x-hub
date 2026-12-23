@@ -150,6 +150,8 @@ fn initial_center(app: &AppHandle, width: f64, height: f64) -> Option<(i32, i32)
 /// 建窗（先隐藏，唤起/收起由 show_window/hide_window 做显隐；首次唤起时按需调用）
 fn build(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let cfg = config::load();
+    // 只有 Windows 分支会重新赋值（shadow(false)），macOS 上会报 unused_mut
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut builder =
         // 轻量入口 chat.html（P2 续，2026-10-31）：只挂 ChatWindow，
         // 不加载完整 SPA（本窗首次唤起时创建，见 src/light/chat.ts）

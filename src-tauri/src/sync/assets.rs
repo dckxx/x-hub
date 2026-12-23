@@ -432,9 +432,10 @@ mod tests {
         let mut remote = std::collections::HashMap::new();
         remote.insert("eeee5555ffff6666.png".to_string(), 1i64);
 
-        // 真把文件写进 images 目录（测试用数据根）
+        // 真把文件写进 images 目录（测试用数据根）；目录不可写（CI/沙箱）时按
+        // 「文件确实缺失」分支断言，不让测试因环境权限直接 panic
         let dir = images_dir();
-        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("eeee5555ffff6666.png");
         let created = std::fs::write(&path, b"fake-png").is_ok();
         let missing = collect_missing_assets(&conn, &remote).unwrap();

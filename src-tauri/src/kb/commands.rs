@@ -642,6 +642,24 @@ pub fn kb_delete_document(app: tauri::AppHandle, state: State<'_, DbState>, id: 
     Ok(())
 }
 
+/// 「在文件夹中显示」：打开数据根 kb/files 下这份资料的原文副本（file / url / note 都有副本）。
+#[tauri::command]
+pub fn kb_reveal_document(state: State<'_, DbState>, id: i64) -> Result<(), String> {
+    let conn = state.0.lock().map_err(err_str)?;
+    let doc = repo::get_document(&conn, id).map_err(err_str)?.ok_or_else(|| "资料不存在".to_string())?;
+    if doc.file_path.trim().is_empty() {
+        return Err("这份资料没有保存的原文件副本".into());
+    }
+    if !doc.file_path.starts_with("kb/files/") || doc.file_path.contains("..") {
+        return Err("原文件路径不合法".into());
+    }
+    let path = crate::paths::data_root().join(&doc.file_path);
+    if !path.exists() {
+        return Err("原文件副本不存在（可能已被清理）".into());
+    }
+    crate::process::reveal_in_explorer(&path.to_string_lossy()).map_err(|e| format!("打开原文件位置失败：{e}"))
+}
+
 #[tauri::command]
 pub fn kb_resolve_chunks(state: State<'_, DbState>, ids: Vec<i64>) -> Result<Vec<KbResolvedChunk>, String> {
     if ids.is_empty() {

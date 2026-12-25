@@ -415,6 +415,15 @@ function goBackToLibrary() {
   void refreshDocs()
 }
 
+async function revealDocument() {
+  const d = detail.value?.document
+  if (!d) return
+  try {
+    await tauriApi.kbRevealDocument(d.id)
+  } catch (e) {
+    showToast(String(e))
+  }
+}
 async function toggleFavoriteDetail() {
   const d = detail.value?.document
   if (!d) return
@@ -1069,6 +1078,9 @@ defineExpose({
                 <dt>向量</dt><dd>{{ vectorStateLabel(detail.document.vectorState) }}<template v-if="detail.document.vectorError">：{{ detail.document.vectorError }}</template></dd>
                 <dt>上下文</dt><dd>{{ contextStateLabel(detail.document.contextState) }}<template v-if="detail.document.contextError">：{{ detail.document.contextError }}</template></dd>
               </dl>
+              <button type="button" class="kb-btn ghost kb-reveal-btn" title="在系统文件管理器中显示原文件副本（数据根 kb/files）" @click="revealDocument">
+                在文件夹中显示
+              </button>
             </div>
             <div class="kb-side-card kb-ask-card">
               <div class="kb-side-h"><Sparkles :size="13" />问这份资料</div>
@@ -1401,6 +1413,7 @@ defineExpose({
 .kb-kv { display: grid; grid-template-columns: 48px minmax(0, 1fr); gap: 7px 8px; margin: 0; font-size: 11.5px; line-height: 1.5; }
 .kb-kv dt { color: var(--text-3); margin: 0; }
 .kb-kv dd { color: var(--text-2); margin: 0; overflow-wrap: anywhere; }
+.kb-reveal-btn { margin-top: 10px; width: 100%; height: 31px; font-size: 12px; }
 .kb-ask-card { border: 1px solid var(--brand-glow); background: color-mix(in srgb, var(--bg-card) 88%, var(--brand-50)); }
 .kb-ask-tip { margin: 0 0 10px; font-size: 12px; line-height: 1.65; color: var(--text-3); }
 .kb-ask-btn { width: 100%; }

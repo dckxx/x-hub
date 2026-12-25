@@ -1659,6 +1659,7 @@ pub fn run() {
             crate::kb::commands::kb_retry_document,
             crate::kb::commands::kb_reindex_document,
             crate::kb::commands::kb_delete_document,
+            crate::kb::commands::kb_reveal_document,
             crate::kb::commands::kb_resolve_chunks,
             crate::kb::commands::embedding_settings_get,
             crate::kb::commands::embedding_test,

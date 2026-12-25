@@ -2505,6 +2505,8 @@ export const tauriApi = {
   kbRetryDocument: (id: number) => invoke<void>('kb_retry_document', { id }),
   kbReindexDocument: (id: number) => invoke<void>('kb_reindex_document', { id }),
   kbDeleteDocument: (id: number) => invoke<void>('kb_delete_document', { id }),
+  /** 在系统文件管理器中显示这份资料的原文件副本（kb/files 下） */
+  kbRevealDocument: (id: number) => invoke<void>('kb_reveal_document', { id }),
   kbResolveChunks: (ids: number[]) => invoke<KbResolvedChunk[]>('kb_resolve_chunks', { ids }),
   embeddingSettingsGet: () => invoke<EmbeddingSettingsView>('embedding_settings_get'),
   embeddingTest: (cfg: EmbeddingInput) =>

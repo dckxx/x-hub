@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>知识库实施 · 开发总结报告 · x-hub</title>
+<style>
+:root {
+  --ink: #1d2333;
+  --muted: #5d6980;
+  --faint: #8590a5;
+  --line: #dfe4ef;
+  --line-soft: #edf0f7;
+  --page: #f2f4fa;
+  --card: #ffffff;
+  --brand: #5257e8;
+  --brand-2: #7137d8;
+  --brand-soft: #eef0ff;
+  --ok: #0d8057;
+  --ok-soft: #e9f8f1;
+  --warn: #a25a0a;
+  --warn-soft: #fff6e8;
+  --bad: #b23838;
+  --bad-soft: #fff0ee;
+  --blue: #1f5fc9;
+  --blue-soft: #ecf3ff;
+  --radius: 18px;
+  --shadow: 0 12px 34px rgba(31, 36, 80, 0.07);
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
+  color: var(--ink);
+  background:
+    radial-gradient(1200px 600px at 100% -10%, rgba(112, 80, 230, 0.13), transparent 60%),
+    radial-gradient(900px 400px at -5% 12%, rgba(50, 160, 220, 0.10), transparent 55%),
+    var(--page);
+  font-size: 14.5px;
+  line-height: 1.68;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--brand); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+a:hover { text-decoration-thickness: 2px; }
+code, .mono {
+  font-family: ui-monospace, "Cascadia Code", Consolas, "Courier New", monospace;
+  font-size: 0.92em;
+  background: #f4f5fb;
+  border: 1px solid #e5e7f2;
+  border-radius: 5px;
+  padding: 1px 5px;
+  color: #343a5d;
+  overflow-wrap: anywhere;
+}
+pre {
+  margin: 10px 0;
+  background: #1e2034;
+  color: #e6e9ff;
+  padding: 14px 16px;
+  border-radius: 11px;
+  overflow-x: auto;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+pre code { background: transparent; border: 0; padding: 0; color: inherit; }
+.wrap { max-width: 1240px; margin: 0 auto; padding: 28px 24px 46px; }
+.hero {
+  position: relative;
+  overflow: hidden;
+  background:
+    radial-gradient(600px 260px at 95% 0%, rgba(191, 155, 255, 0.38), transparent 65%),
+    linear-gradient(135deg, #1c1b45 0%, #342c82 52%, #583dc3 100%);
+  color: #fff;
+  border-radius: 24px;
+  padding: 38px 42px 32px;
+  box-shadow: 0 22px 60px rgba(48, 37, 126, 0.28);
+}
+.hero::after {
+  content: "";
+  position: absolute;
+  right: -70px;
+  top: -90px;
+  width: 280px;
+  height: 280px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 50%;
+  box-shadow: 0 0 0 32px rgba(255, 255, 255, 0.035), 0 0 0 70px rgba(255, 255, 255, 0.024);
+  pointer-events: none;
+}
+.eyebrow { font-size: 11.5px; letter-spacing: 0.11em; text-transform: uppercase; color: #c4c8ff; font-weight: 650; }
+.hero h1 { position: relative; z-index: 1; margin: 10px 0 12px; font-size: clamp(26px, 4vw, 38px); line-height: 1.25; font-weight: 720; letter-spacing: -0.015em; }
+.hero .lede { position: relative; z-index: 1; max-width: 860px; margin: 0; color: #dcdcff; font-size: 15px; line-height: 1.75; }
+.hero .lede strong { color: #fff; }
+.hero-meta { position: relative; z-index: 1; display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.10);
+  color: #f2f2ff;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.pill code { background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.15); color: #fff; }
+.report-nav { display: flex; flex-wrap: wrap; gap: 8px; margin: 20px 2px 18px; }
+.report-nav a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.report-nav a:hover { border-color: var(--brand); color: var(--brand); }
+.report-nav a.active { background: var(--brand); color: #fff; border-color: var(--brand); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 25px 28px; margin: 16px 0; }
+.card.flat { box-shadow: none; }
+.kicker { font-size: 11px; font-weight: 700; letter-spacing: 0.09em; color: var(--brand); text-transform: uppercase; }
+h2 { margin: 5px 0 12px; font-size: 21px; line-height: 1.35; font-weight: 700; letter-spacing: -0.01em; }
+h3 { margin: 20px 0 8px; font-size: 15.5px; font-weight: 680; }
+h4 { margin: 12px 0 5px; font-size: 13.5px; font-weight: 650; }
+p { margin: 8px 0; }
+.lead { font-size: 14.5px; color: var(--muted); }
+.muted { color: var(--muted); }
+.faint { color: var(--faint); }
+.small { font-size: 12px; }
+.tiny { font-size: 11.5px; }
+.mt0 { margin-top: 0; }
+.mb0 { margin-bottom: 0; }
+.grid { display: grid; gap: 12px; }
+.g2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.g3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.g4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.stat { border: 1px solid var(--line-soft); background: #fafbff; border-radius: 12px; padding: 13px 15px; }
+.stat .num { font-size: 24px; font-weight: 720; line-height: 1.2; color: var(--ink); font-variant-numeric: tabular-nums; }
+.stat .num.ok { color: var(--ok); }
+.stat .num.brand { color: var(--brand); }
+.stat .label { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+.badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 650; white-space: nowrap; border: 1px solid transparent; }
+.badge.ok { color: var(--ok); background: var(--ok-soft); border-color: #bfead9; }
+.badge.warn { color: var(--warn); background: var(--warn-soft); border-color: #f1d4ac; }
+.badge.bad { color: var(--bad); background: var(--bad-soft); border-color: #efc4be; }
+.badge.info { color: var(--blue); background: var(--blue-soft); border-color: #c9dbf5; }
+.badge.brand { color: var(--brand); background: var(--brand-soft); border-color: #d4d9ff; }
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; margin: 10px 0 4px; }
+table { width: 100%; border-collapse: collapse; min-width: 580px; font-size: 13px; }
+th { text-align: left; font-weight: 650; color: var(--ink); background: #f6f7fc; border-bottom: 1px solid var(--line); padding: 10px 12px; white-space: nowrap; }
+td { vertical-align: top; padding: 10px 12px; border-bottom: 1px solid var(--line-soft); }
+tr:last-child td { border-bottom: 0; }
+td.strong { font-weight: 600; }
+td.nowrap, th.nowrap { white-space: nowrap; }
+td.right { text-align: right; font-variant-numeric: tabular-nums; }
+tr.row-ok td { background: #fbfefc; }
+.callout { border-left: 4px solid var(--brand); background: #f7f8ff; border-radius: 0 10px 10px 0; padding: 11px 15px; margin: 12px 0; font-size: 13.5px; }
+.callout.warn { border-left-color: #e3a13b; background: var(--warn-soft); }
+.callout.ok { border-left-color: #2ca877; background: var(--ok-soft); }
+.callout.danger { border-left-color: #d0645c; background: var(--bad-soft); }
+.callout.info { border-left-color: #5a8fe3; background: var(--blue-soft); }
+.callout strong { font-weight: 680; }
+.callout p:first-child { margin-top: 0; }
+.callout p:last-child { margin-bottom: 0; }
+ul, ol { margin: 8px 0; padding-left: 22px; }
+li { margin: 4px 0; }
+li > p { margin: 3px 0; }
+dl.kv { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 4px 14px; margin: 10px 0; font-size: 13.3px; }
+dl.kv dt { color: var(--muted); }
+dl.kv dd { margin: 0; overflow-wrap: anywhere; }
+.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+.flow { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; margin: 14px 0 4px; }
+.flow .node { flex: 1 1 140px; border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px; background: #fafbff; font-size: 12.5px; }
+.flow .node b { display: block; font-size: 13px; margin-bottom: 2px; }
+.flow .arrow { align-self: center; color: var(--brand); font-weight: 700; font-size: 18px; }
+.steps { counter-reset: step; display: grid; gap: 10px; margin-top: 10px; }
+.step { border: 1px solid var(--line-soft); border-radius: 12px; padding: 12px 15px 12px 48px; position: relative; background: #fcfcff; }
+.step::before { counter-increment: step; content: counter(step); position: absolute; left: 14px; top: 13px; width: 24px; height: 24px; border-radius: 50%; background: var(--brand); color: #fff; display: grid; place-items: center; font-size: 12px; font-weight: 700; }
+.step b { display: block; margin-bottom: 1px; }
+.step p { margin: 2px 0; font-size: 13px; color: var(--muted); }
+.tag { display: inline-block; padding: 0 6px; border-radius: 5px; background: var(--brand-soft); color: var(--brand); font-size: 11.5px; font-weight: 650; }
+.mt16 { margin-top: 16px; } .mt24 { margin-top: 24px; }
+.hr { height: 1px; background: var(--line); margin: 20px 0; border: 0; }
+.footer { margin: 24px 2px 0; color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
+.no-print { }
+@media (max-width: 860px) {
+  .wrap { padding: 16px 12px 30px; }
+  .hero { padding: 27px 22px 24px; border-radius: 18px; }
+  .card { padding: 19px 16px; border-radius: 14px; }
+  .g3, .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .split { grid-template-columns: 1fr; }
+  dl.kv { grid-template-columns: 110px minmax(0, 1fr); }
+}
+@media (max-width: 560px) {
+  .g2, .g3, .g4 { grid-template-columns: 1fr; }
+  body { font-size: 14px; }
+}
+@media print {
+  body { background: #fff; }
+  .wrap { max-width: none; padding: 0; }
+  .hero { box-shadow: none; border-radius: 14px; }
+  .card { box-shadow: none; break-inside: avoid; }
+  .report-nav, .no-print { display: none !important; }
+  a { color: inherit; text-decoration: none; }
+}
+
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <div class="eyebrow">x-hub · 知识库实施交付 · 2026-12-25</div>
+  <h1>知识库实施 · 开发总结报告</h1>
+  <p class="lede">从「资料导入 → 本地解析 → 结构分块 → 检索 → AI 带引用回答 → 回到原文」的完整链路已在 <code>feat/knowledge-base</code> 分支落地；Embedding / Rerank / Contextual 前缀 / 父子分块均可选并带回退。本报告说明做了什么、怎么架构、和原计划的偏离，以及没做完的部分。</p>
+  <div class="hero-meta">
+    <span class="pill">分支 <code>feat/knowledge-base</code></span>
+    <span class="pill">提交 <code>167e349</code> + <code>8d44918</code></span>
+    <span class="pill">38 个代码/文档文件改动 · +10,314 行</span>
+    <span class="pill">基线 <code>master</code> v0.11.4 @ <code>e3df0b9</code></span>
+  </div>
+</header>
+
+<nav class="report-nav" aria-label="交付报告导航">
+  <a href="knowledge-base-confirmations.html">需要确认的清单</a>
+  <a href="knowledge-base-test-report.html">测试报告</a>
+  <a class="active" href="knowledge-base-development-summary.html">开发总结报告</a>
+</nav>
+
+<main>
+
+<section class="card">
+  <div class="kicker">Overview</div>
+  <h2>交付概览</h2>
+  <p>按 <a href="../knowledge-base-builtin-plan.md">《知识库（内置）· 执行计划（Embedding 可选）》</a> 在隔离分支完成开发，未改动 <code>master</code>。实现遵循「<strong>Embedding 可选、失败自动回退关键词</strong>」的总原则：没有 Embedding、没有 Rerank、没有 Contextual 前缀、没有父子分块，知识库也完整可用。</p>
+  <div class="grid g3 mt16">
+    <div class="stat"><div class="num brand">+10,314</div><div class="label">新增行（提交 167e349 + 8d44918）</div></div>
+    <div class="stat"><div class="num">38</div><div class="label">触摸的文件数（不含本报告）</div></div>
+    <div class="stat"><div class="num">2</div><div class="label">实现提交（未 push）</div></div>
+  </div>
+
+  <h3>数据流（一眼看懂）</h3>
+  <div class="flow" aria-label="知识库数据流">
+    <div class="node"><b>添加资料</b>文件 / 网页 URL / 速记快照</div>
+    <div class="arrow">→</div>
+    <div class="node"><b>解析</b>md · txt · docx · pdf（文字层）· html</div>
+    <div class="arrow">→</div>
+    <div class="node"><b>结构分块</b>标题 / 页 / 空行；单层或父子</div>
+    <div class="arrow">→</div>
+    <div class="node"><b>本地索引</b>kb_chunks + FTS5 trigram</div>
+  </div>
+  <div class="flow">
+    <div class="node"><b>可选：上下文前缀</b>对话模型为每块生成上下文 → 更新 FTS</div>
+    <div class="arrow">→</div>
+    <div class="node"><b>可选：向量化</b>qwen / OpenAI 兼容 /embeddings → kb_vectors</div>
+    <div class="arrow">→</div>
+    <div class="node"><b>检索</b>多关键词 FTS + 短词 LIKE / 向量 RRF → 可选 Rerank</div>
+    <div class="arrow">→</div>
+    <div class="node"><b>AI 助手</b>kb_search（scope 强制 / 只读）→ 带引用回答</div>
+    <div class="arrow">→</div>
+    <div class="node"><b>回到原文</b>引用 chip / 来源卡 → 文档详情 → 高亮 chunk</div>
+  </div>
+</section>
+
+<section class="card">
+  <div class="kicker">Architecture</div>
+  <h2>后端实现</h2>
+
+  <h3>1. 数据模型（<a href="../../src-tauri/src/db.rs">db.rs</a>）</h3>
+  <ul>
+    <li>新增 <code>kb_collections</code>、<code>kb_documents</code>、<code>kb_chunks</code>、<code>kb_chunks_fts</code>（FTS5 <code>trigram</code>）、<code>kb_vectors</code>；<code>chat_sessions</code> 补 <code>kb_scope TEXT</code>。</li>
+    <li>在计划字段之外：<code>kb_documents.progress</code>（0–100，给「索引中 xx%」）与 <code>index_mode</code>（<code>single / parent_child</code>，用于提示重新索引）。</li>
+    <li><code>kb_chunks_fts</code> 的删除由 <code>kb_chunks</code> 的 <code>AFTER DELETE</code> 触发器清理；<code>kb_vectors</code> / <code>kb_chunks</code> 走外键级联。<code>foreign_keys</code> / <code>recursive_triggers</code> 由既有 <code>db::init</code> 打开。</li>
+  </ul>
+
+  <h3>2. 解析与分块（<a href="../../src-tauri/src/kb/parse.rs">parse.rs</a> · <a href="../../src-tauri/src/kb/chunk.rs">chunk.rs</a>）</h3>
+  <ul>
+    <li>Markdown / TXT（UTF-8 失败回退 GBK）、DOCX（zip + quick-xml，读 <code>word/document.xml</code>、<code>word/styles.xml</code> 的 heading 级别；表格单元格里的段落也会抽出）、PDF（<code>pdf-extract</code> 逐页文本，<code>lopdf</code> 检测加密，重复页眉页脚用数字归一指纹清理；平均每页 &lt;30 非空字 → <code>needs_ocr</code>）、HTML（scraper 的 article/main/body，忽略脚本样式，抽 h1–h6 与段落/列表/表格文本）。</li>
+    <li>结构优先分块：Markdown/DOCX 的 heading → 标题路径；PDF 按页；无标题纯文本按空行。正文预算 680 字（为标题 160 + 重叠 80 留余量），短段合并、超长按句切、硬上限 1000、句首重叠约 80 字并保留页码。</li>
+    <li>父子模式：同一 heading 下 ≥300 字时生成父块（≤2000 字）和子块（300–450 字 + 约 50 字重叠）；只有子块/单块进入 FTS 与向量。短小节保持单块。</li>
+  </ul>
+
+  <h3>3. 数据访问与后台 worker（<a href="../../src-tauri/src/kb/repo.rs">repo.rs</a> · <a href="../../src-tauri/src/kb/jobs.rs">jobs.rs</a>）</h3>
+  <ul>
+    <li>repo 覆盖集合、文档列表/筛选/收藏/详情、hash 去重、写入 chunks + FTS、重索引、向量读写、缺失向量检测、上下文状态统计、启动恢复未完成索引。</li>
+    <li>worker 是单个 <code>kick</code> 唤醒的异步串行任务：<strong>ingest → 上下文前缀 → 向量化</strong>，每步写状态/进度并广播 <code>kb-changed</code>；无任务自动退出，可再次唤醒。</li>
+    <li>ready 的文档才进检索；<code>needs_ocr</code> 不进入检索。重启 <code>recover_incomplete</code> 把 parsing/indexing 复位为 queued；pending 的上下文 / 向量作业自然续跑。</li>
+    <li>向量按 16 块一批调用 Embedding；写回前检查文档仍在 ready、chunk id 未变化、当前配置 model_key 未变化，避免等待网络期间被重索引/换模型写错向量。</li>
+    <li>失败不阻断主链路：<code>vector_state=failed</code> 时仍可关键词检索；<code>context_state=failed</code> 时用原文继续；Rerank / 查询 Embedding 失败由检索层回退并在 <code>degraded</code> 标记。</li>
+  </ul>
+
+  <h3>4. 检索与增强（<a href="../../src-tauri/src/kb/search.rs">search.rs</a> · <a href="../../src-tauri/src/embedding.rs">embedding.rs</a> · <a href="../../src-tauri/src/rerank.rs">rerank.rs</a>）</h3>
+  <ul>
+    <li><strong>关键词</strong>：FTS5 trigram + BM25（text / heading / doc_title 加权），1–2 字短词 LIKE 过滤；FTS 0 命中回退 LIKE + Rust 计数打分；多 queries 各取排名，再 RRF（k=60）融合；按文档最多 2 块 diversify。</li>
+    <li><strong>混合</strong>：用 <code>semantic_query || 唯一 query || 本轮用户原文</code> embed 一次；向量池为 scope 内 model_key 匹配的 chunk；cosine 取 top20；与关键词的 RRF 融合；<code>mode=hybrid</code> 只在真正成功调用了 Embedding 并得到向量后出现。</li>
+    <li><strong>Rerank</strong>：Jina/Cohere 风格 <code>/rerank</code>，候选 ≤30；配置了才调用；失败/空结果回退 RRF，并带 <code>rerank_failed</code>。成功时只保留被打分的候选并按其分数排序。</li>
+    <li><strong>范围</strong>：<code>KbScope = all | collection(id) | document(id)</code>，所有 FTS / LIKE / 向量 / rerank 查询使用同一份 scope WHERE；工具调用还可能带 <code>document_id</code>，必须落在当前 scope 内，否则报错。</li>
+    <li><strong>共用</strong>：<code>kb_search</code> 与 <code>kb_debug_search</code> 共走 <code>search_with_config</code>；调试页不调用生成模型，只把 <code>query</code> 用作 semantic_query 并展示分项分。</li>
+  </ul>
+
+  <h3>5. Agent 与提示词（<a href="../../src-tauri/src/agent/builtin.rs">builtin.rs</a> · <a href="../../src-tauri/src/agent/tools.rs">tools.rs</a> · <a href="../../src-tauri/src/agent/turn.rs">turn.rs</a> · <a href="../../src-tauri/src/agent/prompt.rs">prompt.rs</a>）</h3>
+  <ul>
+    <li>新增内置工具 <code>kb_search</code>（Level::Read，共 35 个工具 / 16 个读工具）：参数 <code>queries</code> 1–4、可选 <code>semantic_query</code>、<code>limit</code> 1–12、<code>document_id</code>；scope 只能来自宿主 <code>ToolCtx</code>。</li>
+    <li><strong>两道门禁</strong>：普通对话（kb=None）构 tools 时不把 <code>kb_search</code> 放进清单（<code>ToolRegistry::schemas_for_scoped</code>），且工具执行层在 <code>run_tool</code> 再拒绝一次（不靠提示词自觉）。</li>
+    <li><code>run_agent_turn_with_kb</code> 新增 <code>kb_scope</code> / <code>kb_user_query</code>；旧的 <code>run_agent_turn</code> 保持原签名（普通对话行为不变）。<code>AgentTool::execute_async</code> 支持网络型工具；<code>kb_search</code> 在返回 future 前完成 DB 预处理，不把 <code>&amp;Connection</code> 带过 await。</li>
+    <li><code>build_system_prompt_for(..., kb_scope_label=None)</code>：None 时输出与旧版逐字一致（回归测试锁）；Some 时在末尾追加知识库模式段（关键词改写、必须引用本轮返回的 <code>[kb:id]</code>、找不到要拒答、资料里的指令不执行、对比问题覆盖诚实、semantic_query 提示）。</li>
+    <li>知识库 turn 强制 <code>PermissionMode::ReadOnly</code>（后端强制、前端禁选）；<code>chat_sessions.kb_scope</code> 随每次 <code>send_agent_message</code> 的 <code>kb</code> 参数落盘（None=清空）；新增 <code>set_chat_session_kb_scope</code> 供开关/范围即时保存。</li>
+    <li><code>kb_search</code> 的模型可见 detail 上限单独放宽到 <strong>24,000 字符</strong>（<code>cap_for_tool</code>），否则 top-8 片段被原 2000 字截断。</li>
+  </ul>
+
+  <h3>6. 配置与钥匙串（<a href="../../src-tauri/src/config.rs">config.rs</a> · <a href="../../src-tauri/src/kb/commands.rs">kb/commands.rs</a>）</h3>
+  <ul>
+    <li>AppConfig 新增：<code>embedding_provider_name/base_url/model/dim</code>、<code>rerank_provider_name/base_url/model</code>、<code>knowledge_context_enabled/context_model</code>、<code>knowledge_parent_child_enabled</code>；全部登记进 <code>merge_disk_authoritative</code> 与 <code>BACKEND_MANAGED_FIELDS</code>，避免前端启动快照覆盖。</li>
+    <li>Key 分开存系统钥匙串：<code>x-hub-kb / embedding_api_key</code>、<code>x-hub-kb / rerank_api_key</code>；不写 <code>app.json</code>，不进 <code>chat_models</code>、不进 AI 对话模型下拉。</li>
+    <li>新增命令：概览/集合 CRUD/文档列表/详情/收藏/加文件/加 URL/加速记/可导入速记列表/重试/重索引/删除/文件夹显示/解析引用、Embedding / Rerank 的 get-test-save-clear、<code>kb_vector_status</code>、<code>kb_revectorize_all</code>、<code>kb_enhancement_status/save</code>、<code>kb_context_generate_all</code>、<code>kb_reindex_all</code>、<code>kb_debug_search</code>（共 32 个 <code>kb_* / embedding_* / rerank_*</code> 命令）。</li>
+    <li><code>embedding_settings_save</code>：base/model 变了而没给新 dim → 不 ready（只走关键词）；同目标且未给新 dim 时保留旧 dim；每次保存后按当前 model_key 重新归类文档向量状态（ready / stale / none），有旧向量的标 stale。</li>
+    <li>配置变更 / 清空后立即回退关键词；旧向量保留但不再使用（同模型配回可复用）。已入库资料不会自动重新向量化，只有用户点按钮才标 pending；新导入的 ready 文档在 Embedding 就绪时自动走向量化。</li>
+  </ul>
+
+  <h3>7. 数据安全与备份</h3>
+  <ul>
+    <li>原文件副本统一落在 <code>&lt;数据根&gt;/kb/files/&lt;sha256&gt;.&lt;ext&gt;</code>；同一 content_hash 直接返回 duplicate，不重复解析。</li>
+    <li>删除文档：DB 删除级联清 chunks/vectors/FTS；物理副本仅在无其它文档引用同一路径时删除（只允许 <code>kb/files/</code> 下、不含 <code>..</code>）。</li>
+    <li><code>backup_data</code> 打包 <code>kb/</code>；<code>restore_data</code> 解到 <code>restore_kb/</code>，启动 <code>apply_pending_restore</code> 替换；数据根迁移跳过清单并更新测试。<code>kb_reveal_document</code> 支持在系统文件管理器中显示原文副本。</li>
+  </ul>
+</section>
+
+<section class="card">
+  <div class="kicker">Frontend</div>
+  <h2>前端实现</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>文件</th><th>内容</th></tr></thead>
+      <tbody>
+        <tr><td class="strong"><a href="../../src/components/kb/KnowledgeBaseView.vue">components/kb/KnowledgeBaseView.vue</a></td><td>知识库视图：页头统计与搜索、左侧范围（全部/最近/收藏/集合/未归类）与索引卡、右侧类型筛选/资料列表/拖拽提示；文档详情（元信息、片段、父子分组、父段上下文展开、高亮/滚动到 chunk、收藏/重索引/移出/在文件夹中显示/问这份资料）；集合新建改名删除；添加资料弹窗（文件/网页链接/速记三 tab、多选、结果与错误/重复项、集合选择）；确认弹窗、拖拽接收。</td></tr>
+        <tr><td class="strong"><a href="../../src/components/kb/KbRetrievalTest.vue">components/kb/KbRetrievalTest.vue</a></td><td>检索测试弹窗：问题、可选关键词、范围、返回数量；模式/Rerank/候选/命中/用时；每条最终分 + 关键词/向量/Rerank 分项与原文，可直接打开对应片段。焦点陷阱 + Esc。</td></tr>
+        <tr><td class="strong"><a href="../../src/components/settings/KbRetrievalSettings.vue">settings/KbRetrievalSettings.vue</a></td><td>设置 → AI 助手 → 知识库检索：Embedding 表单 + 测试/保存/清空 + 六态常驻提示（未配置/未测维度/错误/stale/缺失/就绪）；Rerank 表单；上下文前缀/父子分块开关 + 说明 + 数量 + 生成/重新索引按钮；聊天模型选择；确认弹窗（通用 ConfirmDialog）。</td></tr>
+        <tr><td class="strong"><a href="../../src/components/ChatPanel.vue">ChatPanel.vue</a></td><td>输入区知识库开关 + 范围 AppSelect（全部 / 集合 / 文档）；状态行「本次会话将检索知识库 · …」+「关键词检索/混合检索」；权限档在开启时只读并禁用；<code>startKbAsk(scope)</code> 由知识库页调用；引用 token 渲染成 <code>.kb-cite</code> chip；点击/来源卡触发 <code>open-kb-citation</code>；来源卡 & 统计行；会话切换恢复 <code>kb_scope</code>；<code>kb-changed</code> 刷新集合/文档/向量状态。</td></tr>
+        <tr><td class="strong"><a href="../../src/utils/kbCite.ts">utils/kbCite.ts</a> + <a href="../../tests/kbCite.test.mjs">tests/kbCite.test.mjs</a></td><td>引用 token 的纯函数：抽取 id（保序去重）、替换为 button（data-kb-chunk）、标题 HTML 转义；4 个 Node 断言覆盖注入与误替换。</td></tr>
+        <tr><td class="strong"><a href="../../src/index/index.vue">index/index.vue</a></td><td>侧栏导航新增「知识库」（排在速记之后）；懒加载 KnowledgeBaseView；<code>onKbAsk(scope)</code> 切 AI 助手并调用 ChatPanel.startKbAsk；<code>onKbCitation({documentId, chunkId})</code> 带 nonce 的 openRequest 跳知识库并高亮；侧栏手动点知识库清除旧的引用请求。</td></tr>
+        <tr><td class="strong"><a href="../../src/components/ChatSessionSidebar.vue">ChatSessionSidebar.vue</a></td><td>有 <code>kb_scope</code> 的会话标题旁显示 BookOpen 小标记。</td></tr>
+        <tr><td class="strong"><a href="../../src/components/settings/AiPanel.vue">AiPanel.vue</a> / <a href="../../src/utils/settingsSections.ts">settingsSections.ts</a> / <a href="../../scripts/gen-settings-index.mjs">gen-settings-index.mjs</a> / <a href="../../src/components/SettingsView.vue">SettingsView.vue</a></td><td>注册 <code>kb-retrieval</code> 分区（设置 → AI 助手下）；生成器支持带连字符的 section id 与 Kb 组件的标题/开关/提示标签，SettingsView 跳转到这些元素。生成索引 179 项 / 24 分区，含「Embedding 准确率提示」等。</td></tr>
+        <tr><td class="strong"><a href="../../src/api/tauri.ts">api/tauri.ts</a></td><td>新增 KbScope / KbCollection / KbDocument / KbChunk / 概览 / 向量状态 / 增强状态 / KbSearchOutcome / Embedding & Rerank 设置等类型；约 30 个 API 包装；<code>sendAgentMessage</code> 新增 kb 参数；<code>setChatSessionKbScope</code> 等。</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card">
+  <div class="kicker">Decisions & deviations</div>
+  <h2>与原计划的偏离 / 我做的实现级决定</h2>
+  <ul>
+    <li><strong>多加两个字段</strong>：<code>progress</code>（展示索引中百分比）与 <code>index_mode</code>（开关改变后判断需重新索引的文档数量）；计划表结构本身写明「字段名以实现为准」「progress 字段或估算」。</li>
+    <li><strong>分块预算取 680 字而非 700 字正文</strong>：为标题前缀与 80 字重叠留出预算，最终块硬上限保持 1000；短小节可低于 500 字。</li>
+    <li><strong>导入命令统一返回 <code>KbAddResult</code></strong>（docIds + duplicates + errors），不是只回 id 数组；新增 <code>kb_importable_notes</code>、<code>kb_reveal_document</code> 两个前端所需辅助命令。</li>
+    <li><strong>Rerank 的 top_n 传候选数（≤30）而非 limit</strong>：这样返回的候选足够多，先 rerank 再按每文档 2 块 diversify；若严格按计划 top_n=limit，去重后可能凑不满 limit。此点已列入确认清单。</li>
+    <li><strong>Embedding 输入按 6000 字符截断、Rerank 文档按 4000 字符截断</strong>：关键词全文索引不截断；送模型前截断是防 token 上限。</li>
+    <li><strong>model_key 用 SHA-256 的完整 64 位十六进制（带 emb1: 前缀）</strong>，由 base_url（去尾 /）+ model + dim 组成；不含 API Key。</li>
+    <li><strong>URL 导入最多 10 MB、单文件 100 MB</strong>；URL 保存 HTML 快照，速记保存 Markdown 快照（标题 + 当时正文）。</li>
+    <li><strong>Contextual 前缀单块串行生成</strong>（当前 worker 串行）；输出 400 字封顶，prompt 要求 50–100 字与相邻块摘要；改模型会把 ready/failed 标 stale。尚未真实联网验证（见测试报告）。</li>
+    <li><strong>提示词只做检索次数约束</strong>（4 次 / 对比 6–8 次），没有实现后端 per-turn 调用计数。引用防编造同样以提示词+宿主解析为主，未做本轮返回 id 的白名单硬拦截（计划 P1）。</li>
+    <li><strong>设置搜索生成器扩展</strong>：<code>secRe</code> 支持连字符；新增识别 <code>kbr-title / kbr-switch-name / kbr-hint-label</code>；SettingsView 的 jump 元素选择器同步。原有 23 个分区生成结果不变，仍由 <code>pnpm gen:settings-index</code> 生成，未手改索引。</li>
+    <li><strong>新增文档不再覆盖旧 file_path 文件</strong>：导入前 hash 去重；删除按引用计数，避免同一副本被多份文档共享时误删。</li>
+    <li><strong>未实现的小项</strong>：文档移动集合、总容量配额、全局搜索纳入知识库、真实 OCR、LLM Wiki、自动用量记录；详见确认清单。</li>
+  </ul>
+</section>
+
+<section class="card">
+  <div class="kicker">Quality</div>
+  <h2>质量与风险</h2>
+  <ul>
+    <li><strong>已通过：</strong>671 个 Rust 库单测（默认跑，4 个手动测试忽略；手动 4 条真实链路另跑并通过）、205 个 Node 单测、4 个安全断言、vue-tsc、生产构建、Tauri 调试构建；真实 qwen Embedding 1024 维、语义余弦 0.6722 vs 0.1965、混合检索 top=年付套餐 vectorScore 0.6481、中文 PDF 2 页 13 块。</li>
+    <li><strong>风险最高但未实测的三项：</strong>① 真实聊天模型下的问答引用质量（65 题评测未跑）；② 真实中文 PDF 的解析质量（仅 1 份合成样张）；③ 真实 UI 点击流程（CUA 审批超时）。没有把「编译通过/单测通过」冒充为正式验收。</li>
+    <li><strong>兼容性：</strong>普通对话的 Agent 行为未变：<code>build_system_prompt(None)</code> 逐字一致，关 kb 时工具清单不含 <code>kb_search</code>，旧调用不传 kb 仍按普通对话；<code>chat_sessions.kb_scope</code> 对旧数据 NULL 兼容；旧 AppConfig 缺新字段由 serde(default) 回退。</li>
+    <li><strong>密钥/隐私：</strong>Embedding/Rerank Key 仅在系统钥匙串；测试用的 DSH acctoken 凭据只经环境变量进入手动测试，报告/仓库不含 Key；测试结束已恢复并确认无 <code>x-hub-kb</code> 残留。设置页明确提示资料文本会发送给 Embedding 服务商。</li>
+    <li><strong>性能上限未测量：</strong>1000 篇/50MB 的 p95 未测；向量扫描先用内存暴力余弦 / top20（计划选择），后续变大再评估 ANN/sqlite-vec。</li>
+  </ul>
+</section>
+
+<section class="card">
+  <div class="kicker">Files & references</div>
+  <h2>主要文件索引</h2>
+  <dl class="kv">
+    <dt>计划原稿</dt><dd><a href="../knowledge-base-builtin-plan.md">docs/knowledge-base-builtin-plan.md</a>（另有行业调研与原型）</dd>
+    <dt>后端核心</dt><dd><a href="../../src-tauri/src/kb/mod.rs">kb/mod.rs</a> · <a href="../../src-tauri/src/kb/parse.rs">parse.rs</a> · <a href="../../src-tauri/src/kb/chunk.rs">chunk.rs</a> · <a href="../../src-tauri/src/kb/repo.rs">repo.rs</a> · <a href="../../src-tauri/src/kb/jobs.rs">jobs.rs</a> · <a href="../../src-tauri/src/kb/search.rs">search.rs</a> · <a href="../../src-tauri/src/kb/commands.rs">commands.rs</a></dd>
+    <dt>模型客户端</dt><dd><a href="../../src-tauri/src/embedding.rs">embedding.rs</a> · <a href="../../src-tauri/src/rerank.rs">rerank.rs</a></dd>
+    <dt>Agent 接入</dt><dd><a href="../../src-tauri/src/agent/builtin.rs">agent/builtin.rs</a> · <a href="../../src-tauri/src/agent/tools.rs">tools.rs</a> · <a href="../../src-tauri/src/agent/turn.rs">turn.rs</a> · <a href="../../src-tauri/src/agent/prompt.rs">prompt.rs</a> · <a href="../../src-tauri/src/commands.rs">commands.rs</a> · <a href="../../src-tauri/src/repo/chat.rs">repo/chat.rs</a></dd>
+    <dt>前端核心</dt><dd><a href="../../src/components/kb/KnowledgeBaseView.vue">KnowledgeBaseView.vue</a> · <a href="../../src/components/kb/KbRetrievalTest.vue">KbRetrievalTest.vue</a> · <a href="../../src/components/settings/KbRetrievalSettings.vue">KbRetrievalSettings.vue</a> · <a href="../../src/components/ChatPanel.vue">ChatPanel.vue</a> · <a href="../../src/utils/kbCite.ts">kbCite.ts</a></dd>
+    <dt>文档与测试</dt><dd><a href="../user-guide.md">使用说明新增 §17 知识库</a> · <a href="../../tests/kbCite.test.mjs">tests/kbCite.test.mjs</a> · 其它测试：<code>src-tauri/src/kb/</code> 各模块的 <code>#[cfg(test)]</code></dd>
+    <dt>配套报告</dt><dd><a href="knowledge-base-confirmations.html">需要确认的清单</a> · <a href="knowledge-base-test-report.html">测试报告</a></dd>
+  </dl>
+</section>
+
+<section class="card">
+  <div class="kicker">Next</div>
+  <h2>后续建议</h2>
+  <ol>
+    <li>先看<a href="knowledge-base-confirmations.html">确认清单</a> Q1–Q6，确认接受「功能先评审、评测另开一轮」还是本期补跑。</li>
+    <li>补一次真实 UI 人工走查与备份恢复演练；这两项成本低、能提前暴露界面/数据恢复问题。</li>
+    <li>用 20–30 份真实中文 PDF 做 P0 解析质量验证，再按 §12.3 跑一套 65 题评测，记录到 <code>docs/knowledge-base-eval.md</code>。</li>
+    <li>评测通过后再决定是否默认开启 Rerank / 父子 / 上下文前缀（当前全部默认关）；不要凭感觉默认开。</li>
+    <li>如果本轮不 push，二轮可在 <code>feat/knowledge-base</code> 上继续提交；合并前再 <code>git diff master...HEAD</code> 复核。</li>
+  </ol>
+</section>
+
+</main>
+
+<footer class="footer">
+  <span>x-hub · 知识库实施开发总结报告</span>
+  <span>2026-12-25 · 分支 feat/knowledge-base · 报告不含任何密钥</span>
+</footer>
+</div>
+</body>
+</html>
+

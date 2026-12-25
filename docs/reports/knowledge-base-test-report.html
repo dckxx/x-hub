@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>知识库实施 · 测试报告 · x-hub</title>
+<style>
+:root {
+  --ink: #1d2333;
+  --muted: #5d6980;
+  --faint: #8590a5;
+  --line: #dfe4ef;
+  --line-soft: #edf0f7;
+  --page: #f2f4fa;
+  --card: #ffffff;
+  --brand: #5257e8;
+  --brand-2: #7137d8;
+  --brand-soft: #eef0ff;
+  --ok: #0d8057;
+  --ok-soft: #e9f8f1;
+  --warn: #a25a0a;
+  --warn-soft: #fff6e8;
+  --bad: #b23838;
+  --bad-soft: #fff0ee;
+  --blue: #1f5fc9;
+  --blue-soft: #ecf3ff;
+  --radius: 18px;
+  --shadow: 0 12px 34px rgba(31, 36, 80, 0.07);
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
+  color: var(--ink);
+  background:
+    radial-gradient(1200px 600px at 100% -10%, rgba(112, 80, 230, 0.13), transparent 60%),
+    radial-gradient(900px 400px at -5% 12%, rgba(50, 160, 220, 0.10), transparent 55%),
+    var(--page);
+  font-size: 14.5px;
+  line-height: 1.68;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--brand); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+a:hover { text-decoration-thickness: 2px; }
+code, .mono {
+  font-family: ui-monospace, "Cascadia Code", Consolas, "Courier New", monospace;
+  font-size: 0.92em;
+  background: #f4f5fb;
+  border: 1px solid #e5e7f2;
+  border-radius: 5px;
+  padding: 1px 5px;
+  color: #343a5d;
+  overflow-wrap: anywhere;
+}
+pre {
+  margin: 10px 0;
+  background: #1e2034;
+  color: #e6e9ff;
+  padding: 14px 16px;
+  border-radius: 11px;
+  overflow-x: auto;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+pre code { background: transparent; border: 0; padding: 0; color: inherit; }
+.wrap { max-width: 1240px; margin: 0 auto; padding: 28px 24px 46px; }
+.hero {
+  position: relative;
+  overflow: hidden;
+  background:
+    radial-gradient(600px 260px at 95% 0%, rgba(191, 155, 255, 0.38), transparent 65%),
+    linear-gradient(135deg, #1c1b45 0%, #342c82 52%, #583dc3 100%);
+  color: #fff;
+  border-radius: 24px;
+  padding: 38px 42px 32px;
+  box-shadow: 0 22px 60px rgba(48, 37, 126, 0.28);
+}
+.hero::after {
+  content: "";
+  position: absolute;
+  right: -70px;
+  top: -90px;
+  width: 280px;
+  height: 280px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 50%;
+  box-shadow: 0 0 0 32px rgba(255, 255, 255, 0.035), 0 0 0 70px rgba(255, 255, 255, 0.024);
+  pointer-events: none;
+}
+.eyebrow { font-size: 11.5px; letter-spacing: 0.11em; text-transform: uppercase; color: #c4c8ff; font-weight: 650; }
+.hero h1 { position: relative; z-index: 1; margin: 10px 0 12px; font-size: clamp(26px, 4vw, 38px); line-height: 1.25; font-weight: 720; letter-spacing: -0.015em; }
+.hero .lede { position: relative; z-index: 1; max-width: 860px; margin: 0; color: #dcdcff; font-size: 15px; line-height: 1.75; }
+.hero .lede strong { color: #fff; }
+.hero-meta { position: relative; z-index: 1; display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.10);
+  color: #f2f2ff;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.pill code { background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.15); color: #fff; }
+.report-nav { display: flex; flex-wrap: wrap; gap: 8px; margin: 20px 2px 18px; }
+.report-nav a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.report-nav a:hover { border-color: var(--brand); color: var(--brand); }
+.report-nav a.active { background: var(--brand); color: #fff; border-color: var(--brand); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 25px 28px; margin: 16px 0; }
+.card.flat { box-shadow: none; }
+.kicker { font-size: 11px; font-weight: 700; letter-spacing: 0.09em; color: var(--brand); text-transform: uppercase; }
+h2 { margin: 5px 0 12px; font-size: 21px; line-height: 1.35; font-weight: 700; letter-spacing: -0.01em; }
+h3 { margin: 20px 0 8px; font-size: 15.5px; font-weight: 680; }
+h4 { margin: 12px 0 5px; font-size: 13.5px; font-weight: 650; }
+p { margin: 8px 0; }
+.lead { font-size: 14.5px; color: var(--muted); }
+.muted { color: var(--muted); }
+.faint { color: var(--faint); }
+.small { font-size: 12px; }
+.tiny { font-size: 11.5px; }
+.mt0 { margin-top: 0; }
+.mb0 { margin-bottom: 0; }
+.grid { display: grid; gap: 12px; }
+.g2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.g3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.g4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.stat { border: 1px solid var(--line-soft); background: #fafbff; border-radius: 12px; padding: 13px 15px; }
+.stat .num { font-size: 24px; font-weight: 720; line-height: 1.2; color: var(--ink); font-variant-numeric: tabular-nums; }
+.stat .num.ok { color: var(--ok); }
+.stat .num.brand { color: var(--brand); }
+.stat .label { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+.badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 650; white-space: nowrap; border: 1px solid transparent; }
+.badge.ok { color: var(--ok); background: var(--ok-soft); border-color: #bfead9; }
+.badge.warn { color: var(--warn); background: var(--warn-soft); border-color: #f1d4ac; }
+.badge.bad { color: var(--bad); background: var(--bad-soft); border-color: #efc4be; }
+.badge.info { color: var(--blue); background: var(--blue-soft); border-color: #c9dbf5; }
+.badge.brand { color: var(--brand); background: var(--brand-soft); border-color: #d4d9ff; }
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; margin: 10px 0 4px; }
+table { width: 100%; border-collapse: collapse; min-width: 580px; font-size: 13px; }
+th { text-align: left; font-weight: 650; color: var(--ink); background: #f6f7fc; border-bottom: 1px solid var(--line); padding: 10px 12px; white-space: nowrap; }
+td { vertical-align: top; padding: 10px 12px; border-bottom: 1px solid var(--line-soft); }
+tr:last-child td { border-bottom: 0; }
+td.strong { font-weight: 600; }
+td.nowrap, th.nowrap { white-space: nowrap; }
+td.right { text-align: right; font-variant-numeric: tabular-nums; }
+tr.row-ok td { background: #fbfefc; }
+.callout { border-left: 4px solid var(--brand); background: #f7f8ff; border-radius: 0 10px 10px 0; padding: 11px 15px; margin: 12px 0; font-size: 13.5px; }
+.callout.warn { border-left-color: #e3a13b; background: var(--warn-soft); }
+.callout.ok { border-left-color: #2ca877; background: var(--ok-soft); }
+.callout.danger { border-left-color: #d0645c; background: var(--bad-soft); }
+.callout.info { border-left-color: #5a8fe3; background: var(--blue-soft); }
+.callout strong { font-weight: 680; }
+.callout p:first-child { margin-top: 0; }
+.callout p:last-child { margin-bottom: 0; }
+ul, ol { margin: 8px 0; padding-left: 22px; }
+li { margin: 4px 0; }
+li > p { margin: 3px 0; }
+dl.kv { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 4px 14px; margin: 10px 0; font-size: 13.3px; }
+dl.kv dt { color: var(--muted); }
+dl.kv dd { margin: 0; overflow-wrap: anywhere; }
+.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+.flow { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; margin: 14px 0 4px; }
+.flow .node { flex: 1 1 140px; border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px; background: #fafbff; font-size: 12.5px; }
+.flow .node b { display: block; font-size: 13px; margin-bottom: 2px; }
+.flow .arrow { align-self: center; color: var(--brand); font-weight: 700; font-size: 18px; }
+.steps { counter-reset: step; display: grid; gap: 10px; margin-top: 10px; }
+.step { border: 1px solid var(--line-soft); border-radius: 12px; padding: 12px 15px 12px 48px; position: relative; background: #fcfcff; }
+.step::before { counter-increment: step; content: counter(step); position: absolute; left: 14px; top: 13px; width: 24px; height: 24px; border-radius: 50%; background: var(--brand); color: #fff; display: grid; place-items: center; font-size: 12px; font-weight: 700; }
+.step b { display: block; margin-bottom: 1px; }
+.step p { margin: 2px 0; font-size: 13px; color: var(--muted); }
+.tag { display: inline-block; padding: 0 6px; border-radius: 5px; background: var(--brand-soft); color: var(--brand); font-size: 11.5px; font-weight: 650; }
+.mt16 { margin-top: 16px; } .mt24 { margin-top: 24px; }
+.hr { height: 1px; background: var(--line); margin: 20px 0; border: 0; }
+.footer { margin: 24px 2px 0; color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
+.no-print { }
+@media (max-width: 860px) {
+  .wrap { padding: 16px 12px 30px; }
+  .hero { padding: 27px 22px 24px; border-radius: 18px; }
+  .card { padding: 19px 16px; border-radius: 14px; }
+  .g3, .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .split { grid-template-columns: 1fr; }
+  dl.kv { grid-template-columns: 110px minmax(0, 1fr); }
+}
+@media (max-width: 560px) {
+  .g2, .g3, .g4 { grid-template-columns: 1fr; }
+  body { font-size: 14px; }
+}
+@media print {
+  body { background: #fff; }
+  .wrap { max-width: none; padding: 0; }
+  .hero { box-shadow: none; border-radius: 14px; }
+  .card { box-shadow: none; break-inside: avoid; }
+  .report-nav, .no-print { display: none !important; }
+  a { color: inherit; text-decoration: none; }
+}
+
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <div class="eyebrow">x-hub · 知识库实施交付 · 2026-12-25</div>
+  <h1>知识库实施 · 测试报告</h1>
+  <p class="lede">这份报告记录<strong>实际跑过的命令、结果数字与未完成的验收项</strong>。工程测试通过，真实 Embedding 与混合检索冒烟通过；计划要求的正式问答评测、真实样张压测与 GUI 点击验收尚未关闭，详见文末「未执行 / 限制」。</p>
+  <div class="hero-meta">
+    <span class="pill">分支 <code>feat/knowledge-base</code></span>
+    <span class="pill">代码 HEAD <code>8d44918</code></span>
+    <span class="pill">Windows · rustc 1.97.1 · Node v24.20.0 · pnpm 12.5.1</span>
+  </div>
+</header>
+
+<nav class="report-nav" aria-label="交付报告导航">
+  <a href="knowledge-base-confirmations.html">需要确认的清单</a>
+  <a class="active" href="knowledge-base-test-report.html">测试报告</a>
+  <a href="knowledge-base-development-summary.html">开发总结报告</a>
+</nav>
+
+<main>
+
+<section class="card">
+  <div class="kicker">Executive summary</div>
+  <h2>结果一览</h2>
+  <div class="grid g4">
+    <div class="stat"><div class="num ok">671</div><div class="label">Rust 库单测通过</div></div>
+    <div class="stat"><div class="num">0</div><div class="label">Rust 单测失败（默认跑）</div></div>
+    <div class="stat"><div class="num brand">205</div><div class="label">前端 Node 测试通过</div></div>
+    <div class="stat"><div class="num ok">4 / 4</div><div class="label">安全测试通过</div></div>
+  </div>
+  <div class="grid g4 mt16">
+    <div class="stat"><div class="num ok">✓</div><div class="label">前端 <code>pnpm run build</code></div></div>
+    <div class="stat"><div class="num ok">✓</div><div class="label">Tauri 调试版构建</div></div>
+    <div class="stat"><div class="num ok">3 / 3</div><div class="label">真实链路冒烟通过</div></div>
+    <div class="stat"><div class="num">4</div><div class="label">默认被 <code>#[ignore]</code> 的手动测试</div></div>
+  </div>
+  <div class="callout warn mt16">
+    <p><strong>重要口径：</strong>671 个是通过的自动化单测；另有 4 个 <code>#[ignore]</code> 的手动真实链路测试，已单独运行并通过。它们耗时为 1–2 秒不等的真实网络 / 合成 PDF 验证，不随默认 <code>cargo test</code> 自动执行。<strong>但这不是计划 §12.3 的 65 题问答评测，也不是完整 UI 验收。</strong></p>
+  </div>
+</section>
+
+<section class="card">
+  <div class="kicker">1 · Commands</div>
+  <h2>已执行的检查与结果</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th class="nowrap">检查</th><th>命令 / 范围</th><th>结果</th><th>备注</th></tr></thead>
+      <tbody>
+        <tr class="row-ok"><td class="strong">Rust 全量库单测</td><td><code>cargo test --manifest-path src-tauri/Cargo.toml --lib</code></td><td><span class="badge ok">通过</span> 671 passed · 0 failed · 4 ignored · 9.04s</td><td>4 ignored 为手动真实链路测试（下文）；全量 675 项。</td></tr>
+        <tr><td>知识库模块</td><td><code>cargo test --lib kb::</code></td><td><span class="badge ok">通过</span> 31 项</td><td>解析 / 分块 / repo / 检索 / 回退 / 入库端到端。</td></tr>
+        <tr><td>Agent 模块</td><td><code>cargo test --lib agent::</code></td><td><span class="badge ok">通过</span> 79 项</td><td>工具计数 35 个、读工具 16 个；kb_search 的清单门控、拒绝门控、提示词逐字兼容、24k 截断等。</td></tr>
+        <tr><td>Embedding 模块</td><td><code>cargo test --lib embedding::</code></td><td><span class="badge ok">通过</span> 4 项</td><td>model_key 稳定、配置门槛、向量归一化、URL 拼接；其中 2 项 live 测试 ignore。</td></tr>
+        <tr><td>Rerank 模块</td><td><code>cargo test --lib rerank::</code></td><td><span class="badge ok">通过</span> 3 项</td><td>含本机 HTTP mock：响应解析、index / relevance_score 排序。</td></tr>
+        <tr class="row-ok"><td class="strong">前端 Node 测试</td><td><code>pnpm run test:utils</code></td><td><span class="badge ok">通过</span> 205 pass · 0 fail</td><td>包含新增 <code>tests/kbCite.test.mjs</code>（引用抽取 / 转义 / 不误替换）与更新后的 <code>guideToc</code>（17 章）。</td></tr>
+        <tr class="row-ok"><td class="strong">前端安全测试</td><td><code>pnpm run test:security</code></td><td><span class="badge ok">通过</span> 4 pass · 0 fail</td><td>现有安全断言无回归。</td></tr>
+        <tr class="row-ok"><td class="strong">TypeScript</td><td><code>pnpm exec vue-tsc -b</code></td><td><span class="badge ok">通过</span> 退出码 0</td><td>新组件、ChatPanel 改动、API 类型通过。</td></tr>
+        <tr class="row-ok"><td class="strong">前端生产构建</td><td><code>pnpm run build</code></td><td><span class="badge ok">通过</span> Vite built in 4.24s</td><td>prebuild 已重新生成设置索引（179 项 / 24 分区）并过 settings CSS 检查。</td></tr>
+        <tr class="row-ok"><td class="strong">Tauri 调试版构建</td><td><code>pnpm tauri build --debug --no-bundle</code></td><td><span class="badge ok">通过</span> 生成 <code>src-tauri/target/debug/x-hub.exe</code></td><td>1m03s（增量）；不是发布 bundle 构建，未打安装包。</td></tr>
+        <tr><td>后端编译检查</td><td><code>cargo check</code></td><td><span class="badge ok">通过</span></td><td>有若干死代码 / 未使用常量告警（不阻塞）。</td></tr>
+        <tr><td>补丁整洁</td><td><code>git diff --check</code></td><td><span class="badge ok">通过</span></td><td>无空白错误。提交前工作区曾为 clean。</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card">
+  <div class="kicker">2 · Live smoke</div>
+  <h2>真实链路验证（手动 ignore 测试）</h2>
+  <p class="lead">使用的 Embedding 模型：<code>qwen3.7-text-embedding-flash</code>，服务地址 <code>https://www.acctoken.com/v1</code>。凭据从本机 DSH 的 acctoken 条目读入环境变量，仅用于本次手动测试；<strong>报告、仓库、配置文件均未写入任何 Key</strong>。测试用的临时 Key 已从应用钥匙串恢复（无残留 <code>x-hub-kb</code> 条目）。</p>
+
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>测试</th><th>关键输入 / 结果</th><th>结论</th></tr></thead>
+      <tbody>
+        <tr>
+          <td class="strong">Embedding 连通<br><span class="tiny muted">embedding::tests::live_embedding_qwen_smoke</span></td>
+          <td>1 条「测试」→ 可用，<strong>维度 1024</strong>。<br>语义对照：查询「订阅一整年有什么折扣」对「年付八折优惠」余弦 <strong>0.6722</strong>；对「天气晴朗」余弦 <strong>0.1965</strong>。</td>
+          <td><span class="badge ok">通过</span></td>
+        </tr>
+        <tr>
+          <td class="strong">混合检索<br><span class="tiny muted">kb::search::tests::live_hybrid_search_qwen</span></td>
+          <td>关键词 <code>["价格政策"]</code>（故意不命中任何块），语义查询「订阅一整年有什么折扣」。结果：<code>mode=hybrid</code>、<code>rerank=skipped</code>、<code>hits=2</code>、top=<strong>年付套餐</strong>、<code>vectorScore=0.6481</code>、<code>degraded=[]</code>；无关的「咖啡机说明」排在后面（余弦更低）。</td>
+          <td><span class="badge ok">通过</span></td>
+        </tr>
+        <tr>
+          <td class="strong">中文 PDF<br><span class="tiny muted">kb::parse::tests::live_chinese_pdf_fixture_extracts_pages</span></td>
+          <td>用 uv + reportlab 生成的两页中文 PDF（SimHei，含重复页眉「内部资料 · 定价评审」与「第 N 页」页脚）：<strong>pages=2、blocks=13、非空白字符=208</strong>；抽到「年付续费率」「八折」；两页均有块；重复页眉与页码页脚被清理。</td>
+          <td><span class="badge ok">通过</span></td>
+        </tr>
+        <tr>
+          <td class="strong">Embedding 批大小探针<br><span class="tiny muted">embedding::tests::live_embedding_batch_probe</span></td>
+          <td>对同一个 qwen 模型分别送 <code>batch=1 / 2 / 3 / 4 / 8 / 16</code> 条：全部 <strong>OK，dim=1024</strong>；worker 实际按 16 条/批。</td>
+          <td><span class="badge ok">通过</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="callout info">
+    <p><strong>第一轮 401 的根因不是模型或 Key：</strong>live 混合测试最初把 Key 只放进了环境变量，而生产路径的 <code>search_with_config</code> 按设计从系统钥匙串读；第一次调用缺少钥匙串 Key 返回了 401。测试在调用前临时写入 Key、完成后恢复，随后 <code>mode=hybrid / top=年付套餐</code> 通过。这反过来验证了「Embedding 失败自动回退关键词（带 degraded）」的真实路径。</p>
+  </div>
+</section>
+
+<section class="card">
+  <div class="kicker">3 · Coverage</div>
+  <h2>自动化测试覆盖地图</h2>
+  <div class="grid g2">
+    <div class="stat">
+      <h3 class="mt0">解析与分块</h3>
+      <ul class="small">
+        <li>Markdown 标题/代码围栏/段落；纯文本空行分节；HTML 标题与正文；DOCX 样式 heading、段落、表格文本。</li>
+        <li>PDF 重复页眉/页脚/页码清理（含页码数字指纹归一）；中文 PDF 真实样例（live）。</li>
+        <li>标题路径拼接、首块拼标题、短段合并、超长切分、跨块尾部重叠、页码保留、父子分块标记与 parent 链接、短小节单块。</li>
+      </ul>
+    </div>
+    <div class="stat">
+      <h3 class="mt0">数据与入库</h3>
+      <ul class="small">
+        <li>文档 insert / list / detail，集合增删与 ON DELETE SET NULL，hash 去重查询；FTS 行随 chunk 删除（含级联触发器）一起清理。</li>
+        <li>重新索引清空 chunks/FTS/vectors；缺失向量检测与 pending 标记；删除最后引用时文件去留（repo 计数 + data root 跳过清单）。</li>
+        <li>端到端（内存库）：Markdown 解析 → 分块 → 写库建 FTS → 检索 → 删除清 FTS。</li>
+      </ul>
+    </div>
+    <div class="stat">
+      <h3 class="mt0">检索 / 重排 / 回退</h3>
+      <ul class="small">
+        <li>短词（2 字）LIKE 兜底、长词 FTS、BM25/关键词分、多 queries RRF、每文档最多 2 块、无结果空集。</li>
+        <li>collection / document / 额外 document_id 的 scope 强制与越界报错；父段上下文返回而 chunk_id 仍是子块；引用格式与位置。</li>
+        <li>Embedding 调用失败 → 关键词 + <code>degraded: embedding_failed</code>；Rerank 不可达 → RRF + <code>rerank_failed</code>；本机 mock 验证 Rerank 成功重排、分数/顺序生效、空结果回退。</li>
+        <li>归一化向量余弦、model_key 含 base/model/dim 而不含 Key、配置门槛、endpoint 拼接。</li>
+      </ul>
+    </div>
+    <div class="stat">
+      <h3 class="mt0">Agent / 提示词 / 前端口径</h3>
+      <ul class="small">
+        <li>工具总数 35（读 16）；<code>schemas_for_scoped(false)</code> 不含 <code>kb_search</code>，<code>true</code> 含且只多 1 个。</li>
+        <li>普通对话（kb=None）系统提示词与旧版<strong>逐字一致</strong>；kb=Some 追加模式段并带 scope 标签；<code>kb_search</code> 在关模式被调用时返回「知识库模式未开启」且工具计数为 0。</li>
+        <li>kb_search 工具 detail 上限 24,000 字符，普通正文仍 2,000 字符；前端引用 token 抽取/转义/不误替换；设置索引生成含 5 个知识库检索条目；手册 17 章测试通过。</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <div class="kicker">4 · Defects found & fixed</div>
+  <h2>开发过程中被测出来的问题（已修复）</h2>
+  <ol class="small">
+    <li><strong>Markdown 标题全部被当正文</strong>：标题判定把 <code>trim_start()</code> 后的字符串再找空格，条件永远不成立；修正为先判原始尾随空格/制表符。</li>
+    <li><strong>检索命中为 0（不是没结果，是元数据查询列错位）</strong>：SQL 元数据查询把 <code>context_prefix</code> 与父段文本两列下标对调，<code>query_map</code> 静默丢行 → candidates 有、metas 空、最终 hits 空。单测发现后修正两个查询（<code>meta_select</code> 与向量池 <code>load_vectors</code>）。</li>
+    <li><strong>PDF 同位置但页码不同的页脚未被清理</strong>：重复行匹配改为数字归一指纹（「第 1 页」≈「第 2 页」），再按原始边界位置移除。</li>
+    <li><strong>工具结果被 2000 字总截断</strong>：<code>kb_search</code> 需要完整给模型 top-k 的 500–800 字片段，新增 <code>cap_for_tool</code>，单独放宽到 24,000 字符并补测试。</li>
+    <li><strong>Rerank 空结果被当成「候选全 0 分」</strong>：空 <code>results</code> 现在按失败回退 RRF；未进入返回结果的候选不再以 0 分混进答案。</li>
+    <li><strong>设置搜索找不到新分区</strong>：生成器 section id 正则原本只允许 <code>[a-z]+</code>，不认识 <code>kb-retrieval</code>；组件又不在 AiPanel 模板里。已把子组件内的 <code>&lt;section id="sv-sec-kb-retrieval"&gt;</code> 交给生成器扫描，正则允许连字符，并给 <code>kbr-title / kbr-switch-name / kbr-hint-label</code> 添加定位锚点；SettingsView 的跳转选择器同步。</li>
+    <li><strong>使用手册章节数断言</strong>：新增 §17 后 <code>guideToc.test.mjs</code> 的 16 章硬断言失败；已更新为 17 章并加入「17. 知识库」。</li>
+    <li><strong>Embedding live 测试里的 Key 读取路径</strong>：测试环境仅设环境变量不足，生产路径设计上读钥匙串；测试改为临时写入后恢复，未改生产逻辑。也验证了配置变更/清空时旧向量的 stale / 回退路径。</li>
+    <li><strong>父子分块文档详情的单块排序</strong>：单块与父子分组混排时，原两趟分组会把单块挪到所有父块之后；改成单趟按 ord 分组，保持原文顺序。</li>
+  </ol>
+</section>
+
+<section class="card">
+  <div class="kicker">5 · Not executed / limits</div>
+  <h2>未执行 / 尚未关闭的验收项</h2>
+  <div class="callout danger">
+    <p><strong>本报告不是「全量验收通过」：</strong>以下项目没有在本会话完成，需要如实看待。</p>
+  </div>
+  <ul>
+    <li><strong>真实交互 UI 验收未做。</strong>尝试通过 CUA 打开隔离的便携版时，应用访问审批超时（<code>APP_ACCESS_TIMED_OUT</code>），按约定不重试也没有绕路。未实际点击过「添加资料 → 等索引完成 → AI 助手提问 → 点引用定位 → 设置保存」。已做的是：TypeScript 通过、生产构建、Tauri 调试构建、纯函数单测。</li>
+    <li><strong>计划 §12.3 的 65 题正式评测未做。</strong>没有用真实对话模型生成回答，因此没有「正确引用率、诚实拒答率、编造引用=0、关键词 vs 混合模式的 A/B」数字。</li>
+    <li><strong>P0 的真实中文资料验证不足。</strong>只有一份合成 2 页中文 PDF（简单页眉页脚、无多栏、无目录、无 CID 字体异常）；计划要求的 20–30 份真实 PDF 的乱码、缺字、多栏、页眉页脚质量统计未跑。</li>
+    <li><strong>1000 篇 / 约 50 MB 的性能压测未做</strong>；p95、内存、向量扫描耗时没有实测数据。</li>
+    <li><strong>真实 Contextual 前缀的 LLM 调用未做</strong>（只覆盖 prompt 构造、状态/轮转测试与 live PDF/Embedding 的其它链路），也没有真正联网的 Rerank 服务测试（Rerank 只测了本机 HTTP mock 和不可达回退）。</li>
+    <li><strong>备份/恢复端到端未演练</strong>；只验证了代码路径与数据根迁移跳过清单，没有实际 zip 备份 → 替换 → 重启 → 检索。</li>
+    <li><strong>未验证 UI 的暗色 / 窄屏 / 键盘焦点</strong>真实表现（CSS 使用现有令牌、响应式规则与 focus trap，但未人工看）。</li>
+    <li>其它明确非目标（OCR、.doc/.xls/.ppt、表格笔记正文、LLM Wiki、云同步等）不在本次实现与测试范围。</li>
+  </ul>
+</section>
+
+<section class="card">
+  <div class="kicker">6 · Reproduce</div>
+  <h2>复现命令</h2>
+  <pre><code># 1. 后端自动化单测（默认忽略真实联网 / 合成 PDF 的手动测试）
+cargo test --manifest-path src-tauri/Cargo.toml --lib
+
+# 2. 前端单测 + 安全断言 + 生产构建
+pnpm run test:utils
+pnpm run test:security
+pnpm run build
+
+# 3. Tauri 调试版（含前端 dist 嵌入）
+pnpm tauri build --debug --no-bundle
+
+# 4. 真实链路（凭据仅通过环境变量传入，不要写进仓库）
+$env:XHUB_TEST_EMBEDDING_KEY = '...'
+$env:XHUB_TEST_EMBEDDING_BASE = 'https://www.acctoken.com/v1'
+$env:XHUB_TEST_EMBEDDING_MODEL = 'qwen3.7-text-embedding-flash'
+cargo test --manifest-path src-tauri/Cargo.toml --lib embedding::tests::live_embedding_qwen_smoke -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --lib kb::search::tests::live_hybrid_search_qwen -- --ignored --nocapture
+$env:XHUB_TEST_PDF_PATH = '&lt;两页中文 PDF 的路径&gt;'
+cargo test --manifest-path src-tauri/Cargo.toml --lib kb::parse::tests::live_chinese_pdf_fixture_extracts_pages -- --ignored --nocapture</code></pre>
+  <p class="small muted">live hybrid 测试会临时把测试 Key 写入系统钥匙串并在结束后恢复原值；默认自动化测试不依赖任何 Key，不发起外部模型请求。</p>
+</section>
+
+<section class="card">
+  <div class="kicker">Verdict</div>
+  <h2>结论</h2>
+  <p><strong>工程实现与自动化回归：通过。</strong>知识库的解析、分块、入库状态、关键词 / 混合检索、回退、Rerank 成功与失败路径、父子上下文、Agent 工具门控、提示词兼容、引用转义、设置索引与手册测试均有覆盖；真实 qwen Embedding 与混合检索冒烟通过。</p>
+  <p><strong>正式验收：未关闭。</strong>请结合 <a href="knowledge-base-confirmations.html">需要确认的清单</a> 的 Q1–Q6 决定是否先合并、再补评测与人工走查。不要把本报告理解为「已经通过计划 §12 的全部验收」。</p>
+</section>
+
+</main>
+
+<footer class="footer">
+  <span>x-hub · 知识库实施测试报告</span>
+  <span>2026-12-25 · 不含任何密钥 · 原始日志保存在本机临时目录，未提交仓库</span>
+</footer>
+</div>
+</body>
+</html>
+

@@ -7,10 +7,12 @@
 //!   ReadOnly 只下发读工具（写/危险**根本不进列表**，模型无从调用——§5 第一道防线；
 //!   循环里 `decide()` 的 Denied 是第二道兜底）。
 
+use futures_util::future::BoxFuture;
 use rusqlite::Connection;
 use serde_json::Value;
 
 use super::approval::{Level, PermissionMode};
+use crate::kb::KbScope;
 
 /// 一次工具执行的结果：`ok` 决定 tool 消息状态（ok/error）；`summary` 一句话给 UI；
 /// `detail` 完整结果给模型（读类工具的正文明细都放这里）。
@@ -40,11 +42,22 @@ pub struct ToolCtx<'a> {
     /// 回合取消判定。长等待类工具（网络请求）应在等待循环里轮询它，
     /// 让用户点「停止」后不必等请求超时。
     cancel: Option<&'a dyn Fn() -> bool>,
+    /// 本轮知识库范围：由 send_agent_message 的 `kb.scope` 注入（普通对话为 None）。
+    /// `kb_search` 只能用这个 scope 过滤，模型传不了 scope。
+    pub kb_scope: Option<&'a KbScope>,
+    /// 本轮用户原文（`semantic_query` 缺省时的向量检索查询）。
+    pub kb_user_query: Option<&'a str>,
 }
 
 impl<'a> ToolCtx<'a> {
     pub fn new(conn: &'a Connection) -> Self {
-        ToolCtx { conn, cancel: None }
+        ToolCtx { conn, cancel: None, kb_scope: None, kb_user_query: None }
+    }
+
+    pub fn with_kb(mut self, scope: Option<&'a KbScope>, user_query: Option<&'a str>) -> Self {
+        self.kb_scope = scope;
+        self.kb_user_query = user_query;
+        self
     }
 
     /// 注入回合取消判定（生产路径由 turn 循环传入）。
@@ -74,6 +87,19 @@ pub trait AgentTool: Send + Sync {
     /// 执行：参数已由循环做 JSON 解析；实现内部自行做字段校验，
     /// 失败返回 `ToolOutcome::err`（作为工具结果回给模型自行纠错，不终止会话）。
     fn execute(&self, args: &Value, ctx: ToolCtx) -> ToolOutcome;
+
+    /// 是否必须走异步执行（如需要网络请求的 kb_search）。为 true 时循环一定调用
+    /// `execute_async`，不会在失败后再回退同步 `execute`（避免重复执行/移动 ctx）。
+    fn prefers_async(&self) -> bool {
+        false
+    }
+
+    /// 可选异步执行（网络类工具，如 kb_search 的 Embedding / Rerank）。
+    /// 默认 None → 循环回落到同步 `execute`。实现时必须在返回 future 前完成 DB 读写，
+    /// 不要把 `ToolCtx` 的 `&Connection` 带进 future（它不是 Sync，会让整轮 future 不 Send）。
+    fn execute_async<'a>(&'a self, _args: &'a Value, _ctx: ToolCtx<'a>) -> Option<BoxFuture<'a, ToolOutcome>> {
+        None
+    }
 }
 
 /// 全局工具注册表（lib 启动时注册一次；查询多、注册少，无需读写锁）
@@ -123,6 +149,32 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// 按权限档可用的工具（ReadOnly 档只暴露读工具）。
+    /// `kb_enabled`（知识库开关）决定 `kb_search` 是否下发：关 = 直接不在清单里，
+    /// 不止靠提示词让模型自觉别调。
+    pub fn available_scoped(&self, mode: PermissionMode, kb_enabled: bool) -> Vec<&dyn AgentTool> {
+        self.available(mode)
+            .into_iter()
+            .filter(|t| kb_enabled || t.name() != "kb_search")
+            .collect()
+    }
+
+    pub fn schemas_for_scoped(&self, mode: PermissionMode, kb_enabled: bool) -> Vec<Value> {
+        self.available_scoped(mode, kb_enabled)
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name(),
+                        "description": t.description(),
+                        "parameters": t.parameters(),
+                    }
+                })
+            })
+            .collect()
+    }
+
     /// 组装 OpenAI tools 数组（空列表时调用方应不下发 tools 字段，省 token）
     pub fn schemas_for(&self, mode: PermissionMode) -> Vec<Value> {
         self.available(mode)
@@ -168,6 +220,22 @@ pub fn cap_for_model(s: &str) -> String {
     } else {
         let head: String = s.chars().take(MAX).collect();
         format!("{head}…（已截断，全文见界面，共 {count} 字）")
+    }
+}
+
+/// 按工具决定回填模型的长度上限：kb_search 要完整返回 top-k 的 500–800 字片段
+/// （约 6–12k 字，不能沿用普通正文 2000 字截断，否则等于只给模型看开头两段）。
+pub fn cap_for_tool(tool_name: &str, s: &str) -> String {
+    if tool_name != "kb_search" {
+        return cap_for_model(s);
+    }
+    let max = crate::kb::search::KB_MODEL_RESULT_MAX_CHARS;
+    let count = s.chars().count();
+    if count <= max {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max).collect();
+        format!("{head}…（知识库结果已截断，共 {count} 字；可缩小 limit 或换更精确的关键词）")
     }
 }
 
@@ -229,6 +297,19 @@ mod tests {
         fn execute(&self, _args: &Value, _ctx: ToolCtx) -> ToolOutcome {
             ToolOutcome::ok("ok", "done")
         }
+    }
+
+    #[test]
+    fn kb_search_result_uses_larger_cap_so_top_chunks_are_not_cut_to_2000_chars() {
+        let long = "知识片段。".repeat(2000); // 10,000 字，超过普通 2000 字上限、低于 kb 上限
+        let kb = super::cap_for_tool("kb_search", &long);
+        assert_eq!(kb, long, "kb_search 的 top-k 全文不能被普通 2000 字截断");
+        let note = super::cap_for_tool("get_note", &long);
+        assert!(note.contains("已截断") && note.chars().count() < 2100);
+        let huge = "长".repeat(crate::kb::search::KB_MODEL_RESULT_MAX_CHARS + 500);
+        let capped = super::cap_for_tool("kb_search", &huge);
+        assert!(capped.chars().count() < crate::kb::search::KB_MODEL_RESULT_MAX_CHARS + 100);
+        assert!(capped.contains("知识库结果已截断"));
     }
 
     #[test]

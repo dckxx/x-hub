@@ -38,7 +38,7 @@ const SKIP_START = /settings-index:skip-start/g;
 const SKIP_END = /settings-index:skip-end/g;
 
 // 按分区起始标签切块
-const secRe = /<section[^>]*id="sv-sec-([a-z]+)"[^>]*>/g;
+const secRe = /<section[^>]*id="sv-sec-([a-z0-9-]+)"[^>]*>/g;
 const seen = new Set();
 const items = [];
 let sectionCount = 0;
@@ -49,6 +49,10 @@ const TITLE_RES = [
   /<span class="theme-label">([^<>{}]+)<\/span>/g,
   // 分区内的小组标题（如扩展区的「我的扩展」、剪贴板的「保留策略」）：也是有意义的定位锚点
   /<h4 class="sv-subtitle">([^<>{}]+)<\/h4>/g,
+  // 知识库检索组件内的分组标题与增强开关名（同属设置项搜索的定位锚点）
+  /<h4 class="kbr-title">([^<>{}]+)<\/h4>/g,
+  /<div class="kbr-switch-name">([^<>{}]+)<\/div>/g,
+  /<div class="kbr-hint-label">([^<>{}]+)<\/div>/g,
 ];
 
 for (const file of FILES) {

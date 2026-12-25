@@ -2,7 +2,7 @@
  * 内置《使用说明》分章口径单测（直接拿 docs/user-guide.md 跑）：
  *   node --test tests/guideToc.test.mjs
  *
- * 锁三件事：① 16 章全在、按顺序；② 每章至少有一个三级小节；③ 锚点唯一且能对上目录。
+ * 锁三件事：① 17 章全在、按顺序；② 每章至少有一个三级小节；③ 锚点唯一且能对上目录。
  * 文档增删章节时这条会先红，提醒同步面板里的目录（目录是运行时从正文推导的，不会失真）。
  */
 import test from 'node:test'
@@ -23,8 +23,8 @@ test('文档标题与前言被正确识别', () => {
   assert.match(doc.preamble, /阅读约定/)
 })
 
-test('16 个章节按顺序切出，标题不带 Markdown 标记', () => {
-  assert.equal(doc.chapters.length, 16)
+test('17 个章节按顺序切出，标题不带 Markdown 标记', () => {
+  assert.equal(doc.chapters.length, 17)
   assert.deepEqual(
     doc.chapters.map((c) => c.title),
     [
@@ -44,6 +44,7 @@ test('16 个章节按顺序切出，标题不带 Markdown 标记', () => {
       '14. 云同步（桌面 ↔ 手机）',
       '15. 应用更新',
       '16. 常见问题',
+      '17. 知识库',
     ],
   )
   for (const c of doc.chapters) assert.ok(c.title.length > 0)

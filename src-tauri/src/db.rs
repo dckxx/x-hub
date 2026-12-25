@@ -253,7 +253,10 @@ fn migrate(conn: &Connection) -> Result<()> {
           tokens_cache_read INTEGER NOT NULL DEFAULT 0,
           tokens_reasoning INTEGER NOT NULL DEFAULT 0,
           -- 会话级累计生成耗时（毫秒），用于计算 TPS（输出 token / 秒）
-          elapsed_ms INTEGER NOT NULL DEFAULT 0
+          elapsed_ms INTEGER NOT NULL DEFAULT 0,
+          -- 知识库问答范围 JSON（null=普通对话；kind=all /
+          -- kind=collection 带 id / kind=document 带 id）
+          kb_scope TEXT
         );
 
         CREATE TABLE IF NOT EXISTS chat_messages (
@@ -294,6 +297,90 @@ fn migrate(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_countdowns_end ON countdowns(end_at);
         CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, id);
         CREATE INDEX IF NOT EXISTS idx_clipboard_updated ON clipboard_history(updated_at DESC);
+        ",
+    )?;
+
+    // ---- 知识库（docs/knowledge-base-builtin-plan.md §5）----
+    // 全部 IF NOT EXISTS：老库启动自动建表；FTS5 用的是 bundled SQLite（已带 FTS5 + trigram）。
+    // 派生数据：kb_chunks 是唯一真相源；kb_chunks_fts 随 chunks 重建，kb_vectors 可随时重算。
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS kb_collections (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL UNIQUE,
+          color TEXT NOT NULL DEFAULT '',
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS kb_documents (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          collection_id INTEGER REFERENCES kb_collections(id) ON DELETE SET NULL,
+          title TEXT NOT NULL,
+          source_kind TEXT NOT NULL DEFAULT 'file',
+          source_url TEXT NOT NULL DEFAULT '',
+          source_note_id INTEGER,
+          file_path TEXT NOT NULL DEFAULT '',
+          mime TEXT NOT NULL DEFAULT '',
+          ext TEXT NOT NULL DEFAULT '',
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          page_count INTEGER,
+          content_hash TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'queued',
+          error TEXT NOT NULL DEFAULT '',
+          chunk_count INTEGER NOT NULL DEFAULT 0,
+          is_favorite INTEGER NOT NULL DEFAULT 0,
+          vector_state TEXT NOT NULL DEFAULT 'none',
+          vector_error TEXT NOT NULL DEFAULT '',
+          context_state TEXT NOT NULL DEFAULT 'none',
+          context_error TEXT NOT NULL DEFAULT '',
+          -- 上次建索引时的切块方式：single / parent_child（设置开关变更后据此提示需重新索引）
+          index_mode TEXT NOT NULL DEFAULT '',
+          progress INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          indexed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_kb_documents_collection ON kb_documents(collection_id);
+        CREATE INDEX IF NOT EXISTS idx_kb_documents_status ON kb_documents(status);
+        CREATE INDEX IF NOT EXISTS idx_kb_documents_hash ON kb_documents(content_hash);
+
+        CREATE TABLE IF NOT EXISTS kb_chunks (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          document_id INTEGER NOT NULL REFERENCES kb_documents(id) ON DELETE CASCADE,
+          ord INTEGER NOT NULL,
+          page INTEGER,
+          heading TEXT NOT NULL DEFAULT '',
+          text TEXT NOT NULL,
+          char_len INTEGER NOT NULL DEFAULT 0,
+          parent_id INTEGER REFERENCES kb_chunks(id) ON DELETE CASCADE,
+          is_parent INTEGER NOT NULL DEFAULT 0,
+          context_prefix TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_kb_chunks_parent ON kb_chunks(parent_id);
+        CREATE INDEX IF NOT EXISTS idx_kb_chunks_doc ON kb_chunks(document_id, ord);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS kb_chunks_fts USING fts5(
+          text, heading, doc_title, tokenize = 'trigram'
+        );
+
+        CREATE TABLE IF NOT EXISTS kb_vectors (
+          chunk_id INTEGER PRIMARY KEY REFERENCES kb_chunks(id) ON DELETE CASCADE,
+          model_key TEXT NOT NULL,
+          dim INTEGER NOT NULL,
+          vec BLOB NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_kb_vectors_model ON kb_vectors(model_key);
+
+        -- kb_chunks 删除（含文档级联、重新索引先清旧块）时同步清 FTS 行；
+        -- recursive_triggers=ON（init/init_in_memory 已开）保证级联也触发这把清理。
+        CREATE TRIGGER IF NOT EXISTS kb_chunks_fts_delete
+        AFTER DELETE ON kb_chunks
+        BEGIN
+          DELETE FROM kb_chunks_fts WHERE rowid = old.id;
+        END;
         ",
     )?;
 
@@ -464,6 +551,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("tokens_cache_read", "INTEGER NOT NULL DEFAULT 0"),
         ("tokens_reasoning", "INTEGER NOT NULL DEFAULT 0"),
         ("elapsed_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("kb_scope", "TEXT"),
     ] {
         if !chat_cols.iter().any(|c| c == col) {
             conn.execute(

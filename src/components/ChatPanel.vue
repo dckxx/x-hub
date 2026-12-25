@@ -3,8 +3,9 @@ import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from 'vue
 import { marked, Renderer } from 'marked'
 import DOMPurify from 'dompurify'
 import { emit as emitTauri, listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { BookmarkPlus, Check, ChevronDown, CircleOff, Copy, MessageSquare, PanelRightClose, Plus, Send, Settings2, Square, X, Zap } from '@lucide/vue'
-import { PLATFORM_ENTRY_NAME, isPlatformModel, isTauri, tauriApi, type AccountStatus, type AgentApprovalAsk, type AppConfig, type ChatMessage, type ChatModelConfig, type ChatSession, type ChatStreamEvent } from '../api/tauri'
+import { BookmarkPlus, BookOpen, Check, ChevronDown, CircleOff, Copy, MessageSquare, PanelRightClose, Plus, Send, Settings2, Square, X, Zap } from '@lucide/vue'
+import { PLATFORM_ENTRY_NAME, isPlatformModel, isTauri, tauriApi, type AccountStatus, type AgentApprovalAsk, type AppConfig, type ChatMessage, type ChatModelConfig, type ChatSession, type ChatStreamEvent, type KbCollection, type KbDocument, type KbResolvedChunk, type KbScope, type KbVectorStatus } from '../api/tauri'
+import { extractKbCitationIds, replaceKbCitations } from '../utils/kbCite'
 import AppSelect from './AppSelect.vue'
 
 const props = defineProps<{
@@ -19,6 +20,7 @@ const emit = defineEmits<{
   (e: 'open-model-settings'): void
   (e: 'open-account-settings'): void
   (e: 'resized', width: number, height: number): void
+  (e: 'open-kb-citation', payload: { documentId: number; chunkId: number }): void
 }>()
 
 const showToast = inject<(msg: string, action?: { label: string; onClick: () => void }) => void>(
@@ -284,6 +286,182 @@ const activeSession = computed(() => sessions.value.find((s) => s.id === activeS
 // 顶部直接显示当前对话标题（未命名时为「新对话」）
 const currentTitle = computed(() => activeSession.value?.title || '新对话')
 
+// ---- 知识库问答（会话级开关 + 范围；检索只发生在 AI 助手） ----
+// 开关状态按会话持久化在 chat_sessions.kb_scope：null=关；有值=开+范围。
+// 真正的工具门控在后端：关时工具清单里没有 kb_search，开启时 scope 由宿主注入。
+const kbScope = ref<KbScope | null>(null)
+const kbCollections = ref<KbCollection[]>([])
+const kbDocuments = ref<KbDocument[]>([])
+const kbVectorStatus = ref<KbVectorStatus | null>(null)
+const kbResolved = ref<Record<number, KbResolvedChunk>>({})
+const kbSourcesByMsg = ref<Record<number, KbResolvedChunk[]>>({})
+let unlistenKb: UnlistenFn | null = null
+let kbReloadTimer: number | undefined
+let kbHydrateSeq = 0
+
+function parseKbScope(raw?: string | null): KbScope | null {
+  if (!raw) return null
+  try {
+    const s = JSON.parse(raw) as { kind?: string; id?: unknown }
+    if (s?.kind === 'all') return { kind: 'all' }
+    if ((s?.kind === 'collection' || s?.kind === 'document') && typeof s.id === 'number') {
+      return { kind: s.kind, id: s.id }
+    }
+  } catch {
+    // 坏值当作关闭（与后端 parse_scope 同口径）
+  }
+  return null
+}
+
+const kbOn = computed(() => kbScope.value !== null)
+const kbScopeValue = computed(() => {
+  const s = kbScope.value
+  if (!s) return 'all'
+  if (s.kind === 'collection') return `c:${s.id}`
+  if (s.kind === 'document') return `d:${s.id}`
+  return 'all'
+})
+const kbScopeOptions = computed(() => {
+  const opts: { value: string; label: string; group: string }[] = [{ value: 'all', label: '全部资料', group: '' }]
+  for (const c of kbCollections.value) opts.push({ value: `c:${c.id}`, label: `集合：《${c.name}》`, group: '集合' })
+  for (const d of kbDocuments.value) opts.push({ value: `d:${d.id}`, label: `文档：《${d.title}》`, group: '文档' })
+  const cur = kbScope.value
+  if (cur?.kind === 'collection' && !kbCollections.value.some((c) => c.id === cur.id)) {
+    opts.push({ value: `c:${cur.id}`, label: `集合 #${cur.id}`, group: '集合' })
+  }
+  if (cur?.kind === 'document' && !kbDocuments.value.some((d) => d.id === cur.id)) {
+    opts.push({ value: `d:${cur.id}`, label: `文档 #${cur.id}`, group: '文档' })
+  }
+  return opts
+})
+const kbScopeLabel = computed(() => {
+  const s = kbScope.value
+  if (!s) return ''
+  if (s.kind === 'collection') return `集合《${kbCollections.value.find((c) => c.id === s.id)?.name ?? `#${s.id}`}》`
+  if (s.kind === 'document') return `文档《${kbDocuments.value.find((d) => d.id === s.id)?.title ?? `#${s.id}`}》`
+  return '全部资料'
+})
+const kbModeLabel = computed(() => (kbVectorStatus.value?.hybridAvailable ? '混合检索' : '关键词检索'))
+
+async function loadKbMeta() {
+  if (!isTauri()) return
+  try {
+    const [cs, docs, st] = await Promise.all([
+      tauriApi.kbCollectionsList(),
+      tauriApi.kbDocumentsList({ status: 'ready', limit: 200 }),
+      tauriApi.kbVectorStatus(),
+    ])
+    kbCollections.value = cs
+    kbDocuments.value = docs
+    kbVectorStatus.value = st
+  } catch {
+    // 知识库元信息加载失败不影响普通对话
+  }
+}
+function scheduleKbMeta() {
+  if (kbReloadTimer) window.clearTimeout(kbReloadTimer)
+  kbReloadTimer = window.setTimeout(() => void loadKbMeta(), 400)
+}
+
+async function setKbScope(scope: KbScope | null) {
+  if (sending.value) return
+  const sid = activeSessionId.value
+  if (!sid) return
+  const prev = kbScope.value
+  kbScope.value = scope
+  try {
+    const s = await tauriApi.setChatSessionKbScope(sid, scope)
+    const idx = sessions.value.findIndex((x) => x.id === s.id)
+    if (idx >= 0) sessions.value = sessions.value.map((x) => (x.id === s.id ? s : x))
+  } catch (e) {
+    kbScope.value = prev
+    showToast(`设置知识库范围失败：${String(e)}`)
+  }
+}
+function toggleKb() {
+  if (sending.value || !activeSessionId.value) return
+  void setKbScope(kbScope.value ? null : { kind: 'all' })
+}
+function onKbScopeSelect(v: string) {
+  if (sending.value) return
+  let scope: KbScope = { kind: 'all' }
+  if (v.startsWith('c:')) scope = { kind: 'collection', id: Number(v.slice(2)) }
+  else if (v.startsWith('d:')) scope = { kind: 'document', id: Number(v.slice(2)) }
+  void setKbScope(scope)
+}
+
+/** 知识库页「用 AI 助手提问 / 问这份资料」入口：当前会话就绪后打开开关并设范围。 */
+async function startKbAsk(scope: KbScope) {
+  if (!isTauri()) return
+  if (!activeSessionId.value) await createSession()
+  await setKbScope(scope)
+  focusInput()
+}
+
+// ---- 回答里的 [[kb:id|标题]] 引用：渲染成 chip；收集来源卡；点引用打开知识库对应片段 ----
+async function hydrateKbSources() {
+  const seq = ++kbHydrateSeq
+  const perMsg: Record<number, number[]> = {}
+  const need = new Set<number>()
+  for (const m of messages.value) {
+    if (m.role !== 'assistant' || m.tool_calls) continue
+    const ids = extractKbCitationIds(m.content)
+    if (!ids.length) continue
+    perMsg[m.id] = ids
+    for (const id of ids) if (!kbResolved.value[id]) need.add(id)
+  }
+  if (need.size) {
+    try {
+      const res = await tauriApi.kbResolveChunks([...need])
+      if (seq !== kbHydrateSeq) return
+      if (res.length) {
+        const next = { ...kbResolved.value }
+        for (const r of res) next[r.chunkId] = r
+        kbResolved.value = next
+      }
+    } catch {
+      // 解析引用失败不阻塞消息展示（chip 仍在，点击时再试）
+    }
+  }
+  if (seq !== kbHydrateSeq) return
+  const cards: Record<number, KbResolvedChunk[]> = {}
+  for (const [mid, ids] of Object.entries(perMsg)) {
+    const arr = ids.map((id) => kbResolved.value[id]).filter((x): x is KbResolvedChunk => !!x)
+    if (arr.length) cards[Number(mid)] = arr
+  }
+  kbSourcesByMsg.value = cards
+}
+
+const kbSummariesByTurn = computed<Record<string, string[]>>(() => {
+  const map: Record<string, string[]> = {}
+  for (const m of messages.value) {
+    if (m.role !== 'tool' || m.tool_name !== 'kb_search' || m.tool_status !== 'ok' || !m.turn_id) continue
+    const firstLine = (m.content || '').split('\n')[0].trim()
+    if (!firstLine) continue
+    if (!map[m.turn_id]) map[m.turn_id] = []
+    map[m.turn_id].push(firstLine)
+  }
+  return map
+})
+function kbSummariesFor(turnId?: string | null): string[] {
+  return turnId ? kbSummariesByTurn.value[turnId] ?? [] : []
+}
+function openKbSource(src: KbResolvedChunk) {
+  emit('open-kb-citation', { documentId: src.documentId, chunkId: src.chunkId })
+}
+
+/** 一轮结束后重拉消息（补齐 tool 行：来源统计要从它们读取）；turnFlow 仍保留实时过程卡片。 */
+async function reloadMessagesAfterTurn(sessionId: number) {
+  try {
+    const all = await tauriApi.listChatMessages(sessionId)
+    if (activeSessionId.value !== sessionId) return
+    messages.value = all
+    await hydrateKbSources()
+  } catch {
+    // 拉取失败保持本地消息（最终回复已显示）
+  }
+}
+
 // 平台额度在对话里是**一个入口**：模型下拉只显示「x-hub 平台」，不逐个列出平台的具体模型
 // ——具体用哪个由后端在多个平台模型之间负载切换（见 src-tauri commands::pick_chat_model）。
 // 自备供应商照旧：按供应商分组逐个列出，用户选哪个就是哪个。
@@ -423,6 +601,8 @@ async function openSession(id: number) {
   // 会话（commitSessionModel 按当前 activeSessionId 落库）
   if (activeSessionId.value !== id) return
   messages.value = msgs
+  kbScope.value = parseKbScope(s?.kb_scope ?? null)
+  void hydrateKbSources()
   // 新会话的时间线从库里重建（历史卡片 + 挂起审批），不带上一会话的实时状态。
   // activeTurnId 不清：切走的会话若回合仍在跑，回来后停止键要接得上
   turnFlow.value = []
@@ -470,6 +650,7 @@ async function deleteSession(id: number) {
     activeSessionId.value = null
     messages.value = []
     streamingContent.value = ''
+    kbScope.value = null
     if (sessions.value.length > 0) await openSession(sessions.value[0].id)
   }
 }
@@ -653,7 +834,10 @@ async function send() {
   let thisTurnId = ''
 
   try {
-    await tauriApi.sendAgentMessage(turnSessionId, content, permMode.value, (e: ChatStreamEvent) => {
+    const kbArg = kbScope.value ? { scope: kbScope.value } : null
+    // 知识库问答固定只读档（后端同样强制）；关 = 与普通对话完全一样
+    const sendPerm = kbArg ? 'readonly' : permMode.value
+    await tauriApi.sendAgentMessage(turnSessionId, content, sendPerm, kbArg, (e: ChatStreamEvent) => {
       const cross = activeSessionId.value !== turnSessionId
       const stopped = !!thisTurnId && stoppedTurns.has(thisTurnId)
       if (e.type === 'chunk') {
@@ -717,6 +901,8 @@ async function send() {
           // 中间过程留在时间线（折叠态）；最终回复按库里的权威消息追加
           messages.value = [...messages.value, e.message]
           streamingContent.value = ''
+          void hydrateKbSources()
+          void reloadMessagesAfterTurn(turnSessionId)
         }
         const idx = sessions.value.findIndex((x) => x.id === e.session.id)
         if (idx >= 0) {
@@ -845,7 +1031,10 @@ mdRenderer.code = ({ text, lang }) => {
 function renderMd(text: string): string {
   if (!text) return ''
   const html = marked.parse(text, { async: false, renderer: mdRenderer }) as string
-  return DOMPurify.sanitize(html)
+  const clean = DOMPurify.sanitize(html)
+  // 引用 token 必须在 DOMPurify **之后** 替换：button 与 data-kb-chunk 是我们自己生成的可信标签；
+  // 标题仍逐个 HTML 转义，防止模型输出里夹带 <script>/属性注入（纯函数口径见 utils/kbCite.ts）。
+  return replaceKbCitations(clean)
 }
 
 // assistant 消息的 Markdown 渲染缓存（按消息 id 惰性缓存）。
@@ -1046,6 +1235,31 @@ async function copyText(text: string): Promise<boolean> {
 // 代码块复制按钮：v-html 内容走事件委托
 async function onBodyClick(e: MouseEvent) {
   const target = e.target as HTMLElement | null
+  // 知识库引用 chip：解析 chunk → 文档并让宿主切到知识库文档详情高亮
+  const cite = target?.closest?.('.kb-cite') as HTMLElement | null
+  if (cite) {
+    const id = Number(cite.dataset.kbChunk)
+    if (!Number.isFinite(id) || id <= 0) return
+    let src = kbResolved.value[id]
+    if (!src) {
+      try {
+        const list = await tauriApi.kbResolveChunks([id])
+        if (list[0]) {
+          src = list[0]
+          kbResolved.value = { ...kbResolved.value, [id]: src }
+        }
+      } catch {
+        showToast('定位引用失败：找不到对应片段')
+        return
+      }
+    }
+    if (!src) {
+      showToast('这条引用对应的片段已不在知识库里')
+      return
+    }
+    emit('open-kb-citation', { documentId: src.documentId, chunkId: id })
+    return
+  }
   const btn = target?.closest?.('.code-copy') as HTMLElement | null
   if (!btn) return
   const block = btn.closest('.code-block')
@@ -1125,7 +1339,7 @@ onMounted(async () => {
     panelHeight.value = h
     emit('resized', w, h)
   }
-  await Promise.all([loadSessions(), loadModels()])
+  await Promise.all([loadSessions(), loadModels(), loadKbMeta()])
   // 模型配置落盘后刷新，两个触发源（约定 33）：① 平台模型清单后台对账（服务端加减模型）；
   // ② 设置页保存供应商 / 切换平台额度开关（`save_chat_models`，2026-12-15 修「增删改供应商后
   // 下拉仍是历史数据」——此前只有 ① 广播，本组件的 models 是私有快照、不读 store）。
@@ -1134,6 +1348,8 @@ onMounted(async () => {
   unlistenModelsChanged = await listen('chat-models-changed', () => {
     void loadModels()
   })
+  // 知识库资料 / 向量状态变了：刷新本会话范围选择器的集合与文档清单、模式小标
+  unlistenKb = await listen('kb-changed', () => scheduleKbMeta())
   if (isWindow.value) focusInput()
 })
 
@@ -1141,7 +1357,9 @@ onBeforeUnmount(() => {
   cancelStreamRender()
   if (copiedTimer) clearTimeout(copiedTimer)
   if (clippedTimer) clearTimeout(clippedTimer)
+  if (kbReloadTimer) window.clearTimeout(kbReloadTimer)
   unlistenModelsChanged?.()
+  unlistenKb?.()
   window.removeEventListener('click', onWindowClick)
   window.removeEventListener('keydown', onWindowKeydown)
   window.removeEventListener('resize', onWindowResize)
@@ -1190,8 +1408,12 @@ defineExpose({
     streamError.value = ''
     turnFlow.value = []
     mdCache.clear()
+    kbSourcesByMsg.value = {}
+    kbResolved.value = {}
   },
   focusInput,
+  /** 从知识库页发起问答：打开本会话的知识库开关并设范围，聚焦输入框 */
+  startKbAsk,
   // ---- 侧栏「AI 助手」视图（mode=view）左栏会话列表的驱动接口 ----
   sessions,
   activeSessionId,
@@ -1289,6 +1511,38 @@ defineExpose({
               <div class="bubble-col">
                 <div v-if="m.role === 'assistant'" class="bubble md" v-html="mdHtml(m)"></div>
                 <div v-else class="bubble">{{ m.content }}</div>
+                <!-- 知识库问答：本轮检索统计（来自 kb_search 工具结果）+ 引用来源卡 -->
+                <div
+                  v-if="m.role === 'assistant' && (kbSummariesFor(m.turn_id).length || kbSourcesByMsg[m.id]?.length)"
+                  class="kb-answer-extra"
+                >
+                  <div v-if="kbSummariesFor(m.turn_id).length" class="kb-turn-stats">
+                    <BookOpen :size="11" aria-hidden="true" />
+                    <span v-for="(s, i) in kbSummariesFor(m.turn_id)" :key="i">{{ s }}</span>
+                  </div>
+                  <div v-if="kbSourcesByMsg[m.id]?.length" class="kb-sources">
+                    <div class="kb-sources-title">来源（{{ kbSourcesByMsg[m.id].length }}）</div>
+                    <button
+                      v-for="src in kbSourcesByMsg[m.id]"
+                      :key="src.chunkId"
+                      type="button"
+                      class="kb-source-card"
+                      :title="`打开《${src.title}》并定位到片段 #${src.chunkId}`"
+                      @click="openKbSource(src)"
+                    >
+                      <span class="kb-src-top">
+                        <span class="kb-src-id">#{{ src.chunkId }}</span>
+                        <span class="kb-src-title">{{ src.title }}</span>
+                      </span>
+                      <span class="kb-src-meta">
+                        {{ src.sourceKind === 'url' ? '网页' : src.sourceKind === 'note' ? '速记' : (src.ext || '文件').toUpperCase() }}
+                        <template v-if="src.page != null"> · 第 {{ src.page }} 页</template>
+                        <template v-if="src.heading"> · {{ src.heading }}</template>
+                      </span>
+                      <span class="kb-src-excerpt">{{ src.excerpt }}</span>
+                    </button>
+                  </div>
+                </div>
                 <div class="msg-actions">
                   <button
                     class="msg-copy"
@@ -1403,6 +1657,12 @@ defineExpose({
         <span class="stat"><span class="stat-label">缓存率</span><b>{{ cacheRate }}%</b></span>
         <span class="stat"><span class="stat-label">速度</span><b>{{ trimZero(tps.toFixed(1)) }} tok/s</b></span>
       </div>
+      <!-- 知识库开启时的明确状态行：检索范围 + 当前降级/增强模式（不反复弹窗警告） -->
+      <div v-if="kbOn && activeSessionId" class="cp-kb-status">
+        <BookOpen :size="12" aria-hidden="true" />
+        <span>本次会话将检索知识库 · {{ kbScopeLabel }}</span>
+        <span class="cp-kb-mode" :class="{ hybrid: kbVectorStatus?.hybridAvailable }">{{ kbModeLabel }}</span>
+      </div>
       <textarea
         ref="inputEl"
         v-model="input"
@@ -1425,16 +1685,42 @@ defineExpose({
             @update:model-value="switchModel"
           />
           <span v-else class="model-empty" @click="openModelSettings">未配置，去设置</span>
-          <!-- 权限档快捷切换（§5）：仅可查看 / 每次都问 / 完全权限 -->
+          <!-- 权限档快捷切换（§5）：仅可查看 / 每次都问 / 完全权限；知识库模式固定只读 -->
           <AppSelect
             class="perm-app-select"
-            :model-value="permMode"
+            :model-value="kbOn ? 'readonly' : permMode"
             :options="permOptions.map((o) => ({ value: o.value, label: o.label, group: '' }))"
             :menu-min-width="140"
-            :disabled="sending"
+            :disabled="sending || kbOn"
             aria-label="AI 权限模式"
-            :title="`AI 权限：${permLabel}`"
+            :title="kbOn ? '知识库问答固定为仅可查看（只读工具、不弹审批）' : `AI 权限：${permLabel}`"
             @update:model-value="(v: string) => (permMode = v as typeof permMode)"
+          />
+        </div>
+        <!-- 会话级知识库开关 + 范围选择（全部 / 集合 / 文档）；持久化在 chat_sessions.kb_scope -->
+        <div class="cp-kb-ctl" :class="{ on: kbOn }">
+          <button
+            type="button"
+            class="cp-kb-toggle"
+            :class="{ on: kbOn }"
+            :aria-pressed="kbOn"
+            :disabled="sending || !activeSessionId"
+            :title="kbOn ? '关闭本会话的知识库检索（下一条消息生效）' : '打开本会话的知识库检索（默认全部资料，下一条消息生效）'"
+            @click="toggleKb"
+          >
+            <BookOpen :size="13" aria-hidden="true" />
+            知识库
+          </button>
+          <AppSelect
+            v-if="kbOn"
+            class="cp-kb-scope"
+            :model-value="kbScopeValue"
+            :options="kbScopeOptions"
+            :menu-min-width="250"
+            :disabled="sending"
+            aria-label="知识库问答范围"
+            title="本次会话检索的知识库范围"
+            @update:model-value="onKbScopeSelect"
           />
         </div>
         <button v-if="sending && activeTurnId && !stopping" class="send stop" title="立即中断本回合（已执行的操作不回滚）" @click="stopTurn">
@@ -2517,5 +2803,198 @@ defineExpose({
 .perm-app-select {
   flex: none;
   font-size: 0.71875rem;
+}
+
+/* ---- 知识库问答：输入区开关/范围、状态行、引用 chip 与来源卡 ---- */
+.cp-input-bar {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+.cp-kb-ctl {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--input-bg);
+}
+.cp-kb-ctl.on {
+  border-color: var(--brand-glow);
+  background: color-mix(in srgb, var(--brand-50) 55%, var(--input-bg));
+}
+.cp-kb-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 0.72rem;
+  padding: 4px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.cp-kb-toggle:hover:not(:disabled) {
+  background: var(--bg-card-soft);
+  color: var(--text-1);
+}
+.cp-kb-toggle.on {
+  color: var(--brand-600);
+  font-weight: 600;
+}
+.cp-kb-toggle:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.cp-kb-ctl :deep(.cp-kb-scope) {
+  width: 118px;
+  min-height: 24px;
+  padding: 2px 6px;
+  border: none;
+  background: transparent;
+  font-size: 0.72rem;
+  flex: none;
+}
+.cp-kb-ctl :deep(.cp-kb-scope:hover) {
+  background: var(--bg-card-soft);
+}
+.cp-kb-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 7px;
+  margin-top: -2px;
+  padding: 0 2px;
+  font-size: 0.7rem;
+  line-height: 1.5;
+  color: var(--brand-600);
+}
+.cp-kb-mode {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-card-soft);
+  color: var(--text-3);
+  font-size: 0.64rem;
+}
+.cp-kb-mode.hybrid {
+  background: var(--brand-50);
+  color: var(--brand-600);
+  font-weight: 600;
+}
+.kb-answer-extra {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.kb-turn-stats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 0.69rem;
+  line-height: 1.5;
+  color: var(--text-3);
+}
+.kb-turn-stats > svg {
+  flex: none;
+  color: var(--brand-500);
+}
+.kb-sources {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+}
+.kb-sources-title {
+  font-size: 0.69rem;
+  color: var(--text-3);
+  font-weight: 600;
+}
+.kb-source-card {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--bg-card-soft);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.kb-source-card:hover {
+  border-color: var(--brand-500);
+  background: color-mix(in srgb, var(--brand-50) 45%, var(--bg-card-soft));
+}
+.kb-src-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.kb-src-id {
+  flex: none;
+  font-size: 0.64rem;
+  font-weight: 700;
+  color: var(--brand-600);
+  font-variant-numeric: tabular-nums;
+}
+.kb-src-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kb-src-meta {
+  font-size: 0.67rem;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kb-src-excerpt {
+  font-size: 0.69rem;
+  line-height: 1.55;
+  color: var(--text-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.bubble.md :deep(.kb-cite) {
+  display: inline;
+  margin: 0 1px;
+  padding: 1px 5px;
+  border: 1px solid var(--brand-glow);
+  border-radius: 5px;
+  background: var(--brand-50);
+  color: var(--brand-600);
+  font-family: inherit;
+  font-size: 0.7em;
+  line-height: 1.5;
+  cursor: pointer;
+  vertical-align: baseline;
+  overflow-wrap: anywhere;
+}
+.bubble.md :deep(.kb-cite:hover) {
+  background: var(--brand-glow);
+  text-decoration: underline;
 }
 </style>

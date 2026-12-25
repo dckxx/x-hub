@@ -1378,8 +1378,82 @@ impl AgentTool for ExtensionToolCall {
     }
 }
 
+/// 知识库检索工具（docs/knowledge-base-builtin-plan.md §7 / §8.1）。
+///
+/// 普通对话（kb_scope=None）时它不在工具清单里（`ToolRegistry::schemas_for_scoped`），
+/// turn 循环还有第二道闸：硬调也拒绝。scope 只由宿主 `ToolCtx` 注入，模型改不了。
+struct KbSearch;
+
+impl AgentTool for KbSearch {
+    fn name(&self) -> &'static str { "kb_search" }
+    fn description(&self) -> &'static str {
+        "在用户的知识库中按关键词找资料片段（返回带 [kb:片段id] 的原文，可直接引用）。\
+仅当本轮开启「知识库问答」模式时使用它；普通对话不要调用。\
+queries 是 2–4 组短关键词/同义词/英文缩写（1–4 项，不要整句照抄）；追问或需要语义检索时用 semantic_query 给完整自然语言重述。\
+最多查 4 次（多篇综合/对比最多 6–8 次），找不到就如实说没有找到，不要编造引用。"
+    }
+    fn level(&self) -> Level { Level::Read }
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "queries": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "description": "1–4 组短关键词/同义词/英文缩写；不要整句照抄"
+                },
+                "semantic_query": {
+                    "type": "string",
+                    "description": "可选：把依赖前文的追问重述成完整自然语言问题；有 Embedding 时用于语义检索"
+                },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 12, "description": "返回几个片段，默认 8" },
+                "document_id": { "type": "integer", "description": "可选：在当前范围内聚焦到某一份资料（必须属于当前 scope）" }
+            },
+            "required": ["queries"]
+        })
+    }
+    fn execute(&self, _args: &Value, _ctx: ToolCtx) -> ToolOutcome {
+        ToolOutcome::err(
+            "知识库检索需要异步执行",
+            "kb_search 只能在 AI 助手知识库模式中调用；请换用其他工具或直接回答。",
+        )
+    }
+    fn prefers_async(&self) -> bool { true }
+    fn execute_async<'a>(&'a self, args: &'a Value, ctx: ToolCtx<'a>) -> Option<futures_util::future::BoxFuture<'a, ToolOutcome>> {
+        let scope = match ctx.kb_scope {
+            Some(s) => s.clone(),
+            None => {
+                return Some(Box::pin(async {
+                    ToolOutcome::err(
+                        "知识库模式未开启",
+                        "当前回合没有开启知识库，不要调用 kb_search；请直接用普通对话能力回答。",
+                    )
+                }))
+            }
+        };
+        let req = match crate::kb::search::request_from_tool_args(args, &scope, ctx.kb_user_query) {
+            Ok(r) => r,
+            Err(e) => return Some(Box::pin(async move { ToolOutcome::err("kb_search 参数错误", e) })),
+        };
+        // search_with_conn 在返回 future 前同步完成全部 DB 读取；future 不借用 ctx
+        let fut = crate::kb::search::search_with_conn(ctx.conn, req);
+        Some(Box::pin(async move {
+            match fut.await {
+                Ok(out) => {
+                    let summary = crate::kb::search::summary_line(&out);
+                    let detail = crate::kb::search::format_for_model(&out);
+                    ToolOutcome::ok(summary, detail)
+                }
+                Err(e) => ToolOutcome::err("知识库检索失败", e),
+            }
+        }))
+    }
+}
+
 pub fn register_all(reg: &mut ToolRegistry) {
-    // 读 15
+    // 读 16
     reg.register(Box::new(ListTodos));
     reg.register(Box::new(SearchNotes));
     reg.register(Box::new(GetNote));
@@ -1393,6 +1467,7 @@ pub fn register_all(reg: &mut ToolRegistry) {
     reg.register(Box::new(GlobalSearch));
     reg.register(Box::new(GetWeather));
     reg.register(Box::new(GetSetting));
+    reg.register(Box::new(KbSearch)); // 知识库问答模式专用；普通对话 tools 清单里不出现
     reg.register(Box::new(ExtensionToolList)); // 扩展桥：静态 Read（实际档位按目标声明）
     reg.register(Box::new(ExtensionToolCall));
     // 写 14
@@ -1429,11 +1504,22 @@ mod tests {
     }
 
     #[test]
-    fn registers_exactly_34_tools() {
+    fn registers_exactly_35_tools() {
         let r = reg();
-        assert_eq!(r.len(), 34, "§5 全量 30 个 + 0.9.0 create_subcategory + get_snippet + 扩展桥 2 个");
+        assert_eq!(r.len(), 35, "§5 全量 30 个 + 0.9.0 create_subcategory + get_snippet + 扩展桥 2 个 + kb_search");
         let read = r.available(crate::agent::approval::PermissionMode::ReadOnly).len();
-        assert_eq!(read, 15, "读 15 个（含扩展桥 extension_tool_list/call，静态 Read）");
+        assert_eq!(read, 16, "读 16 个（含扩展桥 extension_tool_list/call 与 kb_search，静态 Read）");
+    }
+
+    #[test]
+    fn kb_search_is_only_in_tool_schemas_when_kb_mode_enabled() {
+        let r = reg();
+        let with = r.schemas_for_scoped(crate::agent::approval::PermissionMode::ReadOnly, true);
+        let without = r.schemas_for_scoped(crate::agent::approval::PermissionMode::ReadOnly, false);
+        assert!(with.iter().any(|s| s["function"]["name"] == "kb_search"));
+        assert!(!without.iter().any(|s| s["function"]["name"] == "kb_search"));
+        // 普通对话的只读工具数量恰好少 kb_search 一个
+        assert_eq!(with.len(), without.len() + 1);
     }
 
     /// 「要不要查」的工具侧门控（2026-10-21 修「随便说什么都去翻笔记/待办」）。
@@ -1447,7 +1533,7 @@ mod tests {
         let reads = [
             "list_todos", "search_notes", "get_note", "list_notes", "list_resources",
             "list_countdowns", "get_stickies", "list_snippets", "get_snippet",
-            "read_clipboard", "global_search", "get_weather", "get_setting",
+            "read_clipboard", "global_search", "get_weather", "get_setting", "kb_search",
             "extension_tool_list", "extension_tool_call",
         ];
         for name in reads {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Pencil, Plus, Trash2 } from '@lucide/vue'
+import { BookOpen, Pencil, Plus, Trash2 } from '@lucide/vue'
 import type ChatPanel from './ChatPanel.vue'
 import type { ChatSession } from '../api/tauri'
 
@@ -79,6 +79,7 @@ function commitRename() {
         </template>
         <template v-else>
           <span class="cv-item-title" :title="s.title">{{ s.title }}</span>
+          <BookOpen v-if="s.kb_scope" class="cv-kb-mark" :size="12" :stroke-width="2" aria-label="知识库问答" />
           <span class="cv-item-ops" @click.stop>
             <button class="cv-op" type="button" title="重命名" @click="startRename(s)">
               <Pencil :size="12" :stroke-width="2" aria-hidden="true" />
@@ -164,6 +165,11 @@ function commitRename() {
 .cv-item.on .cv-item-title {
   font-weight: 600;
   color: var(--brand-500);
+}
+.cv-kb-mark {
+  flex: none;
+  color: var(--brand-500);
+  opacity: .85;
 }
 .cv-item-ops {
   flex: none;

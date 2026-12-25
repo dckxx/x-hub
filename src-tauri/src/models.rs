@@ -634,6 +634,10 @@ pub struct ChatSession {
     /// 会话级累计生成耗时（毫秒），用于计算 TPS
     #[serde(default)]
     pub elapsed_ms: i64,
+    /// 知识库问答范围 JSON：NULL = 普通对话；{"kind":"all"} /
+    /// {"kind":"collection","id":N} / {"kind":"document","id":N} = 开 + 范围
+    #[serde(default)]
+    pub kb_scope: Option<String>,
 }
 
 /// AI 对话消息（user / assistant / tool；tool 行携带 tool_call_id / tool_name / tool_status）

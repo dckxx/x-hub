@@ -90,7 +90,7 @@ function jumpToSetting(section: SectionId, title: string, attempt = 0) {
     const container = contentRef.value
     if (!container) return
     const hit = Array.from(
-      container.querySelectorAll<HTMLElement>('.setting-name, .theme-label, .sv-subtitle, .guide-h2, .guide-h3')
+      container.querySelectorAll<HTMLElement>('.setting-name, .theme-label, .sv-subtitle, .kbr-title, .kbr-switch-name, .kbr-hint-label, .guide-h2, .guide-h3')
     ).find((el) => el.textContent?.trim() === title)
     // 面板可能还在加载：这一轮找不到就等下一轮（保留搜索词，用户能看到进度）
     if (!hit && attempt < 20) {

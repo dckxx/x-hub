@@ -26,6 +26,7 @@ use serde_json::Value;
 use super::approval::{decide, ApproveAnswer, Decision, Level, PermissionMode, SessionGrants};
 use super::tools::{ToolCtx, ToolOutcome, ToolRegistry};
 use crate::chat::{ChatStreamEvent, ChatUsage, ToolCallRequest};
+use crate::kb::KbScope;
 use crate::models::ChatMessage;
 
 /// 生产命令传 [`MAX_ROUNDS`]；测试传小值验证收尾逻辑
@@ -128,18 +129,50 @@ pub async fn run_agent_turn<K>(
     invoke: &mut dyn ModelInvoke,
     approve: &mut dyn Approver,
     emit: impl FnMut(ChatStreamEvent) -> Result<(), String> + Send,
-    is_cancelled: impl Fn() -> bool,
+    is_cancelled: impl Fn() -> bool + Send + Sync,
     // 生产传 db::open_tool_connection，测试传内存库工厂（工具执行不碰真实数据）
     open_tool_conn: K,
 ) -> Result<TurnArtifacts, (String, TurnArtifacts)>
 where
-    K: Fn() -> std::result::Result<rusqlite::Connection, String>,
+    K: Fn() -> std::result::Result<rusqlite::Connection, String> + Send + Sync,
+{
+    run_agent_turn_with_kb(
+        session_id, turn_id, mode, grants, prompt_on_dangerous_in_full, registry,
+        system_prompt, history, max_rounds, invoke, approve, emit, is_cancelled,
+        open_tool_conn, None, None,
+    )
+    .await
+}
+
+/// 带知识库范围的一轮对话（普通对话 = `kb_scope=None`；`run_agent_turn` 是它的旧包装）。
+/// `kb_scope` 同时决定：工具清单里是否包含 `kb_search`、工具执行时宿主注入的过滤范围。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_agent_turn_with_kb<K>(
+    session_id: i64,
+    turn_id: &str,
+    mode: PermissionMode,
+    grants: &mut SessionGrants,
+    prompt_on_dangerous_in_full: bool,
+    registry: &ToolRegistry,
+    system_prompt: &str,
+    history: Vec<ChatMessage>,
+    max_rounds: usize,
+    invoke: &mut dyn ModelInvoke,
+    approve: &mut dyn Approver,
+    emit: impl FnMut(ChatStreamEvent) -> Result<(), String> + Send,
+    is_cancelled: impl Fn() -> bool + Send + Sync,
+    open_tool_conn: K,
+    kb_scope: Option<&KbScope>,
+    kb_user_query: Option<&str>,
+) -> Result<TurnArtifacts, (String, TurnArtifacts)>
+where
+    K: Fn() -> std::result::Result<rusqlite::Connection, String> + Send + Sync,
 {
     let mut art = TurnArtifacts::default();
     match run_agent_turn_inner(
         session_id, turn_id, mode, grants, prompt_on_dangerous_in_full, registry,
         system_prompt, history, max_rounds, invoke, approve, emit, is_cancelled,
-        open_tool_conn, &mut art,
+        open_tool_conn, kb_scope, kb_user_query, &mut art,
     )
     .await
     {
@@ -162,12 +195,14 @@ async fn run_agent_turn_inner<K>(
     invoke: &mut dyn ModelInvoke,
     approve: &mut dyn Approver,
     mut emit: impl FnMut(ChatStreamEvent) -> Result<(), String> + Send,
-    is_cancelled: impl Fn() -> bool,
+    is_cancelled: impl Fn() -> bool + Send + Sync,
     open_tool_conn: K,
+    kb_scope: Option<&KbScope>,
+    kb_user_query: Option<&str>,
     art: &mut TurnArtifacts,
 ) -> Result<(), String>
 where
-    K: Fn() -> std::result::Result<rusqlite::Connection, String>,
+    K: Fn() -> std::result::Result<rusqlite::Connection, String> + Send + Sync,
 {
     let mut convo: Vec<ChatMessage> = Vec::with_capacity(history.len() + 8);
     convo.push(wire_msg("system", system_prompt.to_string(), turn_id, None, None, None, None));
@@ -181,7 +216,8 @@ where
         art.rounds = round;
 
         // 末轮不下发工具：强制模型收尾（§4 循环上限口径），工具列表空时同样省略字段
-        let tools_json = registry.schemas_for(mode);
+        // 知识库关：kb_search 根本不在清单里（不是让模型自觉别调）
+        let tools_json = registry.schemas_for_scoped(mode, kb_scope.is_some());
         let pass_tools = if round == max_rounds || tools_json.is_empty() {
             None
         } else {
@@ -323,7 +359,9 @@ where
                     execute_call(
                         session_id, turn_id, &call, level, registry, &mut emit,
                         art, &mut convo, &open_tool_conn, &is_cancelled,
-                    )?;
+                        kb_scope, kb_user_query,
+                    )
+                    .await?;
                 }
                 Decision::NeedApproval => {
                     // 事件由循环统一发（Approver 只负责等待答复）；前端渲染内联确认卡片。
@@ -361,7 +399,9 @@ where
                             execute_call(
                                 session_id, turn_id, &call, level, registry,
                                 &mut emit, art, &mut convo, &open_tool_conn, &is_cancelled,
-                            )?;
+                                kb_scope, kb_user_query,
+                            )
+                            .await?;
                         }
                         ApproveAnswer::Always => {
                             // 「本会话内允许这类操作」：只存内存，重启即失效（§5）。
@@ -370,7 +410,9 @@ where
                             execute_call(
                                 session_id, turn_id, &call, level, registry,
                                 &mut emit, art, &mut convo, &open_tool_conn, &is_cancelled,
-                            )?;
+                                kb_scope, kb_user_query,
+                            )
+                            .await?;
                         }
                     }
                 }
@@ -419,18 +461,20 @@ where
 /// 事件发送失败（前端窗口已销毁）向上传播终止回合——纯工具轮的 Chunk 增量可能一条
 /// 都没有，不传播的话循环会对着死通道空转完 MAX_ROUNDS 轮模型调用
 #[allow(clippy::too_many_arguments)]
-fn execute_call(
+async fn execute_call(
     // 预留给 #t45 的工具上下文（如会话级作用域）；当前执行路径未用
     _session_id: i64,
     turn_id: &str,
     call: &ToolCallRequest,
     level: Level,
     registry: &ToolRegistry,
-    emit: &mut dyn FnMut(ChatStreamEvent) -> Result<(), String>,
+    emit: &mut (dyn FnMut(ChatStreamEvent) -> Result<(), String> + Send),
     art: &mut TurnArtifacts,
     convo: &mut Vec<ChatMessage>,
-    open_conn: &dyn Fn() -> std::result::Result<rusqlite::Connection, String>,
-    is_cancelled: &dyn Fn() -> bool,
+    open_conn: &(dyn Fn() -> std::result::Result<rusqlite::Connection, String> + Send + Sync),
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    kb_scope: Option<&KbScope>,
+    kb_user_query: Option<&str>,
 ) -> Result<(), String> {
     emit(ChatStreamEvent::ToolCall {
         turn_id: turn_id.to_string(),
@@ -439,7 +483,7 @@ fn execute_call(
         args: call.arguments.clone(),
         level: level.as_str().to_string(),
     })?;
-    let outcome = run_tool(registry, call, open_conn, is_cancelled);
+    let outcome = run_tool(registry, call, open_conn, is_cancelled, kb_scope, kb_user_query).await;
     log::info!(
         "[agent:{turn_id}] 工具 {} {}",
         call.name,
@@ -456,11 +500,13 @@ fn execute_call(
 }
 
 /// 解析参数并执行；任何一层失败都变成 err 形态的工具结果（模型自行纠错，§4）
-fn run_tool(
+async fn run_tool(
     registry: &ToolRegistry,
     call: &ToolCallRequest,
-    open_conn: &dyn Fn() -> std::result::Result<rusqlite::Connection, String>,
-    is_cancelled: &dyn Fn() -> bool,
+    open_conn: &(dyn Fn() -> std::result::Result<rusqlite::Connection, String> + Send + Sync),
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    kb_scope: Option<&KbScope>,
+    kb_user_query: Option<&str>,
 ) -> ToolOutcome {
     let tool = match registry.get(&call.name) {
         Some(t) => t,
@@ -471,6 +517,13 @@ fn run_tool(
             )
         }
     };
+    // 第二道闸：即使模型硬调 kb_search，普通对话（无 scope）也不执行
+    if call.name == "kb_search" && kb_scope.is_none() {
+        return ToolOutcome::err(
+            "知识库模式未开启",
+            "当前回合没有开启知识库，不要调用 kb_search；请直接用普通对话能力回答。",
+        );
+    }
     // 空参数串（无参工具常见）按 {} 处理
     let args: Value = if call.arguments.trim().is_empty() {
         Value::Object(serde_json::Map::new())
@@ -486,10 +539,24 @@ fn run_tool(
         }
     };
     // 循环跨 await 不能持 DbState 锁：工具执行用调用方注入的短连接工厂
-    match open_conn() {
-        Ok(conn) => tool.execute(&args, ToolCtx::new(&conn).with_cancel(is_cancelled)),
-        Err(e) => ToolOutcome::err(format!("打开本地数据库失败：{e}"), String::new()),
+    let conn = match open_conn() {
+        Ok(c) => c,
+        Err(e) => return ToolOutcome::err(format!("打开本地数据库失败：{e}"), String::new()),
+    };
+    let ctx = ToolCtx::new(&conn)
+        .with_cancel(is_cancelled)
+        .with_kb(kb_scope, kb_user_query);
+    if tool.prefers_async() {
+        if let Some(fut) = tool.execute_async(&args, ctx) {
+            let out = fut.await;
+            return out;
+        }
+        return ToolOutcome::err(
+            format!("工具 {} 需要异步执行但未提供异步实现", call.name),
+            String::new(),
+        );
     }
+    tool.execute(&args, ctx)
 }
 
 /// 把工具结果发事件 + 追加进 convo / pending（tool 消息与调用成对，§4② 铁律）
@@ -499,7 +566,7 @@ fn push_tool_result(
     call: &ToolCallRequest,
     outcome: &ToolOutcome,
     status: &str,
-    emit: &mut dyn FnMut(ChatStreamEvent) -> Result<(), String>,
+    emit: &mut (dyn FnMut(ChatStreamEvent) -> Result<(), String> + Send),
     art: &mut TurnArtifacts,
     convo: &mut Vec<ChatMessage>,
 ) -> Result<(), String> {
@@ -509,7 +576,7 @@ fn push_tool_result(
     } else {
         outcome.detail.clone()
     };
-    let for_model = crate::agent::tools::cap_for_model(&full);
+    let for_model = crate::agent::tools::cap_for_tool(&call.name, &full);
     let msg = PendingMessage {
         role: "tool".into(),
         content: for_model,
@@ -710,6 +777,28 @@ mod tests {
         // 消息数 = system + user
         assert_eq!(seen.lock().unwrap()[0], (2, None));
         assert_eq!(*events.lock().unwrap(), vec!["chunk".to_string()]);
+    }
+
+    /// 普通对话（kb_scope=None）：模型硬调 kb_search 也拒绝执行（第二道闸，不只靠清单过滤）。
+    #[tokio::test]
+    async fn kb_search_is_rejected_when_kb_mode_is_off() {
+        let mut grants = SessionGrants::default();
+        let (mut model, _seen) = Scripted::new(vec![
+            round_with("查一下", vec![call("c1", "kb_search", r#"{"queries":["年付"]}"#)]),
+            reply("没有找到"),
+        ]);
+        let mut approve = Nop;
+        let (emit, events) = collector();
+        let art = run_agent_turn(
+            SID, TURN, PermissionMode::ReadOnly, &mut grants, false,
+            crate::agent::tools::global(), "sys", vec![], 3, &mut model, &mut approve,
+            emit, || false, mem_conn,
+        )
+        .await
+        .expect("回合应正常结束");
+        assert_eq!(art.tool_count, 0, "普通对话不得成功执行 kb_search");
+        assert_eq!(art.final_reply.as_deref(), Some("没有找到"));
+        assert!(events.lock().unwrap().iter().any(|e| e.contains("知识库模式未开启")), "{:?}", events.lock().unwrap());
     }
 
     #[tokio::test]

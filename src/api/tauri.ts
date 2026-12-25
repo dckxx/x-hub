@@ -413,6 +413,17 @@ export interface AppConfig {
   weather_lng: number // 天气经度缓存
   quote_source: string // 名言来源：online / local
   chat_models: ChatModelConfig[]
+  /** 知识库检索增强配置（只经 embedding_* / rerank_* / kb_enhancement_settings_save 命令写盘；Key 不在配置里） */
+  embedding_provider_name?: string
+  embedding_base_url?: string
+  embedding_model?: string
+  embedding_dim?: number | null
+  rerank_provider_name?: string
+  rerank_base_url?: string
+  rerank_model?: string
+  knowledge_context_enabled?: boolean
+  knowledge_context_model?: string
+  knowledge_parent_child_enabled?: boolean
   chat_panel_width: number
   chat_panel_open: boolean
   /** AI 对话面板透明度（0.5–1.0，设置中可调） */
@@ -1238,6 +1249,232 @@ export interface SystemInfo {
   cpuThreads: number
 }
 
+/** 知识库问答范围（chat_sessions.kb_scope 与 send_agent_message 的 kb 参数共用） */
+export type KbScope =
+  | { kind: 'all'; id?: number | null }
+  | { kind: 'collection'; id: number }
+  | { kind: 'document'; id: number }
+
+export interface KbAskArgs {
+  scope: KbScope
+}
+
+export interface KbCollection {
+  id: number
+  name: string
+  color: string
+  sortOrder: number
+  createdAt: string
+  updatedAt: string
+  documentCount: number
+}
+
+export type KbDocumentStatus = 'queued' | 'parsing' | 'indexing' | 'ready' | 'needs_ocr' | 'failed'
+
+export interface KbDocument {
+  id: number
+  collectionId: number | null
+  collectionName: string | null
+  title: string
+  sourceKind: 'file' | 'url' | 'note' | string
+  sourceUrl: string
+  sourceNoteId: number | null
+  filePath: string
+  mime: string
+  ext: string
+  sizeBytes: number
+  pageCount: number | null
+  contentHash: string
+  status: KbDocumentStatus | string
+  error: string
+  chunkCount: number
+  isFavorite: boolean
+  vectorState: 'none' | 'pending' | 'ready' | 'failed' | 'stale' | string
+  vectorError: string
+  contextState: 'none' | 'pending' | 'ready' | 'failed' | 'stale' | string
+  contextError: string
+  progress: number
+  createdAt: string
+  updatedAt: string
+  indexedAt: string | null
+}
+
+export interface KbChunk {
+  id: number
+  documentId: number
+  ord: number
+  page: number | null
+  heading: string
+  text: string
+  charLen: number
+  parentId: number | null
+  isParent: boolean
+  contextPrefix: string
+}
+
+export interface KbDocumentDetail {
+  document: KbDocument
+  chunks: KbChunk[]
+}
+
+export interface KbOverview {
+  docCount: number
+  chunkCount: number
+  collectionCount: number
+  lastIndexedAt: string | null
+  statusCounts: Record<string, number>
+}
+
+export interface KbAddDuplicate {
+  source: string
+  documentId: number
+  title: string
+}
+
+export interface KbAddError {
+  source: string
+  error: string
+}
+
+export interface KbAddResult {
+  docIds: number[]
+  duplicates: KbAddDuplicate[]
+  errors: KbAddError[]
+}
+
+export interface KbImportableNote {
+  id: number
+  title: string
+  updatedAt: string
+  snippet: string
+}
+
+export interface KbResolvedChunk {
+  chunkId: number
+  documentId: number
+  title: string
+  sourceKind: string
+  ext: string
+  page: number | null
+  heading: string
+  parentId: number | null
+  excerpt: string
+}
+
+export interface EmbeddingSettingsView {
+  providerName: string
+  baseUrl: string
+  model: string
+  dim: number | null
+  hasApiKey: boolean
+  configured: boolean
+  ready: boolean
+}
+
+export interface EmbeddingInput {
+  providerName: string
+  baseUrl: string
+  model: string
+  apiKey: string
+  dim?: number | null
+}
+
+export interface EmbeddingTestResult {
+  ok: boolean
+  dim: number | null
+  error: string | null
+}
+
+export interface RerankSettingsView {
+  providerName: string
+  baseUrl: string
+  model: string
+  hasApiKey: boolean
+  configured: boolean
+}
+
+export interface RerankInput {
+  providerName: string
+  baseUrl: string
+  model: string
+  apiKey: string
+}
+
+export interface RerankTestResult {
+  ok: boolean
+  count: number | null
+  error: string | null
+}
+
+export interface KbVectorStatus {
+  configured: boolean
+  ready: boolean
+  hasKey: boolean
+  model: string
+  dim: number | null
+  pendingDocs: number
+  staleDocs: number
+  failedDocs: number
+  noneDocs: number
+  missingDocs: number
+  totalDocs: number
+  readyDocs: number
+  vectorsReady: boolean
+  hybridAvailable: boolean
+  lastError: string | null
+  rerankConfigured: boolean
+}
+
+export interface KbEnhancementStatus {
+  parentChildEnabled: boolean
+  contextEnabled: boolean
+  contextModel: string
+  layoutMismatchDocs: number
+  contextOffMismatchDocs: number
+  contextPendingDocs: number
+  contextFailedDocs: number
+  contextReadyDocs: number
+  contextMissingDocs: number
+}
+
+export interface KbSearchHit {
+  chunkId: number
+  documentId: number
+  title: string
+  sourceKind: string
+  ext: string
+  page: number | null
+  heading: string
+  text: string
+  context: string | null
+  parentId: number | null
+  score: number
+  rrf: number
+  keywordRrf: number
+  keywordScore: number | null
+  vectorScore: number | null
+  vectorRank: number | null
+  rerankScore: number | null
+  via: 'fts' | 'vector' | 'both' | string
+}
+
+export interface KbSearchOutcome {
+  hits: KbSearchHit[]
+  mode: 'keyword' | 'hybrid' | string
+  rerank: 'skipped' | 'applied' | 'failed' | string
+  degraded: string[]
+  scopeTotalDocs: number
+  hitDocs: number
+  candidateCount: number
+  elapsedMs: number
+  limit: number
+  queries: string[]
+  scopeLabel: string
+  semanticQuery: string | null
+  embeddingConfigured: boolean
+  vectorCandidates: number
+}
+
 export interface ChatSession {
   id: number
   title: string
@@ -1251,6 +1488,8 @@ export interface ChatSession {
   tokens_reasoning: number
   /** 会话级累计生成耗时（毫秒），用于计算 TPS */
   elapsed_ms: number
+  /** 知识库问答范围 JSON（null=普通对话；有值=开 + 范围） */
+  kb_scope?: string | null
 }
 
 export interface ChatMessage {
@@ -1920,6 +2159,9 @@ export const tauriApi = {
     invoke<ChatSession>('rename_chat_session', { id, title }),
   setChatSessionModel: (id: number, modelName: string) =>
     invoke<ChatSession>('set_chat_session_model', { id, modelName }),
+  /** 设置会话级知识库范围（null=关闭）；返回更新后的会话（含规范化后的 kb_scope JSON） */
+  setChatSessionKbScope: (sessionId: number, kbScope: KbScope | null) =>
+    invoke<ChatSession>('set_chat_session_kb_scope', { sessionId, kbScope }),
   listChatMessages: (sessionId: number) =>
     invoke<ChatMessage[]>('list_chat_messages', { sessionId }),
   sendChatMessage: (
@@ -1937,6 +2179,7 @@ export const tauriApi = {
     sessionId: number,
     content: string,
     permissionMode: 'readonly' | 'ask' | 'full' | null,
+    kb: KbAskArgs | null,
     onEvent: (e: ChatStreamEvent) => void,
   ) => {
     const channel = new Channel<ChatStreamEvent>()
@@ -1945,6 +2188,7 @@ export const tauriApi = {
       sessionId,
       content,
       permissionMode,
+      kb,
       onEvent: channel,
     })
   },
@@ -2222,6 +2466,78 @@ export const tauriApi = {
   /** 桥 API 统一分发：扩展 iframe 经主窗口转发调用 */
   xhubCall: (extId: string, namespace: string, method: string, args: unknown) =>
     invoke<unknown>('xhub_call', { extId, namespace, method, args }),
+  // ---- 知识库（docs/knowledge-base-builtin-plan.md）----
+  kbOverview: () => invoke<KbOverview>('kb_overview'),
+  kbCollectionsList: () => invoke<KbCollection[]>('kb_collections_list'),
+  kbCollectionCreate: (name: string, color = '') =>
+    invoke<KbCollection>('kb_collection_create', { name, color }),
+  kbCollectionUpdate: (id: number, name: string, color?: string) =>
+    invoke<KbCollection>('kb_collection_update', { id, name, color: color ?? null }),
+  kbCollectionDelete: (id: number) => invoke<void>('kb_collection_delete', { id }),
+  kbDocumentsList: (opts: {
+    collectionId?: number | null
+    filter?: 'favorite' | 'recent' | 'uncategorized' | null
+    kind?: string | null
+    status?: string | null
+    query?: string | null
+    limit?: number
+    offset?: number
+  } = {}) =>
+    invoke<KbDocument[]>('kb_documents_list', {
+      collectionId: opts.collectionId ?? null,
+      filter: opts.filter ?? null,
+      kind: opts.kind ?? null,
+      status: opts.status ?? null,
+      query: opts.query ?? null,
+      limit: opts.limit ?? null,
+      offset: opts.offset ?? null,
+    }),
+  kbDocumentDetail: (id: number) => invoke<KbDocumentDetail>('kb_document_detail', { id }),
+  kbSetFavorite: (id: number, on: boolean) =>
+    invoke<boolean>('kb_set_favorite', { id, on }),
+  kbAddFiles: (paths: string[], collectionId?: number | null) =>
+    invoke<KbAddResult>('kb_add_files', { paths, collectionId: collectionId ?? null }),
+  kbAddUrl: (url: string, collectionId?: number | null) =>
+    invoke<KbAddResult>('kb_add_url', { url, collectionId: collectionId ?? null }),
+  kbAddNotes: (noteIds: number[], collectionId?: number | null) =>
+    invoke<KbAddResult>('kb_add_notes', { noteIds, collectionId: collectionId ?? null }),
+  kbImportableNotes: () => invoke<KbImportableNote[]>('kb_importable_notes'),
+  kbRetryDocument: (id: number) => invoke<void>('kb_retry_document', { id }),
+  kbReindexDocument: (id: number) => invoke<void>('kb_reindex_document', { id }),
+  kbDeleteDocument: (id: number) => invoke<void>('kb_delete_document', { id }),
+  kbResolveChunks: (ids: number[]) => invoke<KbResolvedChunk[]>('kb_resolve_chunks', { ids }),
+  embeddingSettingsGet: () => invoke<EmbeddingSettingsView>('embedding_settings_get'),
+  embeddingTest: (cfg: EmbeddingInput) =>
+    invoke<EmbeddingTestResult>('embedding_test', { cfg }),
+  embeddingSettingsSave: (input: EmbeddingInput) =>
+    invoke<EmbeddingSettingsView>('embedding_settings_save', { input }),
+  embeddingSettingsClear: () => invoke<EmbeddingSettingsView>('embedding_settings_clear'),
+  kbVectorStatus: () => invoke<KbVectorStatus>('kb_vector_status'),
+  kbRevectorizeAll: () => invoke<number>('kb_revectorize_all'),
+  rerankSettingsGet: () => invoke<RerankSettingsView>('rerank_settings_get'),
+  rerankTest: (cfg: RerankInput) => invoke<RerankTestResult>('rerank_test', { cfg }),
+  rerankSettingsSave: (input: RerankInput) =>
+    invoke<RerankSettingsView>('rerank_settings_save', { input }),
+  rerankSettingsClear: () => invoke<RerankSettingsView>('rerank_settings_clear'),
+  kbEnhancementStatus: () => invoke<KbEnhancementStatus>('kb_enhancement_status'),
+  kbEnhancementSettingsSave: (input: {
+    contextEnabled: boolean
+    contextModel: string
+    parentChildEnabled: boolean
+  }) => invoke<KbEnhancementStatus>('kb_enhancement_settings_save', input),
+  kbContextGenerateAll: () => invoke<number>('kb_context_generate_all'),
+  kbReindexAll: () => invoke<number>('kb_reindex_all'),
+  kbDebugSearch: (input: {
+    query: string
+    queries?: string[] | null
+    scope?: KbScope | null
+    limit?: number
+  }) => invoke<KbSearchOutcome>('kb_debug_search', {
+    query: input.query,
+    queries: input.queries ?? null,
+    scope: input.scope ?? null,
+    limit: input.limit ?? null,
+  }),
   // ---- 云同步（docs/sync-protocol.md §8.3 的 9 条命令）----
   /** 同步总状态（SyncPanel 首屏） */
   syncStatus: () => invoke<SyncStatus>('sync_status'),

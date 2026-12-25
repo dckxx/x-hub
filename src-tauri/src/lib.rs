@@ -20,7 +20,10 @@ mod countdown_ticker;
 mod countdown_window;
 mod db;
 mod extension;
+mod embedding;
 mod ext_protocol;
+mod kb;
+mod rerank;
 mod export_render;
 mod favicon;
 mod feedback;
@@ -186,6 +189,12 @@ fn apply_pending_restore(app_data: &std::path::Path) {
     if restore_icons.exists() {
         let _ = std::fs::remove_dir_all(app_data.join("icons"));
         let _ = std::fs::rename(&restore_icons, app_data.join("icons"));
+    }
+    // 知识库原文件副本（kb/files/…；向量与片段在 app.db 已随库恢复）
+    let restore_kb = app_data.join("restore_kb");
+    if restore_kb.exists() {
+        let _ = std::fs::remove_dir_all(app_data.join("kb"));
+        let _ = std::fs::rename(&restore_kb, app_data.join("kb"));
     }
     let _ = std::fs::remove_file(&flag);
     log::info!("已应用待恢复的数据");
@@ -802,6 +811,8 @@ pub fn run() {
             app.manage(ext_protocol::DevExtensionDirs::default());
             // 本机源码目录重放：资产作用域放行不落盘，重启必须按配置重新放行
             extension::apply_dev_extensions(app.handle());
+
+            crate::kb::jobs::start(app.handle().clone());
 
             // 速记改造启动维护（幂等、轻量）：按保留天数清回收站 + 存量笔记补建双链索引。
             // 延后 15s：避开启动期 DB 锁争抢（与图标清扫同节奏）。
@@ -1471,6 +1482,7 @@ pub fn run() {
             commands::delete_chat_session,
             commands::rename_chat_session,
             commands::set_chat_session_model,
+            commands::set_chat_session_kb_scope,
             commands::list_chat_messages,
             commands::send_chat_message,
     commands::send_agent_message,
@@ -1631,6 +1643,38 @@ pub fn run() {
             floating_ball::floating_ball_context_menu,
             floating_ball::floating_ball_reapply,
             commands::get_theme_config,
+            // ---- 知识库（docs/knowledge-base-builtin-plan.md）----
+            crate::kb::commands::kb_overview,
+            crate::kb::commands::kb_collections_list,
+            crate::kb::commands::kb_collection_create,
+            crate::kb::commands::kb_collection_update,
+            crate::kb::commands::kb_collection_delete,
+            crate::kb::commands::kb_documents_list,
+            crate::kb::commands::kb_document_detail,
+            crate::kb::commands::kb_set_favorite,
+            crate::kb::commands::kb_add_files,
+            crate::kb::commands::kb_add_url,
+            crate::kb::commands::kb_add_notes,
+            crate::kb::commands::kb_importable_notes,
+            crate::kb::commands::kb_retry_document,
+            crate::kb::commands::kb_reindex_document,
+            crate::kb::commands::kb_delete_document,
+            crate::kb::commands::kb_resolve_chunks,
+            crate::kb::commands::embedding_settings_get,
+            crate::kb::commands::embedding_test,
+            crate::kb::commands::embedding_settings_save,
+            crate::kb::commands::embedding_settings_clear,
+            crate::kb::commands::kb_vector_status,
+            crate::kb::commands::kb_revectorize_all,
+            crate::kb::commands::rerank_settings_get,
+            crate::kb::commands::rerank_test,
+            crate::kb::commands::rerank_settings_save,
+            crate::kb::commands::rerank_settings_clear,
+            crate::kb::commands::kb_enhancement_status,
+            crate::kb::commands::kb_enhancement_settings_save,
+            crate::kb::commands::kb_context_generate_all,
+            crate::kb::commands::kb_reindex_all,
+            crate::kb::commands::kb_debug_search,
             // macOS 隐私权限（辅助功能 / 屏幕录制）：状态查询 + 跳系统设置面板
             commands::macos_permission_status,
             commands::macos_open_privacy_pane,

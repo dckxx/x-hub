@@ -17,6 +17,8 @@ export const SECTIONS = [
   { id: 'ai', label: '面板' },
   { id: 'credit', label: '额度' },
   { id: 'providers', label: '供应商' },
+  // 知识库检索增强（Embedding / Rerank / 上下文前缀 / 父子分块；docs/knowledge-base-builtin-plan.md §9）
+  { id: 'kb-retrieval', label: '知识库检索' },
   { id: 'suda', label: '速达' },
   { id: 'notes', label: '速记' },
   { id: 'appearance', label: '外观' },
@@ -75,6 +77,7 @@ export const SECTION_GROUP: Record<SectionId, GroupId> = {
   ai: 'ai',
   credit: 'ai',
   providers: 'ai',
+  'kb-retrieval': 'ai',
   suda: 'features',
   notes: 'features',
   clipboard: 'features',

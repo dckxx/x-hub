@@ -12,6 +12,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { isPlatformModel, isTauri, tauriApi, PLATFORM_ENTRY_NAME, type AccountStatus, type ChatModelConfig } from '../../api/tauri';
 import AppSelect from '../AppSelect.vue';
 import AiProviders from '../AiProviders.vue';
+import KbRetrievalSettings from './KbRetrievalSettings.vue';
 import { useStore } from '../../stores/workbench';
 
 const showToast = inject<(msg: string) => void>('showToast', () => {})
@@ -411,6 +412,10 @@ onBeforeUnmount(() => {
     <!-- platformModels 经 prop 回传：供应商保存是整体覆盖写，平台条目必须原样带回 -->
     <AiProviders :platform-models="platformModels" />
   </section>
+
+  <!-- 知识库检索增强（Embedding / Rerank / 上下文前缀 / 父子分块；docs/knowledge-base-builtin-plan.md §9）。
+       分区与 sv-sec 标题在 KbRetrievalSettings.vue 内（settings-index 生成器按 sv-sec 切块扫描）。 -->
+  <KbRetrievalSettings />
 </template>
 
 <style scoped>

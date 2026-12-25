@@ -24,11 +24,11 @@ import { isTauri, tauriApi } from '../api/tauri'
 import { effectiveKeepAliveIds } from '../utils/extensionKeepAlive'
 import { useTitlebarWidget } from '../composables/useTitlebarWidget'
 import { convertFileSrc } from '@tauri-apps/api/core'
-import type { Countdown, ExtensionEntry, Note, RecorderResult, Resource, Todo } from '../api/tauri'
+import type { Countdown, ExtensionEntry, KbScope, Note, RecorderResult, Resource, Todo } from '../api/tauri'
 import { playChime } from '../utils/chime'
 import { hasFloatingSurface } from '../utils/floatingSurface'
 import { isTargetMissingError } from '../utils/launchError'
-import { FileText, FolderOpen, LayoutDashboard, ListTodo, MessageSquare, MoreHorizontal, Puzzle, Settings, ChevronLeft, ChevronRight } from '@lucide/vue'
+import { FileText, FolderOpen, LayoutDashboard, Library, ListTodo, MessageSquare, MoreHorizontal, Puzzle, Settings, ChevronLeft, ChevronRight } from '@lucide/vue'
 import type { Component } from 'vue'
 import { useTheme } from '../composables/useTheme'
 import { broadcastThemeToFrames } from '../composables/themeTokens'
@@ -48,6 +48,8 @@ import type ChatPanelComponent from '../components/ChatPanel.vue'
 // 大体量/低频视图异步分包按需加载，缩小首屏主 chunk
 // 速记视图：两栏容器（NoteFolderTree 树 + NoteEditor，编辑器在其内部异步分包）
 const SpeednoteView = defineAsyncComponent(() => import('../components/SpeednoteView.vue'))
+// 知识库视图：资料库 / 文档详情 / 添加资料 / 检索测试（按需分包）
+const KnowledgeBaseView = defineAsyncComponent(() => import('../components/kb/KnowledgeBaseView.vue'))
 const GlobalSearch = defineAsyncComponent(() => import('../components/GlobalSearch.vue'))
 // 待办视图：自带编辑弹层 / 确认弹窗 / 日期时间字段，体量大且非首屏，同样按需分包
 const TodoView = defineAsyncComponent(() => import('../components/TodoView.vue'))
@@ -126,6 +128,7 @@ const navigation = [
   { id: 'dashboard', label: '工作台', icon: LayoutDashboard },
   { id: 'todos', label: '待办', icon: ListTodo },
   { id: 'notes', label: '速记', icon: FileText },
+  { id: 'kb', label: '知识库', icon: Library },
   { id: 'suda', label: '速达', icon: FolderOpen },
   { id: 'chat', label: 'AI 助手', icon: MessageSquare },
 ] as const
@@ -151,6 +154,8 @@ function onNavClick(id: ViewId) {
     enterChatView()
     return
   }
+  // 用户主动从侧栏进入知识库 = 看资料库首页（不重放上一次引用跳转）
+  if (id === 'kb') kbOpenRequest.value = null
   activeView.value = id
 }
 
@@ -164,6 +169,39 @@ function enterChatView() {
     persistChatPanelSize()
   }
   activeView.value = 'chat'
+}
+
+// ---- 知识库 ↔ AI 助手 ----
+// 知识库页只做资料管理与跳转；问答统一在 AI 助手（带 scope 的「知识库」开关）。
+// 入口一：知识库页「用 AI 助手提问」/「问这份资料」→ 切 AI 助手并设置本次会话的 scope。
+// 入口二：AI 回答里的引用 / 来源卡 → 切知识库并通过 openRequest（含 chunkId）定位高亮。
+const kbOpenRequest = ref<{ documentId: number; chunkId?: number | null; nonce: number } | null>(null)
+let kbOpenNonce = 0
+
+async function waitChatPanelReady(timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (chatPanelRef.value) return chatPanelRef.value
+    await new Promise((r) => setTimeout(r, 40))
+  }
+  return null
+}
+
+async function onKbAsk(scope: KbScope) {
+  enterChatView()
+  const panel = await waitChatPanelReady()
+  if (!panel) return
+  try {
+    await panel.startKbAsk(scope)
+  } catch (e) {
+    // ChatPanel 内部会 toast；这里只避免未处理 rejection
+    console.warn('开启知识库问答失败', e)
+  }
+}
+
+function onKbCitation(payload: { documentId: number; chunkId: number }) {
+  kbOpenRequest.value = { documentId: payload.documentId, chunkId: payload.chunkId, nonce: ++kbOpenNonce }
+  activeView.value = 'kb'
 }
 
 // ---- 扩展打开：扩展中心点开某个扩展 → 主区渲染扩展入口（view 形态） ----
@@ -1627,6 +1665,14 @@ provide('showToast', showToast)
         <!-- 速记：三栏视图（文件夹树 / 列表 / 编辑器，docs/speednote-plan.md） -->
         <SpeednoteView v-else-if="activeView === 'notes'" ref="speednoteRef" class="view view-notes" />
 
+        <!-- 知识库：资料库 / 文档详情 / 添加资料（问答统一在 AI 助手） -->
+        <KnowledgeBaseView
+          v-else-if="activeView === 'kb'"
+          class="view view-kb"
+          :open-request="kbOpenRequest"
+          @ask="onKbAsk"
+        />
+
         <!-- 速达：独立视图 -->
         <section v-else-if="activeView === 'suda'" class="view view-suda" tabindex="-1" aria-label="速达">
           <Suda />
@@ -1746,6 +1792,7 @@ provide('showToast', showToast)
               @toggle="onChatToggle"
               @open-model-settings="onOpenChatSettings"
               @open-account-settings="onOpenAccountSettings"
+              @open-kb-citation="onKbCitation"
               @resized="onChatPanelResized"
             />
           </div>

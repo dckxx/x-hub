@@ -3,7 +3,7 @@ use crate::repo::now;
 use rusqlite::{params, Connection, OptionalExtension, Result};
 
 const SESSION_COLS: &str =
-    "id, title, model_name, created_at, updated_at, tokens_input, tokens_output, tokens_cache_read, tokens_reasoning, elapsed_ms";
+    "id, title, model_name, created_at, updated_at, tokens_input, tokens_output, tokens_cache_read, tokens_reasoning, elapsed_ms, kb_scope";
 
 const MESSAGE_COLS: &str =
     "id, session_id, turn_id, role, content, tool_calls, tool_call_id, tool_name, tool_status, created_at";
@@ -53,6 +53,15 @@ pub fn set_session_model(conn: &Connection, id: i64, model_name: &str) -> Result
     conn.execute(
         "UPDATE chat_sessions SET model_name = ?1, updated_at = ?2 WHERE id = ?3",
         params![model_name, now(), id],
+    )?;
+    get_session(conn, id)
+}
+
+/// 设置会话级知识库范围（NULL = 关闭）。不改 updated_at：切开关不应把会话顶到列表最前。
+pub fn set_session_kb_scope(conn: &Connection, id: i64, scope: Option<&str>) -> Result<ChatSession> {
+    conn.execute(
+        "UPDATE chat_sessions SET kb_scope = ?1 WHERE id = ?2",
+        params![scope, id],
     )?;
     get_session(conn, id)
 }
@@ -199,6 +208,7 @@ fn row_to_session(row: &rusqlite::Row) -> Result<ChatSession> {
         tokens_cache_read: row.get(7)?,
         tokens_reasoning: row.get(8)?,
         elapsed_ms: row.get(9)?,
+        kb_scope: row.get(10)?,
     })
 }
 

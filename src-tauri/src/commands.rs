@@ -2863,6 +2863,12 @@ pub fn backup_data(state: State<'_, DbState>, target_dir: String) -> Result<Stri
         write_dir_to_zip(&mut zip, &icons, "icons", opts)?;
     }
 
+    // kb/（知识库原文件副本；片段 / 向量在 app.db 内）
+    let kb = app_data.join("kb");
+    if kb.exists() {
+        write_dir_to_zip(&mut zip, &kb, "kb", opts)?;
+    }
+
     zip.finish()
         .map_err(|e| format!("完成备份压缩包失败: {}", e))?;
     let _ = std::fs::remove_file(&tmp_db);
@@ -2915,8 +2921,10 @@ pub fn restore_data(source: String) -> Result<(), String> {
     // 清理旧的暂存内容
     let restore_db = app_data.join("restore.db");
     let restore_icons = app_data.join("restore_icons");
+    let restore_kb = app_data.join("restore_kb");
     let _ = std::fs::remove_file(&restore_db);
     let _ = std::fs::remove_dir_all(&restore_icons);
+    let _ = std::fs::remove_dir_all(&restore_kb);
 
     let mut found_db = false;
     for i in 0..archive.len() {
@@ -2941,12 +2949,21 @@ pub fn restore_data(source: String) -> Result<(), String> {
             }
             let mut out = std::fs::File::create(&dst).map_err(|e| e.to_string())?;
             std::io::copy(&mut entry, &mut out).map_err(|e| format!("恢复图标失败: {}", e))?;
+        } else if let Some(inner) = rel_str.strip_prefix("kb/") {
+            // 先解到 restore_kb 暂存，重启时整目录替换 kb/（与 restore_icons 同机制）
+            let dst = restore_kb.join(inner);
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let mut out = std::fs::File::create(&dst).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| format!("恢复知识库文件失败: {}", e))?;
         }
     }
 
     if !found_db {
         let _ = std::fs::remove_file(&restore_db);
         let _ = std::fs::remove_dir_all(&restore_icons);
+        let _ = std::fs::remove_dir_all(&restore_kb);
         return Err("备份压缩包中未找到 app.db".into());
     }
 
@@ -3065,6 +3082,7 @@ fn data_root_entry_skipped(name: &str) -> bool {
             name,
             "restore.db"
                 | "restore_icons"
+                | "restore_kb"
                 | ".restore_pending"
                 | "logs"
                 | "updates"
@@ -5177,6 +5195,27 @@ pub fn set_chat_session_model(
     chat::set_session_model(&conn, id, &model_name).map_err(err_str)
 }
 
+/// 会话级知识库范围（ChatPanel 开关/范围选择即时落库；NULL=关）。
+/// 校验范围存在并规范化后写 `chat_sessions.kb_scope`；会话历史恢复时前端据此还原开关。
+#[tauri::command]
+pub fn set_chat_session_kb_scope(
+    state: State<'_, DbState>,
+    session_id: i64,
+    kb_scope: Option<crate::kb::KbScope>,
+) -> Result<ChatSession, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let normalized = match kb_scope {
+        Some(s) => {
+            let s = s.normalized()?;
+            crate::kb::search::describe_scope(&conn, &s)?;
+            Some(s)
+        }
+        None => None,
+    };
+    let json = normalized.as_ref().map(|s| s.to_json());
+    chat::set_session_kb_scope(&conn, session_id, json.as_deref()).map_err(err_str)
+}
+
 /// 会话消息列表（按时间正序）
 #[tauri::command]
 pub fn list_chat_messages(
@@ -5846,6 +5885,8 @@ pub async fn send_agent_message(
     content: String,
     // 对话框快捷切换的权限档（readonly/ask/full）；缺省回落配置（#t47 接 AppConfig，当前默认 ask）
     permission_mode: Option<String>,
+    // 知识库问答范围；None = 关（普通对话），Some = 开并持久化到会话 kb_scope
+    kb: Option<crate::kb::KbAskArgs>,
     on_event: tauri::ipc::Channel<crate::chat::ChatStreamEvent>,
 ) -> Result<(), String> {
     let content = content.trim().to_string();
@@ -5855,19 +5896,35 @@ pub async fn send_agent_message(
     let started = std::time::Instant::now();
 
     // 1) 会话 + 用户消息落库（自动标题 / touch 与普通对话同一套）
+    // 本轮的 scope 以本次参数为准：Some=开并落 chat_sessions.kb_scope；None=关（清空）。
+    // 这样前端关掉开关后发消息不会被旧的持久化 scope 偷偷带回知识库检索。
+    let kb_scope = match kb {
+        Some(a) => Some(a.scope.normalized()?),
+        None => None,
+    };
     let session = {
         let conn = state.0.lock().map_err(|e| e.to_string())?;
         chat::get_session(&conn, session_id).map_err(err_str)?
     };
-    let user_msg = {
+    let (user_msg, kb_label) = {
         let conn = state.0.lock().map_err(|e| e.to_string())?;
+        let kb_label = match &kb_scope {
+            Some(scope) => Some(crate::kb::search::describe_scope(&conn, scope)?),
+            None => None,
+        };
+        chat::set_session_kb_scope(
+            &conn,
+            session_id,
+            kb_scope.as_ref().map(|s| s.to_json()).as_deref(),
+        )
+        .map_err(err_str)?;
         let m = chat::add_message(&conn, session_id, "user", &content).map_err(err_str)?;
         let _ = chat::touch_session(&conn, session_id);
         if session.title == "新对话" {
             let title = auto_chat_title(&content);
             let _ = chat::rename_session(&conn, session_id, &title);
         }
-        m
+        (m, kb_label)
     };
     // user 消息落库时一定生成了 turn_id；兜底以防历史数据/未来改动破坏该约定
     let turn_id = user_msg
@@ -5876,18 +5933,26 @@ pub async fn send_agent_message(
         .unwrap_or_else(|| format!("turn_{}", chrono::Utc::now().timestamp_micros()));
 
     // 2) 模型配置 + 权限档：对话框快捷切换优先；未传时读持久默认档（非法值回落安全默认 ask）
+    // 知识库问答固定只读档：只读工具可用、不触发审批弹窗（提示词不能替代这道权限闸）。
     let cfg = config::load();
     let model = pick_chat_model(&cfg.chat_models, &session.model_name)?;
-    let mode = permission_mode
+    let mut mode = permission_mode
         .as_deref()
         .and_then(crate::agent::approval::PermissionMode::from_param)
         .or_else(|| crate::agent::approval::PermissionMode::from_param(&cfg.agent_permission_mode))
         .unwrap_or(crate::agent::approval::DEFAULT_PERMISSION_MODE);
+    if kb_label.is_some() {
+        mode = crate::agent::approval::PermissionMode::ReadOnly;
+    }
     let prompt_on_dangerous = cfg.agent_prompt_on_dangerous;
 
     // 3) 上下文：system prompt（四段：身份/时间/准则/关于我——档案为空时该段省略）+ 按 turn 截断历史
     let about_me = Some(cfg.agent_about_me.as_str()).filter(|s| !s.trim().is_empty());
-    let system_prompt = crate::agent::prompt::build_system_prompt(chrono::Local::now(), about_me);
+    let system_prompt = crate::agent::prompt::build_system_prompt_for(
+        chrono::Local::now(),
+        about_me,
+        kb_label.as_deref(),
+    );
     let history = {
         let conn = state.0.lock().map_err(|e| e.to_string())?;
         crate::agent::context::build_context(&conn, session_id).map_err(err_str)?
@@ -5929,7 +5994,7 @@ pub async fn send_agent_message(
     // 5) 循环（grants 用快照：0.9.0 修复——原先 tokio 锁跨整个回合 await 持有，
     // Ask 档等确认期间其它回合会全部卡死在取锁上；现在各回合在副本上判定，结束并回）
     let mut grants = agent.grants_snapshot();
-    let result = crate::agent::turn::run_agent_turn(
+    let result = crate::agent::turn::run_agent_turn_with_kb(
         session_id,
         &turn_id,
         mode,
@@ -5944,6 +6009,8 @@ pub async fn send_agent_message(
         emit,
         is_cancelled,
         || crate::db::open_tool_connection().map_err(|e| e.to_string()),
+        kb_scope.as_ref(),
+        Some(content.as_str()),
     )
     .await;
     agent.grants_merge(&grants);
@@ -6747,6 +6814,7 @@ mod tests {
             "app.db.bak-pre-migration",
             "restore.db",
             "restore_icons",
+            "restore_kb",
             ".restore_pending",
             "logs",
             "updates",
@@ -6757,6 +6825,7 @@ mod tests {
         for copied in [
             "extensions",
             "notes",
+            "kb",
             "wallpapers",
             "market",
             "icons",

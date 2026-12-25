@@ -174,6 +174,42 @@ pub struct AppConfig {
     pub quote_source: String,
     /// AI 对话自定义模型配置（不绑定厂商，统一 OpenAI 兼容协议；api_key 不落盘）
     pub chat_models: Vec<ChatModelConfig>,
+
+    // ---- 知识库检索增强（docs/knowledge-base-builtin-plan.md §5.2 / §9）----
+    // 均由后端 `kb_*` / `embedding_*` / `rerank_*` 命令独占写盘；必须同时登记到
+    // `merge_disk_authoritative` 与 `BACKEND_MANAGED_FIELDS`，否则 save_config 的
+    // 启动快照会把这些设置回滚。Key 一律不在配置里，由钥匙串单独保存。
+    /// Embedding 服务显示名（仅提示用）
+    #[serde(default)]
+    pub embedding_provider_name: String,
+    /// OpenAI 兼容根地址（请求 `{base_url}/embeddings`）
+    #[serde(default)]
+    pub embedding_base_url: String,
+    /// Embedding 模型名；为空视为未配置 → 关键词模式
+    #[serde(default)]
+    pub embedding_model: String,
+    /// 测试连通时从返回向量长度写入；用于校验与 model_key
+    #[serde(default)]
+    pub embedding_dim: Option<u32>,
+    /// Rerank 服务显示名
+    #[serde(default)]
+    pub rerank_provider_name: String,
+    /// Rerank 服务根地址（请求 `{base_url}/rerank`）
+    #[serde(default)]
+    pub rerank_base_url: String,
+    /// Rerank 模型名；为空表示未配置 → 跳过重排
+    #[serde(default)]
+    pub rerank_model: String,
+    /// Contextual Retrieval 上下文前缀开关（默认关；改动后已有资料需重新索引）
+    #[serde(default)]
+    pub knowledge_context_enabled: bool,
+    /// 生成上下文前缀用的聊天模型 id / 名称；空 = 用默认聊天模型
+    #[serde(default)]
+    pub knowledge_context_model: String,
+    /// 父子分块开关（默认关；改动后已有资料需重新索引）
+    #[serde(default)]
+    pub knowledge_parent_child_enabled: bool,
+
     /// AI 对话右侧面板宽度（320–640px，持久化用户拖拽结果）
     pub chat_panel_width: f64,
     /// AI 对话右侧面板是否展开
@@ -628,6 +664,16 @@ impl Default for AppConfig {
             weather_lng: 0.0,
             quote_source: "online".to_string(),
             chat_models: default_chat_models(),
+            embedding_provider_name: String::new(),
+            embedding_base_url: String::new(),
+            embedding_model: String::new(),
+            embedding_dim: None,
+            rerank_provider_name: String::new(),
+            rerank_base_url: String::new(),
+            rerank_model: String::new(),
+            knowledge_context_enabled: false,
+            knowledge_context_model: String::new(),
+            knowledge_parent_child_enabled: false,
             chat_panel_width: 450.0,
             chat_panel_open: false,
             chat_panel_side: "right".to_string(),
@@ -831,6 +877,17 @@ fn migrate_legacy_endpoints(config: &mut AppConfig) -> bool {
 const BACKEND_MANAGED_FIELDS: &[&str] = &[
     // AI 对话模型配置：只经 save_chat_models 变更
     "chat_models",
+    // 知识库检索设置：只经 kb / embedding / rerank 专用命令变更（Key 在钥匙串）
+    "embedding_provider_name",
+    "embedding_base_url",
+    "embedding_model",
+    "embedding_dim",
+    "rerank_provider_name",
+    "rerank_base_url",
+    "rerank_model",
+    "knowledge_context_enabled",
+    "knowledge_context_model",
+    "knowledge_parent_child_enabled",
     // AI 对话独立窗：开关经 chat_window_save_mode、几何由拖拽/缩放记忆
     "chat_window_mode",
     "chat_window_width",
@@ -871,6 +928,17 @@ pub fn merge_disk_authoritative(merged: &mut AppConfig, disk: &AppConfig) {
     // 独立窗几何/开关（chat_window::preserve_disk_fields）
     crate::chat_window::preserve_disk_fields(merged, disk);
     merged.chat_models = disk.chat_models.clone();
+    // 知识库检索设置：前端只走专用命令读写；这里防「保存任意设置」用启动快照把它们冲掉
+    merged.embedding_provider_name = disk.embedding_provider_name.clone();
+    merged.embedding_base_url = disk.embedding_base_url.clone();
+    merged.embedding_model = disk.embedding_model.clone();
+    merged.embedding_dim = disk.embedding_dim;
+    merged.rerank_provider_name = disk.rerank_provider_name.clone();
+    merged.rerank_base_url = disk.rerank_base_url.clone();
+    merged.rerank_model = disk.rerank_model.clone();
+    merged.knowledge_context_enabled = disk.knowledge_context_enabled;
+    merged.knowledge_context_model = disk.knowledge_context_model.clone();
+    merged.knowledge_parent_child_enabled = disk.knowledge_parent_child_enabled;
     merged.floating_ball_enabled = disk.floating_ball_enabled;
     merged.floating_ball_auto_hide = disk.floating_ball_auto_hide;
     merged.floating_ball_with_main = disk.floating_ball_with_main;
@@ -1127,6 +1195,16 @@ mod tests {
             skill_roots: vec!["E:\\skills-custom".to_string()],
             skipped_update_version: "9.9.9".to_string(),
             update_snooze_until_ms: 1_893_456_000_000,
+            embedding_provider_name: "磁盘嵌入服务".to_string(),
+            embedding_base_url: "https://embed.example.invalid/v1".to_string(),
+            embedding_model: "disk-embed".to_string(),
+            embedding_dim: Some(1536),
+            rerank_provider_name: "磁盘重排服务".to_string(),
+            rerank_base_url: "https://rerank.example.invalid/v1".to_string(),
+            rerank_model: "disk-rerank".to_string(),
+            knowledge_context_enabled: true,
+            knowledge_context_model: "disk-context-model".to_string(),
+            knowledge_parent_child_enabled: true,
             ..AppConfig::default()
         }
     }

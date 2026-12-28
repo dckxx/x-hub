@@ -36,7 +36,7 @@
 
 ## 权限 `permissions`
 
-可选值：`data:read`、`data:write`、`fs`、`clipboard`（读写系统剪贴板文本）、`network`、`open-url`（用默认浏览器打开外链）、`system`（保留，宿主暂无对应能力）、`notify`（推送右下角通知）、`events`（广播自定义事件）、`shared-storage`（扩展共享存储：`get/set/remove` 由宿主自动放进 `ext:<扩展 id>:` 命名空间，跨扩展读取用 `getFrom(ownerId, key)`，见 bridge-api.md）、`titlebar`（在主窗标题栏推 media/status 小部件，**仅常驻运行时展示**，见 bridge-api.md 的 `titlebar.*` 节）。
+可选值：`data:read`、`data:write`、`fs`、`clipboard`（读写系统剪贴板文本）、`network`、`open-url`（用默认浏览器打开外链）、`embed-web`（在扩展页面里用 iframe 嵌外部 http/https 网页；只放开扩展页的 `frame-src` 与 sandbox 表单/模态/弹窗，目标站自己拒绝被嵌时仍然打不开）、`system`（保留，宿主暂无对应能力）、`notify`（推送右下角通知）、`events`（广播自定义事件）、`shared-storage`（扩展共享存储：`get/set/remove` 由宿主自动放进 `ext:<扩展 id>:` 命名空间，跨扩展读取用 `getFrom(ownerId, key)`，见 bridge-api.md）、`titlebar`（在主窗标题栏推 media/status 小部件，**仅常驻运行时展示**，见 bridge-api.md 的 `titlebar.*` 节）。
 
 没声明就调用会被拒（`PERMISSION_DENIED`）。各权限与桥 API 的对应关系见 `bridge-api.md`。
 

@@ -1,6 +1,7 @@
 mod account;
 mod agent;
 mod api_spec;
+mod app_lock;
 mod autostart;
 mod browsers;
 mod app_icon;
@@ -24,6 +25,7 @@ mod ext_protocol;
 mod export_render;
 mod favicon;
 mod feedback;
+mod file_thumb;
 mod floating_ball;
 mod float_window;
 pub mod macos;
@@ -756,8 +758,14 @@ pub fn run() {
             // 是**全局单例**，而扩展 iframe 与资产资源同源 ⇒ 放行数据根等于任何扩展都能直接
             // fetch 到用户数据库（xhub.db）、app.json 与日志，从而绕开桥 API 的权限系统。
             // 数据目录可被改到 %APPDATA% 之外（自定义目录 / U 盘便携），故必须动态放行。
-            const ASSET_SCOPE_SUBDIRS: [&str; 5] =
-                ["icons", "wallpapers", "clipboard/images", "captures/pins", "todos/attachments"];
+            const ASSET_SCOPE_SUBDIRS: [&str; 6] = [
+                "icons",
+                "wallpapers",
+                "clipboard/images",
+                "captures/pins",
+                "todos/attachments",
+                "thumbs",
+            ];
             for rel in ASSET_SCOPE_SUBDIRS {
                 let dir = crate::paths::data_root().join(rel);
                 // 目录必须先存在：allow_directory 会额外注册 canonicalize 后的模式变体，
@@ -1129,8 +1137,8 @@ pub fn run() {
             // 常驻复用，全部页面收进 tab）。见 suda_browser.rs
             suda_browser::init();
 
-            // 截图 / GIF 录屏：选区覆盖层 + 录制控制条（无条件预创建隐藏常驻，
-            // 运行期只重定位 + 显隐，绝不建窗——快捷键触发必须即时弹出，见 recorder.rs）
+            // 截图 / GIF 录屏：选区覆盖层启动预创建隐藏常驻（快捷键触发必须即时弹出）；
+            // 控制条首次开始录制时按需建窗（2026-12-27 内存优化，见 recorder.rs）
             recorder::init(app.handle());
 
             // WebView2 内存级别联动（P0，webview_mem.rs）：窗口隐藏时把常驻 renderer
@@ -1149,6 +1157,9 @@ pub fn run() {
             if let Some(window) = main_window(app.handle()) {
                 let app_handle = app.handle().clone();
                 let win_for_events = window.clone();
+                // 上一跳主窗是否最小化：用来识别「最小化 → 还原」（点任务栏还原这类
+                // 不经过 tray::show_window 的路径），还原时按启动密码设置请求上锁。
+                let was_minimized = std::sync::atomic::AtomicBool::new(false);
                 window.on_window_event(move |event| {
                     match event {
                         tauri::WindowEvent::CloseRequested { api, .. } => {
@@ -1165,6 +1176,16 @@ pub fn run() {
                         // 悬浮球联动沿用原 Resized 分支的最小化检测
                         tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
                             let minimized = win_for_events.is_minimized().unwrap_or(false);
+                            let was = was_minimized.swap(minimized, std::sync::atomic::Ordering::SeqCst);
+                            if !was && minimized {
+                                // 最小化当下就按「恢复时需要密码」上锁（不等还原事件）：点任务栏
+                                // /Win+Up 还原时锁屏层已经盖好，不会先露出未锁内容这一帧
+                                crate::app_lock::request_lock_on_restore(&app_handle);
+                            }
+                            if was && !minimized {
+                                // 最小化 → 还原（任务栏点击 / Win+Up 等）：开了「恢复时需要密码」就上锁（幂等兜底）
+                                crate::app_lock::request_lock_on_restore(&app_handle);
+                            }
                             crate::floating_ball::set_main_minimized(&app_handle, minimized);
                             schedule_geometry_save(&app_handle);
                         }
@@ -1414,6 +1435,7 @@ pub fn run() {
             recorder::recorder_open_overlay,
             recorder::recorder_close_overlay,
             recorder::recorder_start,
+            recorder::recorder_control_ready,
             recorder::recorder_stop,
             recorder::recorder_cancel,
             recorder::recorder_capture_shot,
@@ -1438,6 +1460,8 @@ pub fn run() {
             commands::parse_dropped_path,
             commands::import_icon_file,
             commands::sweep_stale_icons,
+            // 速达文件卡片缩略图（issue #63）：Shell 内容缩略图 + 磁盘缓存
+            file_thumb::file_thumbnail,
             commands::import_wallpaper,
             commands::cleanup_wallpapers,
             commands::import_note_image,
@@ -1526,6 +1550,7 @@ pub fn run() {
             commands::delete_zone,
             commands::reorder_zones,
             commands::resize_zone,
+            commands::resize_all_zones,
             commands::set_zone_scale,
             commands::set_resources_zone,
             commands::reorder_resources_zoned,
@@ -1631,6 +1656,16 @@ pub fn run() {
             floating_ball::floating_ball_context_menu,
             floating_ball::floating_ball_reapply,
             commands::get_theme_config,
+            // 启动密码 / 主窗锁屏
+            app_lock::app_lock_status,
+            app_lock::app_lock_set_password,
+            app_lock::app_lock_change_password,
+            app_lock::app_lock_verify,
+            app_lock::app_lock_reset_with_recovery,
+            app_lock::app_lock_new_recovery,
+            app_lock::app_lock_copy_recovery,
+            app_lock::app_lock_set_options,
+            app_lock::app_lock_disable,
             // macOS 隐私权限（辅助功能 / 屏幕录制）：状态查询 + 跳系统设置面板
             commands::macos_permission_status,
             commands::macos_open_privacy_pane,

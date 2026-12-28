@@ -11,6 +11,7 @@ import { useStore } from '../../stores/workbench';
 import { useShortcutRecorder } from '../../composables/useShortcutRecorder';
 import { FLOATING_BALL_BUTTONS, FLOATING_BALL_MAX_BUTTONS } from '../../composables/floatingBallButtons';
 import { formatShortcutForDisplay, IS_MAC } from '../../utils/platform';
+import AppLockSettings from './AppLockSettings.vue';
 
 const showToast = inject<(msg: string) => void>('showToast', () => {})
 const store = useStore()
@@ -427,6 +428,8 @@ onMounted(async () => {
             </div>
           </div>
         </section>
+
+        <AppLockSettings />
 
         <section id="sv-sec-ball" class="sv-sec" aria-label="悬浮球">
           <h3 class="sv-sec-title">悬浮球</h3>

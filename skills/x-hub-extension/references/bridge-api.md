@@ -12,6 +12,7 @@
 |---|---|
 | `runtime.*`（`openExternal` 除外）、`storage.*`、`config.*`、`theme.*`、`service.request`、`xhub.openPermissions` | **无需权限** |
 | `xhub.openExternal`（打开外链，默认应用内浏览器） | `open-url` |
+| 扩展页 `<iframe src="http/https">` 嵌外部网页（不是桥 API） | `embed-web` |
 | `data.*` 读方法 | `data:read` |
 | `data.*` 写方法 | `data:write` |
 | `sharedStorage.*` | `shared-storage` |

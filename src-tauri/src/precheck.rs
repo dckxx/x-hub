@@ -337,10 +337,12 @@ pub fn precheck(dir: &Path) -> PrecheckResult {
         ));
     }
 
+    // network / embed-web 没有可静态扫描的桥调用（前者只门控 service 对外监听，后者只影响
+    // CSP/sandbox 的 iframe 能力）——不能按「未见调用」判未使用，否则作者一声明就吃假 warn。
     let unused: Vec<String> = manifest
         .permissions
         .iter()
-        .filter(|p| p.as_str() != "network" && !required.contains(*p))
+        .filter(|p| !matches!(p.as_str(), "network" | "embed-web") && !required.contains(*p))
         .cloned()
         .collect();
     if !unused.is_empty() {
@@ -494,6 +496,30 @@ mod tests {
             .items
             .iter()
             .any(|i| i.level == "error" && i.label.contains("未在 manifest 里申请")));
+    }
+
+    #[test]
+    fn precheck_does_not_flag_embed_web_as_unused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"id":"com.example.embed","name":"Embed","version":"1.0.0","entry":{"view":"./index.html"},"permissions":["embed-web"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("index.html"),
+            r#"<iframe src="https://example.com"></iframe>"#,
+        )
+        .unwrap();
+
+        let r = precheck(dir);
+        assert!(r.clean, "embed-web 不该报 error：{:?}", r.items);
+        assert!(
+            !r.items.iter().any(|i| i.label.contains("未见调用")),
+            "embed-web 没有桥调用可扫，不应被判成未使用权限：{:?}",
+            r.items
+        );
     }
 
     #[test]

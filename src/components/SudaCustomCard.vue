@@ -126,7 +126,10 @@ async function onDelete(r: Resource) {
         icon: r.icon,
         args: r.args,
         zoneId: store.state.zones.some((z) => z.id === r.zone_id) ? r.zone_id : null,
+        description: r.description,
+        remarkLabel: r.remark_label,
         isCommand: r.is_command,
+        allowMulti: r.allow_multi,
       })
       showToast('已恢复')
     },

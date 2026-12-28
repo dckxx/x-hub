@@ -69,6 +69,7 @@ fn migrate(conn: &Connection) -> Result<()> {
           icon TEXT,
           args TEXT,
           is_command INTEGER NOT NULL DEFAULT 0,
+          allow_multi INTEGER NOT NULL DEFAULT 0,
           description TEXT,
           remark TEXT,
           remark_label TEXT,
@@ -447,6 +448,9 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("remark", "TEXT"),
         ("remark_label", "TEXT"),
         ("is_command", "INTEGER NOT NULL DEFAULT 0"),
+        // 允许多开（issue #64，仅 app）：true = 点击时不再把已运行窗口调度前台，直接再起一个实例。
+        // 旧库默认 0（保持原「单开/已运行则前台」行为）。
+        ("allow_multi", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         if !cols.iter().any(|c| c == col) {
             conn.execute(&format!("ALTER TABLE resources ADD COLUMN {col} {def}"), [])?;
@@ -1062,8 +1066,8 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
            只有 web 参与：resources 同时装 app / file，小程序书签只对应网页；
            非 web 行全程不进 outbox（触发器 WHEN 条件掐掉）。
            UPDATE 时如果 kind 从 web 改成别的，要当成删除（发墓碑）。
-           icon / args / zone_id / last_launched_at / sort_order / remark / is_command 是本机
-           布局与展示属性、不在载荷里，不在列清单内。 */
+           icon / args / zone_id / last_launched_at / sort_order / remark / is_command / allow_multi
+           是本机布局与展示属性、不在载荷里，不在列清单内。 */
         CREATE TRIGGER trg_bookmark_sync_ins AFTER INSERT ON resources
         WHEN NEW.kind = 'web' AND NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
@@ -1820,6 +1824,51 @@ mod tests {
         assert_eq!(parent, None);
     }
 
+    /// issue #64：旧库 resources 无 allow_multi 列 → migrate 幂等补列、默认 0（单开），repo 读取正常。
+    #[test]
+    fn legacy_resources_schema_gets_allow_multi_default_zero() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE resources (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              kind TEXT NOT NULL CHECK (kind IN ('app', 'web', 'file')),
+              name TEXT NOT NULL,
+              target TEXT NOT NULL,
+              category TEXT,
+              icon TEXT,
+              args TEXT,
+              is_command INTEGER NOT NULL DEFAULT 0,
+              description TEXT,
+              remark TEXT,
+              remark_label TEXT,
+              sort_order INTEGER NOT NULL DEFAULT 0,
+              last_launched_at TEXT,
+              created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+              updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now'))
+            );
+            INSERT INTO resources (kind, name, target) VALUES ('app', '旧应用', 'C:/old.exe');
+            ",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(resources)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .unwrap();
+        assert!(cols.iter().any(|c| c == "allow_multi"), "resources 缺 allow_multi");
+        let r = crate::repo::resource::list_all(&conn).unwrap();
+        assert_eq!(r.len(), 1);
+        assert!(
+            !r[0].allow_multi,
+            "旧资源应默认不允许（保持单开/已运行则调度前台）"
+        );
+    }
+
     #[test]
     fn legacy_v033_full_schema_migrates_twice_and_works() {
         // v0.3.3 → v0.4.1 直接升级路径：0.3.3 与 0.4.1 的建表差异只有两处——
@@ -2165,8 +2214,8 @@ mod tests {
                 "resources",
                 "trg_bookmark_sync_upd",
                 &[
-                    "id", "kind", "icon", "args", "is_command", "remark", "remark_label", "sort_order",
-                    "last_launched_at", "zone_id", "sync_uid", "sync_updated_at",
+                    "id", "kind", "icon", "args", "is_command", "allow_multi", "remark", "remark_label",
+                    "sort_order", "last_launched_at", "zone_id", "sync_uid", "sync_updated_at",
                 ],
             ),
         ];

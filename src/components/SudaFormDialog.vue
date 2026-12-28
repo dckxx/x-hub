@@ -45,6 +45,8 @@ const emit = defineEmits<{
       remarkLabel?: string | null
       /** kind=app 时为 true：命令模式（target/args 走系统 Shell，issue #57） */
       isCommand?: boolean
+      /** kind=app 且非命令模式：允许多开（issue #64） */
+      allowMulti?: boolean
     },
   ): void
 }>()
@@ -52,6 +54,8 @@ const emit = defineEmits<{
 const kind = ref<'app' | 'web' | 'file'>('app')
 /** kind=app 的两种模式：普通本地程序 / 系统命令（仍以 kind app 存储，issue #57） */
 const isCommand = ref(false)
+/** 允许多开（仅本地程序，issue #64）：开启后普通点击也跳过「已运行则调度前台」 */
+const allowMulti = ref(false)
 const name = ref('')
 const target = ref('')
 const args = ref('')
@@ -133,6 +137,8 @@ const targetPlaceholder = computed(() => {
 
 const iconPlaceholder = computed(() => {
   if (kind.value === 'web') return '留空使用当前网站 favicon（smb/ftp 无图标）'
+  // issue #63：文件类型也开放自定义图标；留空时优先用内容缩略图 / 扩展名类型图标
+  if (kind.value === 'file') return '留空使用缩略图 / 类型图标'
   return 'Emoji 或留空自动生成'
 })
 
@@ -145,6 +151,7 @@ watch(
     if (props.editing) {
       kind.value = props.editing.kind === 'file' ? 'file' : props.editing.kind
       isCommand.value = props.editing.kind === 'app' && props.editing.is_command === true
+      allowMulti.value = props.editing.kind === 'app' && props.editing.allow_multi === true
       name.value = props.editing.name
       target.value = props.editing.target
       args.value = props.editing.args ?? ''
@@ -169,6 +176,7 @@ watch(
     } else {
       kind.value = 'app'
       isCommand.value = false
+      allowMulti.value = false
       name.value = ''
       target.value = ''
       args.value = ''
@@ -303,6 +311,8 @@ function submit() {
     remark: remark.value || null,
     remarkLabel: remarkLabel.value.trim() || null,
     isCommand: kind.value === 'app' && isCommand.value,
+    // 命令模式本身可同时开多个，不落「允许多开」标记；切种类时也清掉
+    allowMulti: kind.value === 'app' && !isCommand.value && allowMulti.value,
   })
   // 不在此处 emit('close')：保存成败由父组件决定关窗（失败时输入保留可重试）
 }
@@ -316,6 +326,8 @@ function normalizeWebTarget() {
 function onKindChange(nextKind: 'app' | 'web' | 'file', command = false) {
   kind.value = nextKind
   isCommand.value = nextKind === 'app' && command
+  // 「允许多开」只对本地程序有意义：切种类或切到命令模式时复位，避免残留标记
+  if (nextKind !== 'app' || command) allowMulti.value = false
   // 小类归属随大类切换重置为该大类的默认小类（小类库各大类独立）
   category.value = defaultCategoryFor(nextKind)
   if (nextKind === 'web' && target.value.trim() && !icon.value.trim()) normalizeWebTarget()
@@ -380,9 +392,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
             </button>
           </div>
 
-          <!-- 名称 + 图标：一行两列（file 类型无图标，名称占满整行） -->
+          <!-- 名称 + 图标：一行两列（issue #63：file 也支持自定义图标，不再隐藏图标列；
+               不设图标时卡片用文件缩略图 / 扩展名类型图标） -->
           <div class="grid-2">
-            <div :class="{ 'span-2': kind === 'file' }">
+            <div>
               <label class="field-label">名称</label>
               <input
                 ref="nameInputRef"
@@ -394,7 +407,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
                 @keydown="onKeydown"
               />
             </div>
-            <div v-if="kind !== 'file'">
+            <div>
               <label class="field-label">图标（可选）</label>
               <div class="icon-row">
                 <input
@@ -470,6 +483,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
             <p v-if="isCommand" class="link-hint">
               按系统 Shell 执行：如「命令」填 cmd、「参数」填 /k ipconfig；也可把 ncpa.cpl、services.msc 直接填在「命令」里
             </p>
+            <!-- 允许多开（issue #64）：每个应用情况不同，默认关闭，由用户按应用自行开启 -->
+            <label v-if="!isCommand" class="multi-allow">
+              <input v-model="allowMulti" type="checkbox" />
+              <span class="multi-allow-text">
+                允许多开
+                <small>已运行时再次点击会直接再启动一个实例；应用本身不支持多开时仍会回到已有窗口</small>
+              </span>
+            </label>
           </template>
 
           <!-- 小类（ADR 0012）：各大类一套小类库；带层级的小类以「祖先 / 叶名」展示；编辑时可选「未归类」清空归属 -->
@@ -630,6 +651,30 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
   color: var(--brand-500);
   font-weight: 600;
   box-shadow: var(--shadow-card);
+}
+.multi-allow {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 0.8125rem;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.multi-allow input {
+  margin-top: 2px;
+  flex: none;
+  accent-color: var(--brand-500);
+}
+.multi-allow-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.multi-allow-text small {
+  font-size: 0.72rem;
+  line-height: 1.45;
+  color: var(--text-3);
 }
 .field-label {
   margin-top: 14px;

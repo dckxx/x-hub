@@ -703,7 +703,8 @@ fn load_prompt(conn: &Connection, id: i64) -> Option<crate::models::Snippet> {
 fn load_bookmark(conn: &Connection, id: i64) -> Option<crate::models::Resource> {
     conn.query_row(
         "SELECT id, kind, name, target, category, icon, args, sort_order, last_launched_at,
-                created_at, updated_at, zone_id, description, remark, remark_label, is_command
+                created_at, updated_at, zone_id, description, remark, remark_label, is_command,
+                allow_multi
            FROM resources WHERE id = ?1 AND kind = 'web'",
         params![id],
         crate::repo::resource::row_to_resource,

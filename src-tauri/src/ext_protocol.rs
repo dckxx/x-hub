@@ -268,23 +268,37 @@ fn request_path_for_host(host: &str, path: &str, referer: Option<&str>) -> Resul
 }
 
 fn content_csp(app: &tauri::AppHandle, id: &str) -> String {
-    let network = crate::extension::read_manifest(&resolve_ext_dir(app, id).unwrap_or_default())
-        .map(|m| m.permissions.iter().any(|p| p == "network"))
-        .unwrap_or(false) && crate::extension::permission_granted(app, id, "network");
+    let manifest = crate::extension::read_manifest(&resolve_ext_dir(app, id).unwrap_or_default()).ok();
+    let declares = |perm: &str| {
+        manifest
+            .as_ref()
+            .map(|m| m.permissions.iter().any(|p| p == perm))
+            .unwrap_or(false)
+    };
+    let network = declares("network") && crate::extension::permission_granted(app, id, "network");
+    // embed-web（issue #65）：manifest 声明 + 用户未关闭 → 允许扩展页用 iframe 嵌外部网页。
+    // 只放开 http:/https:，不放 data:/blob:/srcdoc（避免同源子帧继承扩展 origin 后用注入的桥）。
+    let embed_web =
+        declares("embed-web") && crate::extension::permission_granted(app, id, "embed-web");
     let proxy = app.try_state::<crate::proxy::ProxyState>()
         .map(|s| format!(" http://127.0.0.1:{} ws://127.0.0.1:{}", s.port, s.port))
         .unwrap_or_default();
-    build_content_csp(network, &proxy)
+    build_content_csp(network, &proxy, embed_web)
 }
 
-fn build_content_csp(network: bool, proxy: &str) -> String {
+fn build_content_csp(network: bool, proxy: &str, embed_web: bool) -> String {
     let remote = if network { " https: wss:" } else { "" };
+    let frame_src = if embed_web { "http: https:" } else { "'none'" };
     // connect-src 必须带 blob:：页面把内存数据（File/ArrayBuffer）转成 blob URL 再 fetch 是
     // three.js 系 loader（3D/音频解析扩展）的标准喂法，fetch(blob:) 的 URL scheme 不匹配
     // 'self'，缺了必报 TypeError: Failed to fetch；blob 只在页面内存里，无网络出向流量。
     // 远程源 https:/wss: 仍仅随 network 权限放开；script-src 永远不含远程源（CDN 注入
     // 解码库一律拒绝，扩展要离线解析请走本地 service 后端）。
-    format!("default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:{remote}; font-src 'self' data:; connect-src 'self' blob:{proxy}{remote}; media-src 'self' blob:{remote}; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'; worker-src 'self' blob:")
+    // frame-src：默认 'none'；仅 embed-web 权限（声明 + 用户未关闭）放开 http:/https:。
+    // ⚠️ http:/https: 是 scheme 级通配，也会覆盖 http://tauri.localhost 等本地源（含主窗
+    // 自身页面，Windows 上子帧会拿到 Tauri 初始化脚本）；主窗 CSP 的 frame-ancestors 'none'
+    // 是拦住「扩展把宿主界面套进 iframe」的配套安全闸，两者必须同时保留。
+    format!("default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:{remote}; font-src 'self' data:; connect-src 'self' blob:{proxy}{remote}; media-src 'self' blob:{remote}; frame-src {frame_src}; object-src 'none'; base-uri 'self'; form-action 'none'; worker-src 'self' blob:")
 }
 
 /// 段是否危险：`..` 逃逸 / 反斜杠 / 冒号（Windows 盘符与 NTFS 数据流）/ NUL / 控制字符
@@ -712,19 +726,38 @@ fn mime_for(path: &std::path::Path) -> &'static str {
 mod tests {
     #[test]
     fn security_network_permission_controls_content_policy() {
-        let blocked = super::build_content_csp(false, " http://127.0.0.1:12345");
+        let blocked = super::build_content_csp(false, " http://127.0.0.1:12345", false);
         assert!(!blocked.contains("https:"));
         assert!(blocked.contains("http://127.0.0.1:12345"));
         assert!(blocked.contains("frame-src 'none'"));
         assert!(blocked.contains("form-action 'none'"));
-        assert!(super::build_content_csp(true, "").contains("https: wss:"));
+        assert!(super::build_content_csp(true, "", false).contains("https: wss:"));
+        // network 不等于 embed-web：联网权限本身不放开 iframe
+        assert!(super::build_content_csp(true, "", false).contains("frame-src 'none'"));
+    }
+
+    #[test]
+    fn security_embed_web_permission_controls_frame_src() {
+        // 未声明/未授权：保持原口径
+        assert!(super::build_content_csp(false, "", false).contains("frame-src 'none'"));
+        // 声明且授权：只放开 http:/https:，不得放开 data:/blob:/srcdoc/'self'
+        let allowed = super::build_content_csp(false, "", true);
+        let frame = allowed
+            .split("; ")
+            .find(|d| d.starts_with("frame-src "))
+            .unwrap();
+        assert_eq!(frame, "frame-src http: https:");
+        assert!(!frame.contains("data:"));
+        assert!(!frame.contains("blob:"));
+        assert!(!frame.contains("srcdoc"));
+        assert!(!frame.contains("'self'"));
     }
 
     #[test]
     fn security_connect_src_allows_blob_urls() {
         // fetch(blob:) 是 three.js 系扩展（3D 查看器等）加载内存模型的唯一通道，
         // connect-src 缺 blob: 会拦成 TypeError: Failed to fetch——与 network 权限无关
-        let csp = super::build_content_csp(false, "");
+        let csp = super::build_content_csp(false, "", false);
         let connect = csp.split("; ").find(|d| d.starts_with("connect-src ")).unwrap();
         assert!(connect.contains(" 'self' blob:"), "{connect}");
         assert!(!connect.contains("https:"), "{connect}");

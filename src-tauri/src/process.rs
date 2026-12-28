@@ -80,8 +80,13 @@ fn is_executable(path: &std::path::Path) -> bool {
 /// 与双击完全同路径：LaunchServices 负责单实例复用（已在运行则激活现有窗口）、
 /// Dock 图标与应用激活。失败时把退出码带出来，便于前端提示「应用已删除」。
 #[cfg(target_os = "macos")]
-fn open_app_bundle(app: &str, args: &[String]) -> Result<(), String> {
+fn open_app_bundle(app: &str, args: &[String], new_instance: bool) -> Result<(), String> {
     let mut cmd = Command::new("/usr/bin/open");
+    // -n：即使该应用已运行也开一个新实例（issue #64「允许多开」）；
+    // 不加时 LaunchServices 会把请求交给已运行实例（单开的默认行为）。
+    if new_instance {
+        cmd.arg("-n");
+    }
     cmd.args(["-a", app]);
     if !args.is_empty() {
         cmd.arg("--args");
@@ -157,7 +162,7 @@ fn escape_for_applescript(s: &str) -> String {
 /// 也没有 `cmd /C` 这种「命令行走 PATH」的兜底，裸名字按**应用名**交给
 /// `open -a`（`code`、`Sublime Text` 这类都是合法引用），失败再按 PATH 找命令。
 #[cfg(target_os = "macos")]
-pub fn launch_program(path: &str, args: Option<&str>) -> Result<(), String> {
+pub fn launch_program(path: &str, args: Option<&str>, new_instance: bool) -> Result<(), String> {
     let raw = path.trim();
     if raw.is_empty() {
         return Err("启动目标为空".to_string());
@@ -165,7 +170,7 @@ pub fn launch_program(path: &str, args: Option<&str>) -> Result<(), String> {
     let arg_list = args.map(split_args).unwrap_or_default();
     let target = std::path::Path::new(raw);
 
-    // 1) 应用包：存在性先查，再交给 LaunchServices（顺带激活已运行实例）
+    // 1) 应用包：存在性先查，再交给 LaunchServices（默认激活已运行实例；new_instance 时加 -n）
     if is_app_bundle(raw) {
         if !target.exists() {
             return Err(format!(
@@ -173,7 +178,7 @@ pub fn launch_program(path: &str, args: Option<&str>) -> Result<(), String> {
                 raw
             ));
         }
-        return open_app_bundle(raw, &arg_list);
+        return open_app_bundle(raw, &arg_list, new_instance);
     }
 
     // 2) 磁盘路径
@@ -204,6 +209,9 @@ pub fn launch_program(path: &str, args: Option<&str>) -> Result<(), String> {
 
     // 3) 裸名字：优先按应用名，其次按 PATH 里的命令
     let mut as_app = Command::new("/usr/bin/open");
+    if new_instance {
+        as_app.arg("-n");
+    }
     as_app.args(["-a", raw]);
     if !arg_list.is_empty() {
         as_app.arg("--args").args(&arg_list);
@@ -223,7 +231,7 @@ pub fn launch_program(path: &str, args: Option<&str>) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn launch_program(path: &str, args: Option<&str>) -> Result<(), String> {
+pub fn launch_program(path: &str, args: Option<&str>, _new_instance: bool) -> Result<(), String> {
     // MSIX/Store 打包应用（issue #20/#32）：shell:AppsFolder\<AUMID> 不是磁盘文件，
     // 走 cmd /C 会「假成功」——cmd 报「不是内部或外部命令」但进程本身 spawn 成功，
     // 界面上什么也不发生。改 ShellExecuteExW 打开（带 SEE_MASK_FLAG_NO_UI，AUMID
@@ -753,7 +761,7 @@ fn focus_windows_of(pids: &[u32]) -> bool {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, EnumWindows, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-        GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE,
+        GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindowAsync, GWL_EXSTYLE,
         SW_MINIMIZE, SW_RESTORE, SW_SHOW, WS_EX_TOOLWINDOW,
     };
 
@@ -810,14 +818,18 @@ fn focus_windows_of(pids: &[u32]) -> bool {
         return false;
     };
     unsafe {
-        // 最小化的窗口靠 SW_RESTORE 还原并激活（候选恒可见，SW_SHOW 只是防御性补一拍）
-        ShowWindow(hwnd, SW_SHOW);
-        ShowWindow(hwnd, SW_RESTORE);
+        // 最小化的窗口靠 SW_RESTORE 还原并激活（候选恒可见，SW_SHOW 只是防御性补一拍）。
+        // ⚠️ 必须用 ShowWindowAsync：同步的 ShowWindow 会向目标窗口发窗口消息并等它处理，
+        // 目标程序 UI 线程若卡死，会把调用线程一起拖住（2026-12-26 排查：这一路曾在主线程
+        // 上被 `launch_resource` 触发，导致托盘/任务栏全部无响应）。ShowWindowAsync 只投递
+        // 显示/还原请求、立刻返回；调用方本身也已移到后台线程（spawn_blocking）。
+        ShowWindowAsync(hwnd, SW_SHOW);
+        ShowWindowAsync(hwnd, SW_RESTORE);
         BringWindowToTop(hwnd);
         if SetForegroundWindow(hwnd) == 0 {
             // 非前台进程调用会被系统拒绝：最小化再还原一次是通行的绕行写法
-            ShowWindow(hwnd, SW_MINIMIZE);
-            ShowWindow(hwnd, SW_RESTORE);
+            ShowWindowAsync(hwnd, SW_MINIMIZE);
+            ShowWindowAsync(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
         }
     }
@@ -962,7 +974,7 @@ mod tests {
     fn launch_nonexistent_program_returns_error() {
         // 路径型目标（含分隔符）先查存在性：不能再落到 cmd /C 的「假成功」，
         // 否则应用卸载后点速达图标毫无反应（本次修复的直接原因）。
-        let err = launch_program("/nonexistent/path/xyz", None).unwrap_err();
+        let err = launch_program("/nonexistent/path/xyz", None, false).unwrap_err();
         assert!(err.starts_with("TARGET_NOT_FOUND:"), "unexpected: {err}");
     }
 

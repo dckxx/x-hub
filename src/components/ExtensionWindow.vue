@@ -52,7 +52,7 @@ onBeforeUnmount(() => {
   if (toastTimer !== undefined) clearTimeout(toastTimer)
 })
 
-const { frameRef, loading, error } = useExtensionFrame(
+const { frameRef, frameSandbox, loading, error } = useExtensionFrame(
   () => extId.value,
   () => null,
   showToast,
@@ -89,7 +89,7 @@ const feedbackOpen = ref(false)
       ref="frameRef"
       class="ew-frame"
       title="扩展窗口"
-      sandbox="allow-scripts allow-same-origin allow-downloads"
+      :sandbox="frameSandbox"
     />
     <div v-if="toast" class="ew-toast">{{ toast }}</div>
 

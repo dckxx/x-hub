@@ -273,10 +273,17 @@ pub struct AppConfig {
     /// 隐藏时整个面板区域只渲染网页，返回速达走左侧导航）
     #[serde(default)]
     pub suda_panel_toolbar: bool,
-    /// 速达卡片/图标全局缩放档位（issue #37）：0.8 小 / 1.0 标准 / 1.2 大 / 1.4 特大。
+    /// 速达卡片/图标全局缩放档位（issue #37）：0.6 特小 / 0.8 小 / 1.0 标准 / 1.2 大 / 1.4 特大。
     /// 分区级可经 resource_zones.scale 覆盖（null = 跟随此全局值）
     #[serde(default = "one")]
     pub suda_icon_scale: f64,
+    /// 速达分区统一尺寸（卡片格数，issue #62）：顶部「分区尺寸」选择器写入并批量应用，
+    /// 新建分区也采用它；非法值经 normalize 钳到 1–12。分区仍可单独 resize 覆盖
+    #[serde(default = "default_suda_zone_cols")]
+    pub suda_zone_cols: i64,
+    /// 速达分区统一尺寸的行数（与 suda_zone_cols 配套）
+    #[serde(default = "default_suda_zone_rows")]
+    pub suda_zone_rows: i64,
     /// 工作台「最近使用」卡片的手动排序（资源 id 序，2026-12-16）：空 = 从未拖过，按启动
     /// 时间自动排；非空 = 列表里的条目固定为此顺序。纯前端读写经 save_config 整体落盘
     #[serde(default)]
@@ -483,6 +490,15 @@ fn default_notice_duration_ms() -> i64 {
     5000
 }
 
+/// 速达分区统一尺寸默认 3×2（卡片格数）
+fn default_suda_zone_cols() -> i64 {
+    3
+}
+
+fn default_suda_zone_rows() -> i64 {
+    2
+}
+
 fn default_chat_panel_opacity() -> f64 {
     1.0
 }
@@ -664,6 +680,8 @@ impl Default for AppConfig {
             sys_monitor_metrics: Vec::new(),
             suda_panel_toolbar: false,
             suda_icon_scale: 1.0,
+            suda_zone_cols: 3,
+            suda_zone_rows: 2,
             recent_manual_order: Vec::new(),
             recent_manual_at: 0,
             clipboard_image_enabled: true,
@@ -782,6 +800,15 @@ fn normalize(config: &mut AppConfig) -> bool {
         changed = true;
     }
     if migrate_legacy_endpoints(config) {
+        changed = true;
+    }
+    // 速达分区统一尺寸：越界值钳到 1–12（手改 app.json / 旧版本迁移兜底）
+    if !(1..=12).contains(&config.suda_zone_cols) {
+        config.suda_zone_cols = config.suda_zone_cols.clamp(1, 12);
+        changed = true;
+    }
+    if !(1..=12).contains(&config.suda_zone_rows) {
+        config.suda_zone_rows = config.suda_zone_rows.clamp(1, 12);
         changed = true;
     }
     changed

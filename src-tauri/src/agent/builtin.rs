@@ -1259,12 +1259,14 @@ impl AgentTool for LaunchResource {
                     // 命令资源（issue #57）：与 UI 点击走同一个 process::launch_command
                     crate::process::launch_command(&res.target, res.args.as_deref())
                 } else {
-                    let no_args = res.args.as_deref().map(|a| a.trim().is_empty()).unwrap_or(true);
-                    if no_args && crate::process::activate_existing(&res.target) {
+                    // 允许多开（issue #64）：跳过「调度前台」，直接再拉起一次（与 UI 点击同口径）
+                    if crate::commands::should_activate_existing(&res)
+                        && crate::process::activate_existing(&res.target)
+                    {
                         let _ = repo::resource::touch(ctx.conn, id);
                         return ToolOutcome::ok(format!("已把「{}」调度到前台", res.name), format!("程序已在运行，已把「{}」窗口调度到前台。", res.name));
                     }
-                    crate::process::launch_program(&res.target, res.args.as_deref())
+                    crate::process::launch_program(&res.target, res.args.as_deref(), res.allow_multi)
                 }
             }
             ResourceKind::Web => crate::process::open_url(&res.target),

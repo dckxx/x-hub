@@ -30,6 +30,11 @@ const EXT_LOAD_TIMEOUT_MS = 8000
  */
 const RESUME_RELOAD_AFTER_MS = 60_000
 
+/** 扩展 iframe 的默认 sandbox（脚本 / 同源 / 下载）。 */
+const BASE_FRAME_SANDBOX = 'allow-scripts allow-same-origin allow-downloads'
+/** 声明并获批 `embed-web` 的扩展额外放开：嵌外部网页时表单、alert/confirm、弹窗可用（#65）。 */
+const EMBED_FRAME_SANDBOX = `${BASE_FRAME_SANDBOX} allow-forms allow-modals allow-popups`
+
 /** 解析 Tauri invoke 拒绝字符串为 XHubError 的 code/message（后端约定 CODE: message 前缀） */
 export function parseXHubError(err: unknown): { code: string; message: string } {
   const s = String(err)
@@ -94,6 +99,9 @@ export function useExtensionFrame(
   getVariant?: () => string | null,
 ) {
   const frameRef = ref<HTMLIFrameElement | null>(null)
+  // iframe sandbox：默认收紧；embed-web 授权时放开表单/模态/弹窗（模板 `:sandbox="frameSandbox"`）。
+  // sandbox 属性只有在下一次导航建新文档时生效，所以 load() 里先按权限算好再设 src。
+  const frameSandbox = ref(BASE_FRAME_SANDBOX)
   const loading = ref(true)
   const error = ref<string | null>(null)
   // 只信任后端返回的入口来源，不随 iframe 自行导航改变。
@@ -284,6 +292,8 @@ export function useExtensionFrame(
     unregisterExtensionFrame(frameRef.value)
     // 先销毁旧页面，权限撤销后不得让隐藏 iframe 继续按旧 CSP 联网。
     if (frameRef.value) frameRef.value.src = 'about:blank'
+    // 权限可能刚被撤销：先收回 sandbox，随后按最新授权结果决定是否放开（新文档导航前生效）
+    frameSandbox.value = BASE_FRAME_SANDBOX
     loading.value = true
     error.value = null
     frameAlive = false
@@ -299,6 +309,17 @@ export function useExtensionFrame(
     try {
       const entryUrl = await tauriApi.readExtensionEntry(getExtId(), getSurface())
       if (generation !== loadGeneration || disposed) return
+      // embed-web（#65）：读已授权限决定 iframe sandbox 是否放开表单/模态/弹窗。
+      // 取权限失败按未授权处理（保守）；权限切换事件会触发 load() 重新计算。
+      let embedWeb = false
+      try {
+        const perms = await tauriApi.getExtensionPermissions(getExtId())
+        embedWeb = perms['embed-web'] === true
+      } catch {
+        /* 取权限失败按未授权处理 */
+      }
+      if (generation !== loadGeneration || disposed) return
+      frameSandbox.value = embedWeb ? EMBED_FRAME_SANDBOX : BASE_FRAME_SANDBOX
       if (frameRef.value) {
         const parsed = new URL(entryUrl)
         expectedOrigin = parsed.origin === 'null' ? `${parsed.protocol}//${parsed.host}` : parsed.origin
@@ -418,5 +439,5 @@ export function useExtensionFrame(
     watch(getVariant, () => broadcastVariant())
   }
 
-  return { frameRef, loading, error }
+  return { frameRef, frameSandbox, loading, error }
 }

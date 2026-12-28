@@ -22,6 +22,8 @@ export interface Resource {
   remark_label: string | null
   /** 命令模式（仅 app，issue #57）：target/args 交给系统 Shell 执行，不是程序文件路径 */
   is_command: boolean
+  /** 允许多开（仅 app，issue #64）：点击时跳过「已运行则调度前台」，直接再起一个实例 */
+  allow_multi: boolean
 }
 
 /** 工作台「自定义速达」槽位内容配置（槽位 id 固定 suda1..suda4，同便签 1/2 池子模式） */
@@ -43,6 +45,22 @@ export interface DashboardLayoutPreset {
   layout: string
 }
 
+/** 启动密码状态（后端只返回布尔状态，密码/恢复码哈希不出 Rust） */
+export interface AppLockStatus {
+  hasPassword: boolean
+  /** 打开 x-hub 时是否需要先输入密码 */
+  onStartup: boolean
+  /** 从托盘/最小化恢复主窗口时是否需要重新输入密码 */
+  onRestore: boolean
+  /** 后端是否锁存着尚未解锁的恢复锁屏请求（前端据此补锁） */
+  pendingRestoreLock: boolean
+}
+
+/** 设置/修改/重置密码后的结果：恢复码只在这一次返回（后端只存哈希） */
+export interface AppLockSetupResult {
+  recoveryCode: string
+}
+
 /** 本机已安装浏览器（list_installed_browsers，注册表 StartMenuInternet 枚举） */
 export interface InstalledBrowser {
   /** 显示名（如 Google Chrome / Microsoft Edge） */
@@ -61,7 +79,8 @@ export interface ResourceSubcategory {
 }
 
 /** 速达分区：「全部」tab 的自定义成组陈列（跨大类、无层级）；一个都没有时「全部」保持平铺。
- *  cols/rows = 分区框尺寸（卡片格数，新建默认 3×2，下限语义：内容超出按行自动膨胀）；
+ *  cols/rows = 分区框固定可见尺寸（卡片格数，新建默认取 config.suda_zone_*，初始 3×2；
+ *  issue #62 起是固定窗口：超出 cols×rows 的成员在分区内滚轮滚动，不再把卡片撑高）；
  *  scale = 分区级图标缩放覆盖（issue #37），null = 跟随全局 config.suda_icon_scale */
 export interface ResourceZone {
   id: number
@@ -474,8 +493,11 @@ export interface AppConfig {
   sys_monitor_metrics: string[]
   /** 速达内嵌面板是否显示工具栏（默认不显示，隐藏时整个面板区域只渲染网页） */
   suda_panel_toolbar: boolean
-  /** 速达卡片/图标全局缩放档位（issue #37）：0.8 小 / 1.0 标准 / 1.2 大 / 1.4 特大；分区级可覆盖 */
+  /** 速达卡片/图标全局缩放档位（issue #37）：0.6 特小 / 0.8 小 / 1.0 标准 / 1.2 大 / 1.4 特大；分区级可覆盖 */
   suda_icon_scale: number
+  /** 速达分区统一尺寸（卡片格数，issue #62）：顶部「分区尺寸」选择器写入并批量应用，新建分区沿用 */
+  suda_zone_cols: number
+  suda_zone_rows: number
   /** 工作台「最近使用」卡片手动排序的资源 id 序（空 = 未拖过，按启动时间自动排）；
    *  口径见 utils/recentOrder.ts，真卡与缩印预览共用 */
   recent_manual_order: number[]
@@ -1432,6 +1454,8 @@ export const tauriApi = {
     remarkLabel?: string | null
     /** 仅 kind=app：命令模式（target/args 走系统 Shell，issue #57） */
     isCommand?: boolean
+    /** 仅 kind=app：允许多开（跳过「已运行则调度前台」，issue #64） */
+    allowMulti?: boolean
   }) => invoke<Resource>('create_resource', {
     kind: payload.kind,
     name: payload.name,
@@ -1444,6 +1468,7 @@ export const tauriApi = {
     remark: payload.remark ?? null,
     remarkLabel: payload.remarkLabel ?? null,
     isCommand: payload.isCommand ?? null,
+    allowMulti: payload.allowMulti ?? null,
   }),
   updateResource: (payload: {
     id: number
@@ -1459,6 +1484,8 @@ export const tauriApi = {
     remarkLabel?: string | null
     /** 仅 kind=app：命令模式；不传 = 保持原值（避免扩展/内部写入误清标记） */
     isCommand?: boolean
+    /** 仅 kind=app：允许多开；不传 = 保持原值 */
+    allowMulti?: boolean
   }) => invoke<Resource>('update_resource', {
     id: payload.id,
     kind: payload.kind,
@@ -1472,6 +1499,7 @@ export const tauriApi = {
     remark: payload.remark ?? null,
     remarkLabel: payload.remarkLabel ?? null,
     isCommand: payload.isCommand ?? null,
+    allowMulti: payload.allowMulti ?? null,
   }),
   deleteResource: (id: number) => invoke<void>('delete_resource', { id }),
   getResourceRemark: (resourceId: number) =>
@@ -1499,9 +1527,12 @@ export const tauriApi = {
   renameZone: (id: number, name: string) => invoke<void>('rename_zone', { id, name }),
   deleteZone: (id: number) => invoke<void>('delete_zone', { id }),
   reorderZones: (ids: number[]) => invoke<void>('reorder_zones', { ids }),
-  /** 调整分区框尺寸（卡片格数 1..=12；拖拽缩放已按格吸附，这里落最终值） */
+  /** 调整单个分区框尺寸（卡片格数 1..=12；拖拽缩放已按格吸附，这里落最终值） */
   resizeZone: (id: number, cols: number, rows: number) =>
     invoke<void>('resize_zone', { id, cols, rows }),
+  /** 统一设置全部分区尺寸（顶部「分区尺寸」选择器，issue #62）：一条 UPDATE 全部改 */
+  resizeAllZones: (cols: number, rows: number) =>
+    invoke<void>('resize_all_zones', { cols, rows }),
   /** 设置分区级图标缩放覆盖（issue #37）；scale=null 清除覆盖、跟随全局 suda_icon_scale */
   setZoneScale: (id: number, scale: number | null) =>
     invoke<void>('set_zone_scale', { id, scale }),
@@ -1771,6 +1802,9 @@ export const tauriApi = {
    *  重提模糊/鬼影缓存；返回 检查数 / 重提数 / 失败数（失败保留旧图） */
   sweepStaleIcons: () =>
     invoke<{ scanned: number; reextracted: number; failed: number }>('sweep_stale_icons'),
+  /** 速达文件卡片的预览缩略图（issue #63）：返回本地缓存 PNG 绝对路径；
+   *  没有缩略图 / 处理失败为 null（前端回退扩展名或类型图标，不弹错） */
+  fileThumbnail: (path: string) => invoke<string | null>('file_thumbnail', { path }),
   importWallpaper: (source: string) =>
     invoke<string>('import_wallpaper', { source }),
   /** 清理壁纸目录中当前配置（亮/暗）均未引用的文件；前端先改配置再调用 */
@@ -1825,7 +1859,7 @@ export const tauriApi = {
     kind: 'main' | 'clipboard' | 'search' | 'chat' | 'notes' | 'shot' | 'recorder',
     enabled: boolean,
   ) => invoke<void>('set_shortcut_enabled', { kind, enabled }),
-  // ---- 截图 / GIF 录屏（recorder.rs；选区层与控制条两窗由后端预创建复用） ----
+  // ---- 截图 / GIF 录屏（recorder.rs；选区层启动预创建，控制条首次录制按需建窗） ----
   /** 唤起全屏选区层（mode：shot 框选松手即出图 / record 框选后设帧率时长再录） */
   recorderOpenOverlay: (mode: 'shot' | 'record') => invoke<void>('recorder_open_overlay', { mode }),
   /** 收起选区层（Esc 取消；只隐藏，窗口复用） */
@@ -1847,6 +1881,8 @@ export const tauriApi = {
   /** 开始 GIF 录制（fps 省略时用设置默认值 recorder_fps；maxSeconds 1-300） */
   recorderStart: (region: RecRegion, fps: number | null, maxSeconds: number) =>
     invoke<void>('recorder_start', { region, fps, maxSeconds }),
+  /** 控制条前端监听已注册完成（按需建窗后等这个握手再发 recorder-control-start） */
+  recorderControlReady: () => invoke<void>('recorder_control_ready'),
   /** 停止录制并编码 GIF（控制条留在已保存态） */
   recorderStop: () => invoke<RecorderResult>('recorder_stop'),
   /** 取消录制：丢弃数据并清临时文件 */
@@ -2263,6 +2299,52 @@ export const tauriApi = {
   syncRevokeDevice: (deviceId: string) => invoke<unknown>('sync_revoke_device', { deviceId }),
   /** 关闭本机同步：吊销自己的设备行 + 清本地钥匙（云端密文保留） */
   syncDisable: () => invoke<{ ok: boolean }>('sync_disable'),
+  // ---- 启动密码 / 主窗锁屏 ----
+  /** 锁屏状态（是否设了密码 + 两个触发开关） */
+  appLockStatus: () => invoke<AppLockStatus>('app_lock_status'),
+  /** 首次设置启动密码；返回只显示一次的恢复码。recoveryCode 为空时随机生成，填了则手动设置 */
+  appLockSetPassword: (
+    newPassword: string,
+    onStartup: boolean,
+    onRestore: boolean,
+    recoveryCode?: string | null,
+  ) =>
+    invoke<AppLockSetupResult>('app_lock_set_password', {
+      newPassword,
+      onStartup,
+      onRestore,
+      recoveryCode: recoveryCode || null,
+    }),
+  /** 修改密码（验证当前密码）；恢复码重新生成（可用 recoveryCode 手动指定） */
+  appLockChangePassword: (
+    currentPassword: string,
+    newPassword: string,
+    recoveryCode?: string | null,
+  ) =>
+    invoke<AppLockSetupResult>('app_lock_change_password', {
+      currentPassword,
+      newPassword,
+      recoveryCode: recoveryCode || null,
+    }),
+  /** 校验解锁密码：true = 正确，false = 密码不对，异常 = 未设置/数据损坏 */
+  appLockVerify: (password: string) => invoke<boolean>('app_lock_verify', { password }),
+  /** 忘记密码：用恢复码重置密码；成功后生成新的恢复码 */
+  appLockResetWithRecovery: (recoveryCode: string, newPassword: string) =>
+    invoke<AppLockSetupResult>('app_lock_reset_with_recovery', { recoveryCode, newPassword }),
+  /** 重新生成恢复码（需要当前密码）；recoveryCode 填了则按手动设置的来 */
+  appLockNewRecovery: (currentPassword: string, recoveryCode?: string | null) =>
+    invoke<AppLockSetupResult>('app_lock_new_recovery', {
+      currentPassword,
+      recoveryCode: recoveryCode || null,
+    }),
+  /** 一键复制恢复码到剪贴板（走应用自己的剪贴板写入，不进剪贴板历史） */
+  appLockCopyRecovery: (code: string) => invoke<void>('app_lock_copy_recovery', { code }),
+  /** 改两个触发开关（启动时 / 从托盘·最小化恢复时） */
+  appLockSetOptions: (onStartup: boolean, onRestore: boolean) =>
+    invoke<AppLockStatus>('app_lock_set_options', { onStartup, onRestore }),
+  /** 关闭启动密码（验证当前密码后删除锁屏配置） */
+  appLockDisable: (currentPassword: string) =>
+    invoke<AppLockStatus>('app_lock_disable', { currentPassword }),
   /** macOS 隐私权限状态（辅助功能 = 剪贴板自动粘贴；屏幕录制 = 截图/GIF 录屏）。
    *  两张权限都只能由用户在系统设置里授予，应用侧只能查询 + 跳转。非 macOS 恒为已授权。 */
   macosPermissionStatus: () =>

@@ -23,6 +23,7 @@ import { useStore } from '../stores/workbench'
 import { isTauri, tauriApi } from '../api/tauri'
 import { effectiveKeepAliveIds } from '../utils/extensionKeepAlive'
 import { useTitlebarWidget } from '../composables/useTitlebarWidget'
+import { appLock } from '../composables/useAppLock'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import type { Countdown, ExtensionEntry, Note, RecorderResult, Resource, Todo } from '../api/tauri'
 import { playChime } from '../utils/chime'
@@ -226,6 +227,15 @@ watch(activeView, (now, prev) => {
     sudaWebPanel.value = null
   }
 })
+
+// 锁屏时退出速达内嵌网页视图：面板是原生子 webview（独立 HWND），会盖在主 WebView
+// 的锁屏层之上且仍可交互 → 必须卸载（SudaWebPanel onBeforeUnmount / view watcher 会销毁子 webview）
+watch(
+  () => appLock.locked,
+  (locked) => {
+    if (locked && activeView.value === 'suda-web') closeSudaWebPanel()
+  },
+)
 
 async function refreshInstalledExtensions() {
   if (!isTauri()) return

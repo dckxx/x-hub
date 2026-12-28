@@ -104,12 +104,19 @@ pub fn create_resource(
     remark_label: Option<String>,
     // 命令模式（issue #57，仅 app 类型）：target/args 走系统 Shell，不作为程序路径
     is_command: Option<bool>,
+    // 允许多开（issue #64，仅 app 类型）：true = 不再「已运行则调度前台」，直接再起一个实例。
+    // None = 保持原值（扩展/内部调用方不传时不丢标记；新建等价 false）
+    allow_multi: Option<bool>,
 ) -> Result<Resource, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let kind = parse_kind(&kind)?;
     let is_command = is_command.unwrap_or(false);
+    let allow_multi = allow_multi.unwrap_or(false);
     if is_command && !matches!(kind, crate::models::ResourceKind::App) {
         return Err("只有「应用」类型支持命令模式".into());
+    }
+    if allow_multi && !matches!(kind, crate::models::ResourceKind::App) {
+        return Err("只有「应用」类型支持多开".into());
     }
     if let Some(zid) = zone_id {
         if !zone::exists(&conn, zid).map_err(err_str)? {
@@ -133,6 +140,11 @@ pub fn create_resource(
     .map_err(err_str)?;
     let res = if is_command {
         resource::set_command(&conn, res.id, true).map_err(err_str)?
+    } else {
+        res
+    };
+    let res = if allow_multi {
+        resource::set_allow_multi(&conn, res.id, true).map_err(err_str)?
     } else {
         res
     };
@@ -186,11 +198,16 @@ pub fn update_resource(
     remark_label: Option<String>,
     // None = 保持原值（扩展等调用方不传时不丢命令模式）；Some(true/false) 显式改
     is_command: Option<bool>,
+    // 允许多开（issue #64）：None = 保持原值；Some(true/false) 显式改
+    allow_multi: Option<bool>,
 ) -> Result<Resource, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let kind = parse_kind(&kind)?;
     if is_command == Some(true) && !matches!(kind, crate::models::ResourceKind::App) {
         return Err("只有「应用」类型支持命令模式".into());
+    }
+    if allow_multi == Some(true) && !matches!(kind, crate::models::ResourceKind::App) {
+        return Err("只有「应用」类型支持多开".into());
     }
     if let Some(zid) = zone_id {
         if !zone::exists(&conn, zid).map_err(err_str)? {
@@ -214,6 +231,10 @@ pub fn update_resource(
     .map_err(err_str)?;
     let res = match is_command {
         Some(flag) => resource::set_command(&conn, id, flag).map_err(err_str)?,
+        None => res,
+    };
+    let res = match allow_multi {
+        Some(flag) => resource::set_allow_multi(&conn, id, flag).map_err(err_str)?,
         None => res,
     };
     log::info!("更新资源: id={} {} ({:?})", res.id, res.name, res.kind);
@@ -253,22 +274,47 @@ pub fn list_installed_browsers() -> Vec<InstalledBrowser> {
 }
 
 /// 用指定浏览器打开速达网页资源（URL 从数据库读取：仅放行 Web 类型 + http/https）
+///
+/// ⚠️ 必须 async + spawn_blocking：`open_with_browser` 里的 `activate_existing` 会对已运行
+/// 浏览器的窗口做 ShowWindow / SetForegroundWindow 等同步窗口消息调用；浏览器（或任何被
+/// 激活的第三方程序）UI 线程无响应时，调用线程会被一起拖住。放在主线程上 = 托盘、任务栏
+/// 全部无响应（2026-12-26 排查）。DB 锁只包住读写资源的两小段，绝不持锁调外部 API。
 #[tauri::command]
-pub fn open_url_with_browser(
-    state: State<'_, DbState>,
+pub async fn open_url_with_browser(
+    app: tauri::AppHandle,
     id: i64,
     browser_exe: String,
 ) -> Result<(), String> {
-    let conn = state.0.lock().map_err(|e| e.to_string())?;
-    let res = resource::get(&conn, id).map_err(err_str)?;
+    tauri::async_runtime::spawn_blocking(move || open_url_with_browser_inner(&app, id, &browser_exe))
+        .await
+        .map_err(|e| format!("打开网页任务异常: {e}"))?
+}
+
+fn open_url_with_browser_inner(
+    app: &tauri::AppHandle,
+    id: i64,
+    browser_exe: &str,
+) -> Result<(), String> {
+    let Some(_inflight) = LaunchGuard::acquire(id) else {
+        log::info!("[速达] 资源 {id} 正在启动中，忽略重复触发");
+        return Ok(());
+    };
+    let state = app.state::<DbState>();
+    let res = {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        resource::get(&conn, id).map_err(err_str)?
+    };
     if !matches!(res.kind, ResourceKind::Web) {
         return Err("仅网页资源支持指定浏览器打开".to_string());
     }
     if !(res.target.starts_with("http://") || res.target.starts_with("https://")) {
         return Err("只能打开 http/https 链接".to_string());
     }
-    process::open_with_browser(&browser_exe, &res.target)?;
-    resource::touch(&conn, id).map_err(err_str)?;
+    process::open_with_browser(browser_exe, &res.target)?;
+    {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        resource::touch(&conn, id).map_err(err_str)?;
+    }
     log::info!(
         "用浏览器打开网页: {} ({}) -> {}",
         res.name,
@@ -278,16 +324,76 @@ pub fn open_url_with_browser(
     Ok(())
 }
 
+/// 同一资源的并发启动去重：同步命令时代主线程天然串行；改 async + spawn_blocking 后
+/// 连点会并发跑两个任务、把程序拉起两次，故按资源 id 只放行一个在飞任务。
+fn launch_inflight() -> &'static Mutex<std::collections::HashSet<i64>> {
+    static INFLIGHT: std::sync::OnceLock<Mutex<std::collections::HashSet<i64>>> =
+        std::sync::OnceLock::new();
+    INFLIGHT.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+struct LaunchGuard(i64);
+
+impl LaunchGuard {
+    fn acquire(id: i64) -> Option<Self> {
+        let mut set = launch_inflight().lock().unwrap_or_else(|e| e.into_inner());
+        if set.insert(id) {
+            Some(Self(id))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for LaunchGuard {
+    fn drop(&mut self) {
+        launch_inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// 启动速达资源（程序 / 网页 / 文件）。
+///
+/// ⚠️ **必须 async + spawn_blocking**：内核里的 `process::activate_existing` 会对已运行
+/// 程序的窗口做 `ShowWindow` 等窗口消息调用；目标程序 UI 线程无响应时，同步窗口调用会
+/// 把调用线程一起拖死。放在主线程上 = 托盘、任务栏全部无响应（2026-12-26 排查）。
 #[tauri::command]
-pub fn launch_resource(state: State<'_, DbState>, id: i64) -> Result<(), String> {
-    launch_resource_inner(&state, id)
+pub async fn launch_resource(app: tauri::AppHandle, id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || launch_resource_inner(&app, id))
+        .await
+        .map_err(|e| format!("启动任务异常: {e}"))?
+}
+
+/// 普通程序启动前，是否先尝试 `activate_existing`（把已运行窗口调度前台）。
+/// 带启动参数（参数就是要打开的东西）、或开了「允许多开」（issue #64）都直接启动新进程。
+/// 命令资源不走这里。
+pub(crate) fn should_activate_existing(res: &Resource) -> bool {
+    let no_args = res.args.as_deref().map(|a| a.trim().is_empty()).unwrap_or(true);
+    no_args && !res.allow_multi
 }
 
 /// `launch_resource` 的内核（抽出供搜索浮窗复用，保证两条路径行为逐字一致：
 /// 含「程序已在运行则调度到前台」与 `resource::touch` 最近使用打点）。
-pub fn launch_resource_inner(state: &State<'_, DbState>, id: i64) -> Result<(), String> {
-    let conn = state.0.lock().map_err(|e| e.to_string())?;
-    let res = resource::get(&conn, id).map_err(err_str)?;
+///
+/// 调用方必须在**非 UI 主线程**上执行；DB 锁只包住读写资源的小段，绝不在持锁时调用
+/// 外部程序/窗口 API（否则一次慢启动会把所有走 DbState 的命令全堵住）。
+pub fn launch_resource_inner(app: &tauri::AppHandle, id: i64) -> Result<(), String> {
+    let Some(_inflight) = LaunchGuard::acquire(id) else {
+        log::info!("[速达] 资源 {id} 正在启动中，忽略重复触发");
+        return Ok(());
+    };
+    let state = app.state::<DbState>();
+    let res = {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        resource::get(&conn, id).map_err(err_str)?
+    };
+    let touch = || {
+        if let Ok(conn) = state.0.lock() {
+            let _ = resource::touch(&conn, id);
+        }
+    };
     match res.kind {
         ResourceKind::App => {
             // 命令模式（issue #57）：target/args 交给系统 Shell，不做 exe 存在性校验、
@@ -295,7 +401,7 @@ pub fn launch_resource_inner(state: &State<'_, DbState>, id: i64) -> Result<(), 
             if res.is_command {
                 return match process::launch_command(&res.target, res.args.as_deref()) {
                     Ok(()) => {
-                        let _ = resource::touch(&conn, id);
+                        touch();
                         log::info!("执行速达命令: {} ({})", res.name, res.target);
                         Ok(())
                     }
@@ -309,17 +415,17 @@ pub fn launch_resource_inner(state: &State<'_, DbState>, id: i64) -> Result<(), 
             // 实例。窗口全隐藏（托盘挂后台，如微信/WorkBuddy）时 activate_existing 返回 false，
             // 照常启动 exe——应用自带的单实例逻辑会把主窗正规唤起（外部 SW_SHOW 隐藏窗只会
             // 得到点不动/不重绘的空壳，实测记录见 process.rs）。
-            // 带参数的资源仍按原样启动：参数往往就是「这次要打开的东西」（如 --incognito、
-            // 要打开的文件夹），忽略它会丢语义。
-            let no_args = res.args.as_deref().map(|a| a.trim().is_empty()).unwrap_or(true);
-            if no_args && process::activate_existing(&res.target) {
-                let _ = resource::touch(&conn, id);
+            // 允许多开（issue #64，默认关）：开启后跳过「调度前台」，直接再拉起一次
+            // launch_program —— 能否真的多开取决于目标应用自身是否支持多实例；
+            // 不支持的应用自己会把新进程并回已有窗口。带参数的资源仍按原样启动。
+            if should_activate_existing(&res) && process::activate_existing(&res.target) {
+                touch();
                 log::info!("程序已在运行，已调度到前台: {} ({})", res.name, res.target);
                 return Ok(());
             }
-            match process::launch_program(&res.target, res.args.as_deref()) {
+            match process::launch_program(&res.target, res.args.as_deref(), res.allow_multi) {
                 Ok(()) => {
-                    let _ = resource::touch(&conn, id);
+                    touch();
                     log::info!("启动程序: {} ({})", res.name, res.target);
                     Ok(())
                 }
@@ -331,7 +437,7 @@ pub fn launch_resource_inner(state: &State<'_, DbState>, id: i64) -> Result<(), 
         }
         ResourceKind::Web => match process::open_url(&res.target) {
             Ok(()) => {
-                let _ = resource::touch(&conn, id);
+                touch();
                 log::info!("打开网页: {} ({})", res.name, res.target);
                 Ok(())
             }
@@ -342,7 +448,7 @@ pub fn launch_resource_inner(state: &State<'_, DbState>, id: i64) -> Result<(), 
         },
         ResourceKind::File => match process::open_path(&res.target) {
             Ok(()) => {
-                let _ = resource::touch(&conn, id);
+                touch();
                 log::info!("打开文件: {} ({})", res.name, res.target);
                 Ok(())
             }
@@ -508,11 +614,20 @@ pub fn list_zones(state: State<'_, DbState>) -> Result<Vec<ResourceZone>, String
 pub fn create_zone(state: State<'_, DbState>, name: String) -> Result<ResourceZone, String> {
     let name = name.trim().to_string();
     validate_zone_name(&name)?;
+    // 新建分区采用顶部「分区尺寸」写入的默认值（issue #62）；旧配置缺字段时 serde 回退 3×2
+    let cfg = crate::config::load();
+    let cols = cfg.suda_zone_cols.clamp(1, 12);
+    let rows = cfg.suda_zone_rows.clamp(1, 12);
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     if !zone::is_name_free(&conn, &name, None).map_err(err_str)? {
         return Err(format!("DUP: 已有名为「{name}」的分区"));
     }
-    let z = zone::create(&conn, &name).map_err(err_str)?;
+    let mut z = zone::create(&conn, &name).map_err(err_str)?;
+    if z.cols != cols || z.rows != rows {
+        zone::resize(&conn, z.id, cols, rows)?;
+        z.cols = cols;
+        z.rows = rows;
+    }
     log::info!("新建分区: {}", z.name);
     Ok(z)
 }
@@ -538,8 +653,8 @@ pub fn reorder_zones(state: State<'_, DbState>, ids: Vec<i64>) -> Result<(), Str
     zone::reorder(&conn, &ids).map_err(err_str)
 }
 
-/// 调整分区框尺寸（cols/rows 为卡片格数，1..=12；新建默认 3×2）。
-/// 尺寸是下限语义：内容超出时前端按行自动膨胀，这里只改空框占位。
+/// 调整单个分区框尺寸（cols/rows 为卡片格数，1..=12；新建默认 3×2）。
+/// 尺寸是固定可见窗口（issue #62）：内容超出不再把卡片撑高，改为分区内滚轮滚动。
 #[tauri::command]
 pub fn resize_zone(
     state: State<'_, DbState>,
@@ -552,6 +667,17 @@ pub fn resize_zone(
     }
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     zone::resize(&conn, id, cols, rows)
+}
+
+/// 统一调整全部分区尺寸（顶部「分区尺寸」选择器，issue #62）：一条 UPDATE 落盘。
+/// 之后仍可用右下角把手单独调整某个分区（`resize_zone`）。
+#[tauri::command]
+pub fn resize_all_zones(state: State<'_, DbState>, cols: i64, rows: i64) -> Result<(), String> {
+    if !(1..=12).contains(&cols) || !(1..=12).contains(&rows) {
+        return Err("分区尺寸需在 1–12 格之间".into());
+    }
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    zone::resize_all(&conn, cols, rows).map_err(err_str)
 }
 
 /// 设置分区级图标缩放覆盖（issue #37；None = 清除覆盖，跟随全局 suda_icon_scale）
@@ -6587,6 +6713,62 @@ fn parse_kind(kind: &str) -> Result<ResourceKind, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 并发启动去重：同一资源只放行一个在飞任务，任务结束（guard drop）后可再次启动。
+    #[test]
+    fn launch_guard_dedupes_same_resource_until_dropped() {
+        let first = LaunchGuard::acquire(987654).expect("首次应放行");
+        assert!(
+            LaunchGuard::acquire(987654).is_none(),
+            "在飞期间重复触发应被忽略"
+        );
+        drop(first);
+        assert!(
+            LaunchGuard::acquire(987654).is_some(),
+            "上一个任务结束后应可再次启动"
+        );
+    }
+
+    /// issue #64：「允许多开」跳过调度前台；默认与带参行为不变。
+    #[test]
+    fn allow_multi_skips_activate_existing() {
+        let make = || crate::models::Resource {
+            id: 1,
+            kind: ResourceKind::App,
+            name: "app".into(),
+            target: "C:/app.exe".into(),
+            category: None,
+            icon: None,
+            args: None,
+            sort_order: 0,
+            last_launched_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            zone_id: None,
+            description: None,
+            remark: None,
+            remark_label: None,
+            is_command: false,
+            allow_multi: false,
+        };
+        let base = make();
+        assert!(should_activate_existing(&base), "默认单开：先尝试调度已运行窗口");
+        let mut multi = make();
+        multi.allow_multi = true;
+        assert!(
+            !should_activate_existing(&multi),
+            "允许多开 → 跳过调度前台，直接再启动"
+        );
+        let mut with_args = make();
+        with_args.args = Some("--new-window".into());
+        assert!(
+            !should_activate_existing(&with_args),
+            "带参数仍原样启动（旧行为）"
+        );
+        let mut blank_args = make();
+        blank_args.args = Some("   ".into());
+        assert!(should_activate_existing(&blank_args), "空白参数按无参数处理");
+    }
 
     // ---- macOS 速达扫描（与 Windows 版口径对齐；纯逻辑在任意平台可跑）----
 

@@ -174,6 +174,10 @@ pub fn show_window(app: &AppHandle) -> bool {
     crate::macos::activate(app);
     match crate::main_window(app) {
         Some(window) => {
+            // 启动密码：这次 show 是不是「从隐藏 / 最小化恢复」——是且开了恢复锁屏就通知前端上锁。
+            // 必须在 show/unminimize 之前读状态（之后状态就变了）。
+            let was_hidden = !MAIN_WINDOW_VISIBLE.load(Ordering::SeqCst);
+            let was_minimized = window.is_minimized().unwrap_or(false);
             // 先恢复内存级别再显示（webview_mem：Low 态 renderer 缓存已吐，首帧前回 Normal）
             crate::webview_mem::on_shown(app, "main");
             let _ = window.show();
@@ -184,6 +188,9 @@ pub fn show_window(app: &AppHandle) -> bool {
             crate::webview_focus::focus_webview(app, "main");
             MAIN_WINDOW_VISIBLE.store(true, Ordering::SeqCst);
             crate::floating_ball::sync_with_main(app);
+            if was_hidden || was_minimized {
+                crate::app_lock::request_lock_on_restore(app);
+            }
             true
         }
         None => {
@@ -200,6 +207,9 @@ pub fn hide_window(app: &AppHandle) -> bool {
             MAIN_WINDOW_VISIBLE.store(false, Ordering::SeqCst);
             crate::webview_mem::on_hidden(app, "main");
             crate::floating_ball::sync_with_main(app);
+            // 恢复锁屏：在真正看不见时就上锁（含最小化后点任务栏还原、autostart-hidden 等
+            // 所有后续还原路径）——显示前就已是锁定态，不靠 show 之后的一次性事件冒闪/丢失风险。
+            crate::app_lock::request_lock_on_restore(app);
             true
         }
         None => {
@@ -266,6 +276,8 @@ pub fn toggle_window(app: &AppHandle) {
             // 与 show_window 同一条口径：焦点要落到 webview 里，键才进得来
             crate::webview_focus::focus_webview(app, "main");
             MAIN_WINDOW_VISIBLE.store(true, Ordering::SeqCst);
+            // 从最小化恢复：开了「恢复时需要密码」就请求锁屏（窗口事件可能也发一次，幂等）
+            crate::app_lock::request_lock_on_restore(app);
         } else if is_main_window_foreground(&window) {
             log::info!("[快捷键] toggle_window: 隐藏窗口");
             hide_window(app);

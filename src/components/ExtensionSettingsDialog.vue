@@ -97,6 +97,7 @@ const PERMISSION_LABELS: Record<string, string> = {
   clipboard: '访问剪贴板',
   network: '访问网络',
   'open-url': '用系统默认浏览器打开网页',
+  'embed-web': '在扩展内嵌外部网页（可加载任意网站）',
   'service:execute': '运行本地后端（信任当前版本）',
   system: '系统级操作（宿主暂无该能力）',
   notify: '发送系统通知',

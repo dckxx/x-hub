@@ -39,6 +39,11 @@ pub struct Resource {
     /// 启动走系统 Shell（不是磁盘上的程序路径）。false = 普通本地程序。
     #[serde(default)]
     pub is_command: bool,
+    /// 允许多开（仅 App，issue #64）：true = 普通启动时不走「已运行则调度前台」，
+    /// 直接再拉起一次进程（能否真的多开取决于目标应用自身是否支持多实例）。
+    /// 默认 false：保留原行为——已运行且有可见窗口时调度前台。
+    #[serde(default)]
+    pub allow_multi: bool,
 }
 
 /// 速达小类（ADR 0012）：大类（resources.kind）下单归属的小类，单归属、非多选标签。
@@ -62,7 +67,7 @@ pub struct ResourceZone {
     /// 分区框宽度（卡片格数，吸附单元），新建默认 3
     #[serde(default = "default_zone_cols")]
     pub cols: i64,
-    /// 分区框高度（卡片行数，下限——内容超出按行自动膨胀），新建默认 2
+    /// 分区框高度（卡片行数，固定可见窗口——内容超出在分区内滚轮滚动，不再自动膨胀），新建默认 2
     #[serde(default = "default_zone_rows")]
     pub rows: i64,
     /// 分区内卡片/图标的缩放覆盖（null = 跟随全局 suda_icon_scale）。

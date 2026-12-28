@@ -164,6 +164,7 @@ skill 的使用者手里通常只有**装好的 x-hub 应用** + 这个 skill �
 | 扩展共享存储（`get/set` 自动按扩展隔离；读别家用 `getFrom`） | `shared-storage` |
 | 广播事件给其它扩展 | `events` |
 | 打开外链（`xhub.openExternal`，默认应用内浏览器） | `open-url` |
+| 在扩展页面里用 `<iframe>` 嵌外部网站（站点导航 / 内嵌文档） | `embed-web` |
 | 推送右下角通知（`xhub.ui.notify`） | `notify` |
 | 主窗标题栏推小部件（`xhub.titlebar.*`，媒体控制 / 状态条） | `titlebar`（**仅常驻运行时展示**——引导用户开「常驻后台」，见 `surfaces.md`） |
 | service 后端（后端自己发请求、前端走 `service.request`） | **无需权限** |

@@ -22,6 +22,7 @@ mod countdown_window;
 mod db;
 mod extension;
 mod ext_protocol;
+mod ext_shortcut;
 mod export_render;
 mod favicon;
 mod feedback;
@@ -166,6 +167,13 @@ fn init_database() -> Result<Connection, Box<dyn std::error::Error>> {
     let db_path = app_data_dir.join("app.db");
     let conn = db::init(&db_path)?;
     log::info!("数据库初始化完成: {}", db_path.display());
+    // 默认工作区目录（ADR 0018）：建目录 + 空目录放 README；失败只记日志不阻塞启动
+    //（目录被删后发消息会报错并给「重建目录」出口）
+    if let Ok(ws) = crate::repo::workspace::get_default(&conn) {
+        if let Err(e) = crate::commands::materialize_workspace_dir(std::path::Path::new(&ws.path)) {
+            log::warn!("默认工作区目录创建失败（{}）：{}", ws.path, e);
+        }
+    }
     Ok(conn)
 }
 
@@ -623,6 +631,11 @@ pub fn run() {
         .plugin(
             tauri_plugin_log::Builder::default()
                 .level(log::LevelFilter::Info)
+                // 默认 40KB + KeepOne（超限整文件清空）：排查 service 启动失败这类问题时，
+                // 前一晚的日志正好被清掉（2026-12-31 实测）。改为 2MB 一档、保留最近 5 份归档
+                //（x-hub.log → x-hub_<时间戳>.log），排查线索不再随轮转消失
+                .max_file_size(2_000_000)
+                .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(5))
                 // 插件默认时间戳取 now_utc（比本地慢 8 小时，曾让人把上午的日志读成凌晨）；
                 // 自带 timezone_strategy(UseLocal) 会把布局改成 [级别][target]，
                 // 这里复刻默认布局 [日期][时间][target][级别]，只换成本地时间
@@ -758,12 +771,13 @@ pub fn run() {
             // 是**全局单例**，而扩展 iframe 与资产资源同源 ⇒ 放行数据根等于任何扩展都能直接
             // fetch 到用户数据库（xhub.db）、app.json 与日志，从而绕开桥 API 的权限系统。
             // 数据目录可被改到 %APPDATA% 之外（自定义目录 / U 盘便携），故必须动态放行。
-            const ASSET_SCOPE_SUBDIRS: [&str; 6] = [
+            const ASSET_SCOPE_SUBDIRS: [&str; 7] = [
                 "icons",
                 "wallpapers",
                 "clipboard/images",
                 "captures/pins",
                 "todos/attachments",
+                "chat-attachments",
                 "thumbs",
             ];
             for rel in ASSET_SCOPE_SUBDIRS {
@@ -1266,6 +1280,39 @@ pub fn run() {
                 }
             });
 
+            // 扩展快捷键命中（ext_shortcut.rs 分发，payload 见 FiredPayload）：window 形态唤起 /
+            // 显示扩展独立窗、不亮主窗；其余形态先亮主窗——切视图 + 向 iframe 投递 shortcut
+            // 事件由主窗前端监听同名事件后做（notes-shortcut 的分工模式）。独立窗内的投递
+            // 由 ExtensionWindow.vue 自己监听（另一个 WebView 的 JS 上下文，主窗投递不到）
+            let app_handle = app.handle().clone();
+            app.listen(crate::ext_shortcut::EVT_FIRED, move |e| {
+                let p: crate::ext_shortcut::FiredPayload =
+                    match serde_json::from_str(e.payload()) {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    };
+                if p.surface == "window" {
+                    let existed = app_handle
+                        .get_webview_window(&crate::extension::ext_window_label(&p.ext_id))
+                        .is_some();
+                    if !existed {
+                        // 新窗还没加载完、前端监听未注册：先暂存，ExtensionWindow 挂载后取走补投
+                        crate::ext_shortcut::stash_fired(p.clone());
+                    }
+                    let h = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(err) = crate::extension::open_extension_window(h, p.ext_id).await {
+                            log::warn!("[快捷键] 打开扩展独立窗失败: {err}");
+                        }
+                    });
+                } else if p.surface == "background" {
+                    // 后台动作：不亮主窗、不开窗。投递 / 丢弃由前端按 payload.windowOpen 分工
+                    //（独立窗在归独立窗，否则归主窗；主窗无活帧再发右下角通知）
+                } else {
+                    crate::tray::show_window(&app_handle);
+                }
+            });
+
             // 静默检查更新：启动 5s 后一次，此后按配置间隔（默认 4h）循环。
             // 受 auto_update_enabled 开关控制；检查失败静默（updater 内部记日志）。
             {
@@ -1486,10 +1533,21 @@ pub fn run() {
             commands::backup_data,
             commands::pick_save_path,
             commands::export_todos,
+            commands::export_todos_file,
             commands::restore_data,
             commands::get_data_path,
             commands::change_data_dir,
             commands::restart_app,
+            commands::list_workspaces,
+            commands::upload_chat_attachment,
+            commands::upload_chat_attachment_bytes,
+            commands::create_workspace,
+            commands::rename_workspace,
+            commands::delete_workspace,
+            commands::relocate_workspace,
+            commands::open_workspace_dir,
+            commands::open_workspace_file,
+            commands::rebuild_default_workspace_dir,
             commands::list_chat_sessions,
             commands::create_chat_session,
             commands::delete_chat_session,
@@ -1583,6 +1641,12 @@ pub fn run() {
             extension::uninstall_extension,
             extension::get_extension_permissions,
             extension::set_extension_permission,
+            ext_shortcut::list_extension_shortcuts,
+            ext_shortcut::set_extension_shortcut_key,
+            ext_shortcut::set_extension_shortcut_enabled,
+            ext_shortcut::sync_extension_shortcuts,
+            ext_shortcut::extension_shortcut_not_running,
+            ext_shortcut::take_pending_ext_shortcut,
             extension::get_dev_mode_status,
             extension::add_dev_extension,
             extension::remove_dev_extension,

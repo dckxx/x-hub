@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>快捷键演示 · 卡片</title>
+  <style>
+    body { margin: 0; padding: 10px 12px; font: 12px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--xhub-text-1); background: transparent; }
+    .b { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .s { font-weight: 650; color: var(--xhub-green); }
+    .s.off { color: var(--xhub-text-3); }
+    kbd { font: 600 10px/1 ui-monospace, Consolas, monospace; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--xhub-border); }
+    .muted { color: var(--xhub-text-3); }
+  </style>
+</head>
+<body>
+  <div class="b"><span>番茄钟状态</span><span class="s off" id="s">已暂停</span></div>
+  <div class="muted">按 <kbd>F8</kbd> 开始/暂停（后台动作，不弹窗）</div>
+  <div class="muted" id="last">最近事件：—</div>
+<script>
+  (function () {
+    var running = false;
+    function r() { var el = document.getElementById('s'); el.textContent = running ? '运行中' : '已暂停'; el.className = 's' + (running ? '' : ' off'); }
+    // 后台动作到达时用户看不到页面：状态落宿主 config，下次打开卡片能回填
+    window.xhub.config.get('running').then(function (v) { running = v === true; r(); }).catch(function () {});
+    window.xhub.events.on('shortcut', function (p) {
+      document.getElementById('last').textContent = '最近事件：' + p.action + '（' + p.surface + '）';
+      if (p.action === 'toggle') { running = !running; r(); window.xhub.config.set('running', running).catch(function () {}); }
+    });
+    r();
+  })();
+</script>
+</body>
+</html>

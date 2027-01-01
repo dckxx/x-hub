@@ -15,8 +15,14 @@ pub enum ChatStreamEvent {
     Chunk { content: String },
     /// 完整回复已落库（携带最终消息 + 更新后的会话：含自动标题与累计 token）
     Done { message: ChatMessage, session: ChatSession },
-    /// 出错（携带已生成的增量，前端可保留）
-    Error { message: String, partial: String },
+    /// 出错（携带已生成的增量，前端可保留）；`file_changes` = 中断 / 出错前工具已改动的文件
+    ///（agent 路径才带——产物卡片不因回合没收尾而丢，普通对话为空）
+    Error {
+        message: String,
+        partial: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        file_changes: Vec<crate::agent::tools::FileChange>,
+    },
     // ---- Agent 循环事件（计划 §4 事件协议，#t44；UI 渲染在 #t46）----
     /// 模型发起工具调用，已获准执行（渲染工具卡片；args 为模型产出的 JSON 原文）
     ToolCall {
@@ -34,6 +40,9 @@ pub enum ChatStreamEvent {
         summary: String,
         detail: String,
     },
+    /// 推理模型的思维链增量（DeepSeek `reasoning_content` / 部分网关 `reasoning`）：
+    /// 与正文分通道——不混进 Chunk、不进模型上下文、不算回复正文；界面渲染为「思考过程」
+    Reasoning { content: String },
     /// Ask 档需用户确认（前端渲染内联确认卡片，经 respond_agent_approval 回答）
     ApprovalRequest {
         turn_id: String,
@@ -49,10 +58,35 @@ pub enum ChatStreamEvent {
         session: ChatSession,
         usage: ChatUsage,
         tool_count: usize,
+        /// 回合耗时（毫秒，自收到用户消息起）：状态行「用时 N 分 N 秒」
+        elapsed_ms: i64,
+        /// 本回合改动过的工作区文件（已按文件聚合）：产物卡片「已编辑 N 个文件 +a -b」
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        file_changes: Vec<crate::agent::tools::FileChange>,
     },
     /// 回合已开始（#t47+：turn_id 后端生成，开工即推给前端，
     /// 否则纯文本回复要等首个工具事件才拿得到 id，停止键一直出不来）
     TurnStart { turn_id: String },
+    /// 长会话自动压缩已执行（2026-12-30）：更早 turns 已摘要化，界面渲染分隔卡片（可展开看摘要）
+    Compacted {
+        turn_id: String,
+        summary: String,
+        /// 本次被摘要覆盖的 turn 数
+        turns: usize,
+    },
+    /// 任务清单变更（ADR 0018）：内存态清单的全量快照，界面在时间线顶部渲染进度块
+    Tasks { tasks: Vec<TaskItem> },
+}
+
+/// 任务清单项（ADR 0018 §6）：模型用 task_create / task_update 维护，回合内有效、不落库
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskItem {
+    pub id: usize,
+    pub title: String,
+    /// pending / in_progress / done
+    pub status: String,
+    pub parent_id: Option<usize>,
 }
 
 /// 平台供应商预设（后台可配的「添加供应商」快速填充项，#t47）
@@ -100,6 +134,9 @@ pub struct ToolCallRequest {
 pub struct ChatStreamResult {
     pub usage: ChatUsage,
     pub tool_calls: Vec<ToolCallRequest>,
+    /// 本轮思维链全文（非推理模型为空）；调用方决定是否落库，不进上下文
+    #[serde(default)]
+    pub reasoning: String,
 }
 
 /// API Key 仅存系统钥匙串，失败时明确报错，不降级写入明文。
@@ -333,16 +370,20 @@ pub async fn stream_chat_ex<F>(
     tools: Option<&[Value]>,
     turn_id: Option<&str>,
     out: &mut String,
-    on_chunk: F,
+    mut on_chunk: F,
 ) -> Result<ChatStreamResult, String>
 where
     F: FnMut(String) -> Result<(), String>,
 {
-    stream_chat_ex_with_cancel(model, messages, tools, turn_id, None, out, on_chunk).await
+    stream_chat_ex_with_cancel(model, messages, tools, turn_id, None, out, &mut on_chunk, None::<NoCallback>).await
 }
 
-/// 带中断旗标的完整版：`cancel` 为 Some 时流式读取可被外部随时掐断。
-pub async fn stream_chat_ex_with_cancel<F>(
+/// 不需要思维链增量时 `on_reasoning` 传 `None::<NoCallback>`（泛型需要具体类型）
+pub type NoCallback = fn(String) -> Result<(), String>;
+
+/// 带中断旗标的完整版：`cancel` 为 Some 时流式读取可被外部随时掐断；
+/// `on_reasoning` 为 Some 时实时接收思维链增量（None = 丢弃，普通对话 / 压缩摘要用不着）。
+pub async fn stream_chat_ex_with_cancel<F, R>(
     model: &ChatModelConfig,
     messages: &[ChatMessage],
     tools: Option<&[Value]>,
@@ -350,9 +391,11 @@ pub async fn stream_chat_ex_with_cancel<F>(
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     out: &mut String,
     mut on_chunk: F,
+    mut on_reasoning: Option<R>,
 ) -> Result<ChatStreamResult, String>
 where
     F: FnMut(String) -> Result<(), String>,
+    R: FnMut(String) -> Result<(), String>,
 {
     // OpenAI 消息格式：tool 消息 / 带 tool_calls 的 assistant 按协议展开（见 payload_message）
     let payload_messages: Vec<Value> = messages.iter().map(payload_message).collect();
@@ -489,6 +532,11 @@ where
     // 达到 ≥64 字符或间隔 ≥40ms 才合并推送一次——避免几千个 1~4 字符的小 chunk
     // 逐个走 IPC，把主线程/渲染成本摊薄到 ~25 次/s，长回复整体明显更跟手
     let mut pending = String::new();
+    // 思维链增量单独攒批（口径同正文）：首段立即推让界面尽快亮出「思考过程」，后续合并
+    let mut reasoning_pending = String::new();
+    let mut reasoning_out = String::new();
+    let mut reasoning_sent = false;
+    let mut last_reasoning_flush = std::time::Instant::now();
     let mut last_flush = std::time::Instant::now();
     let mut sent_any = false;
     // 终止判定：[DONE] 或任一帧带 finish_reason 都算完整。都没有就 EOF = 上游中途断流
@@ -563,6 +611,31 @@ where
                     accumulate_tool_call(&mut tool_acc, tc);
                 }
             }
+            // 思维链分片：先于正文（推理模型先想再答）。不进 out / 不进上下文
+            if let Some(r) = delta_reasoning(&parsed) {
+                if !r.is_empty() {
+                    reasoning_out.push_str(r);
+                    reasoning_pending.push_str(r);
+                    if !reasoning_sent || reasoning_pending.len() >= 64 || last_reasoning_flush.elapsed().as_millis() >= 40 {
+                        let batch = std::mem::take(&mut reasoning_pending);
+                        if let Some(cb) = on_reasoning.as_mut() {
+                            cb(batch).map_err(|e| e)?;
+                        }
+                        reasoning_sent = true;
+                        last_reasoning_flush = std::time::Instant::now();
+                    }
+                }
+            }
+            // 正文开始 = 这一轮思维链结束：攒批的尾巴先推出，前端才能在首个正文增量前收齐思维链
+            //（否则尾巴要等流结束才到，前端那时已把它收成块、再清空缓冲就丢了）
+            if !reasoning_pending.is_empty()
+                && parsed["choices"][0]["delta"]["content"].as_str().is_some_and(|s| !s.is_empty())
+            {
+                let batch = std::mem::take(&mut reasoning_pending);
+                if let Some(cb) = on_reasoning.as_mut() {
+                    cb(batch).map_err(|e| e)?;
+                }
+            }
             if let Some(delta) = parsed["choices"][0]["delta"]["content"].as_str() {
                 if !delta.is_empty() {
                     out.push_str(delta);
@@ -586,11 +659,28 @@ where
     if !pending.is_empty() {
         on_chunk(pending).map_err(|e| e)?;
     }
+    if !reasoning_pending.is_empty() {
+        let batch = std::mem::take(&mut reasoning_pending);
+        if let Some(cb) = on_reasoning.as_mut() {
+            cb(batch).map_err(|e| e)?;
+        }
+    }
 
     Ok(ChatStreamResult {
         usage,
         tool_calls: finish_tool_calls(tool_acc),
+        reasoning: reasoning_out,
     })
+}
+
+/// 一帧 SSE 里的思维链增量：DeepSeek / OpenAI 兼容网关用 `reasoning_content`，
+/// 少数实现用 `reasoning`，两种都认；没有则 None
+fn delta_reasoning(frame: &Value) -> Option<&str> {
+    let delta = &frame["choices"][0]["delta"];
+    delta
+        .get("reasoning_content")
+        .or_else(|| delta.get("reasoning"))
+        .and_then(|v| v.as_str())
 }
 
 /// 单条消息 → 上游请求体格式：tool 消息（tool_call_id）与带 tool_calls 的 assistant
@@ -610,7 +700,78 @@ fn payload_message(m: &ChatMessage) -> Value {
     if let Some(id) = m.tool_call_id.as_deref().filter(|s| !s.is_empty()) {
         obj["tool_call_id"] = Value::String(id.to_string());
     }
+    // 附件（ADR 0018）：user 消息带附件时 content 从字符串变成数组——图片走 image_url 内联 base64，
+    // 文本附件拼进 text 部分（超 50k 字符截断）。模型是否支持图片在发送前已校验（commands）
+    if m.role == "user" && !m.attachments.trim().is_empty() {
+        if let Ok(list) = serde_json::from_str::<Vec<crate::models::ChatAttachment>>(&m.attachments) {
+            if !list.is_empty() {
+                obj["content"] = attachment_content(&m.content, &list);
+            }
+        }
+    }
     obj
+}
+
+/// 附件 → OpenAI 兼容 content 数组：`[{text: 正文 + 文本附件}, {image_url}…]`
+fn attachment_content(text: &str, list: &[crate::models::ChatAttachment]) -> Value {
+    let mut texts = vec![text.to_string()];
+    let mut images: Vec<Value> = Vec::new();
+    for a in list {
+        if a.kind == "image" {
+            if let Some(url) = image_data_url(a) {
+                images.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": { "url": url }
+                }));
+            }
+        } else if let Ok(s) = std::fs::read_to_string(&a.path) {
+            let body: String = s.chars().take(50_000).collect();
+            texts.push(format!("\n\n<附件 name=\"{}\">\n{body}\n</附件>", a.name));
+        }
+    }
+    let mut parts = vec![serde_json::json!({ "type": "text", "text": texts.concat() })];
+    parts.extend(images);
+    Value::Array(parts)
+}
+
+/// 图片附件 → data URL（按路径 + 修改时间 + 大小缓存）：每次请求重放历史消息时
+/// 不必把全部历史图片重新读盘、重新 base64 编码
+fn image_data_url(a: &crate::models::ChatAttachment) -> Option<String> {
+    use base64::Engine;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let md = std::fs::metadata(&a.path).ok()?;
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let key = format!("{}|{}|{}", a.path, mtime, md.len());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(m) = cache.lock() {
+        if let Some(v) = m.get(&key) {
+            return Some(v.clone());
+        }
+    }
+    let bytes = std::fs::read(&a.path).ok()?;
+    let mime = match a.name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "image/png",
+    };
+    let url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+    if let Ok(mut m) = cache.lock() {
+        // 简单上限：附件很多时清空缓存，避免随历史图片无限增长
+        if m.len() >= 64 {
+            m.clear();
+        }
+        m.insert(key, url.clone());
+    }
+    Some(url)
 }
 
 /// 条数窗口截断的边界可能落在 agent 回合中间：头部出现没有前置 assistant(tool_calls)
@@ -777,6 +938,10 @@ mod tests {
             tool_call_id: None,
             tool_name: None,
             tool_status: None,
+            hidden: false,
+            attachments: String::new(),
+            meta: None,
+            reasoning: None,
             created_at: String::new(),
         };
         // 截断边界落在 tool 结果处：[tool, tool, user] → [user]
@@ -801,6 +966,10 @@ mod tests {
             tool_call_id: None,
             tool_name: None,
             tool_status: None,
+            hidden: false,
+            attachments: String::new(),
+            meta: None,
+            reasoning: None,
             created_at: String::new(),
         };
         let v = payload_message(&user);
@@ -933,6 +1102,24 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_delta_is_extracted_from_either_field() {
+        // DeepSeek 官方字段
+        let v: Value = serde_json::from_str(r#"{"choices":[{"delta":{"reasoning_content":"用户想","content":null}}]}"#).unwrap();
+        assert_eq!(delta_reasoning(&v), Some("用户想"));
+        // 少数网关的 `reasoning`
+        let v: Value = serde_json::from_str(r#"{"choices":[{"delta":{"reasoning":"继续想"}}]}"#).unwrap();
+        assert_eq!(delta_reasoning(&v), Some("继续想"));
+        // 普通模型：没有思维链字段
+        let v: Value = serde_json::from_str(r#"{"choices":[{"delta":{"content":"你好"}}]}"#).unwrap();
+        assert_eq!(delta_reasoning(&v), None);
+        // 字段存在但不是字符串 / 空帧
+        let v: Value = serde_json::from_str(r#"{"choices":[{"delta":{"reasoning_content":null}}]}"#).unwrap();
+        assert_eq!(delta_reasoning(&v), None);
+        let v: Value = serde_json::from_str(r#"{"choices":[]}"#).unwrap();
+        assert_eq!(delta_reasoning(&v), None);
+    }
+
+    #[test]
     fn build_messages_map() {
         let msgs = vec![
             ChatMessage {
@@ -945,6 +1132,10 @@ mod tests {
                 tool_call_id: None,
                 tool_name: None,
                 tool_status: None,
+                hidden: false,
+                attachments: String::new(),
+                meta: None,
+                reasoning: None,
                 created_at: String::new(),
             },
             ChatMessage {
@@ -957,6 +1148,10 @@ mod tests {
                 tool_call_id: None,
                 tool_name: None,
                 tool_status: None,
+                hidden: false,
+                attachments: String::new(),
+                meta: None,
+                reasoning: None,
                 created_at: String::new(),
             },
         ];

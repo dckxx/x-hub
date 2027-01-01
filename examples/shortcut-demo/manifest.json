@@ -1,0 +1,27 @@
+{
+  "id": "com.x-hub.demo.shortcut",
+  "name": "快捷键演示",
+  "version": "0.1.0",
+  "runtime": "web",
+  "kind": "view",
+  "surfaces": ["view", "window", "drawer", "module"],
+  "openIn": ["view", "window"],
+  "entry": {
+    "view": "./index.html",
+    "window": "./index.html",
+    "drawer": "./index.html",
+    "module": "./module.html"
+  },
+  "description": "扩展快捷键功能的验收用例：六个动作覆盖 active / background / conflict / invalid / unbound 五种状态",
+  "author": "x-hub",
+  "permissions": ["shortcut"],
+  "requires": ["shortcut.list"],
+  "actions": [
+    { "id": "open",     "title": "打开面板",       "surface": "window",     "shortcut": "Alt+T" },
+    { "id": "toggle",   "title": "开始/暂停",      "surface": "background", "shortcut": "F8" },
+    { "id": "tab2",     "title": "切到标签二",     "surface": "background", "shortcut": "Alt+Shift+2" },
+    { "id": "conflict", "title": "故意撞截图键",   "surface": "view",       "shortcut": "Ctrl+Shift+A" },
+    { "id": "bare",     "title": "故意裸字母",     "surface": "view",       "shortcut": "K" },
+    { "id": "slot",     "title": "空槽位·用户后设", "surface": "view",      "shortcut": "" }
+  ]
+}

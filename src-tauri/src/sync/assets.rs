@@ -106,9 +106,12 @@ pub fn collect_pending_assets(
     remote: &std::collections::HashMap<String, i64>,
     key_version: i64,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
-    // 全部存活笔记的正文（表格笔记不参与同步，跳过）
+    // 参与同步的存活笔记正文（表格笔记、「AI 记忆」文件夹里的笔记不参与同步，跳过）
     let mut stmt = conn
-        .prepare("SELECT content FROM notes WHERE deleted_at IS NULL AND kind = 'text'")
+        .prepare(&format!(
+            "SELECT content FROM notes WHERE deleted_at IS NULL AND {}",
+            crate::sync::NOTE_SYNC_FILTER
+        ))
         .map_err(|e| e.to_string())?;
     let contents: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(0))
@@ -190,7 +193,10 @@ pub fn collect_missing_assets(
     remote: &std::collections::HashMap<String, i64>,
 ) -> Result<Vec<String>, String> {
     let mut stmt = conn
-        .prepare("SELECT content FROM notes WHERE deleted_at IS NULL AND kind = 'text'")
+        .prepare(&format!(
+            "SELECT content FROM notes WHERE deleted_at IS NULL AND {}",
+            crate::sync::NOTE_SYNC_FILTER
+        ))
         .map_err(|e| e.to_string())?;
     let contents: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(0))
@@ -261,7 +267,7 @@ pub async fn download_asset(
 /// 本地仍被引用的资产 id 全集（**回收的保留清单**）。
 ///
 /// 口径必须与 `collect_pending_assets` 的「引用来源」一致，否则会误删：
-/// - 存活文本笔记正文里引用的图片（表格笔记不参与同步，其图片也不该占空间）
+/// - 参与同步的存活文本笔记正文里引用的图片（表格笔记、「AI 记忆」文件夹不参与同步，其图片也不该占空间）
 /// - 待办附件里的图片（todo_attachments.kind='image'，随待办一起同步）
 ///
 /// 刻意**不**包含速达图标：速达资源目前不参与云同步，把它们的图标算进保留清单
@@ -270,7 +276,10 @@ pub fn local_referenced_asset_ids(conn: &Connection) -> Result<Vec<String>, Stri
     let mut out: Vec<String> = Vec::new();
     // 1) 笔记正文
     let mut stmt = conn
-        .prepare("SELECT content FROM notes WHERE deleted_at IS NULL AND kind = 'text'")
+        .prepare(&format!(
+            "SELECT content FROM notes WHERE deleted_at IS NULL AND {}",
+            crate::sync::NOTE_SYNC_FILTER
+        ))
         .map_err(|e| e.to_string())?;
     let contents: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(0))

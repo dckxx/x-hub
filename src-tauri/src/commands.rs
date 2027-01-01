@@ -6,9 +6,10 @@ use crate::models::{
     DetachedSticky,
     ImportedNoteSheet, Note, NoteFolder, NoteImageGcReport, NoteLinks, PurgeReport, RepeatRule,
     Resource, ResourceKind, ResourceSubcategory, ResourceZone, SearchResult, Snippet, Sticky, Tag,
-    Todo, TodoAttachment, TodoAttachmentInput, TodoOccurrence, TodoTag, TodoTagLink,
+    ChatAttachment, Todo, TodoAttachment, TodoAttachmentInput, TodoOccurrence, TodoTag, TodoTagLink, Workspace,
 };
 use crate::process;
+use crate::process::NoConsoleWindow;
 use crate::repo::{
     chat, clipboard, countdown, detached_sticky, note, note_folder, note_link, resource, snippet,
     sticky, subcategory, tag, todo, todo_tag, zone,
@@ -2564,11 +2565,13 @@ impl ConfiguredShortcut {
     /// 键值是否与**其它**快捷键里某一个相同（物理按键口径，CommandOrControl 与 Ctrl
     /// 视为同键）。改键/启用前的配置层冲突预检用——配置相同而 OS 各自注册必然撞车，
     /// 与其在启用时报一句含糊的「快捷键冲突」，不如在写入配置时就拦下并点名是谁。
+    /// 2027-01 起把**扩展正在占用的键**（ext_shortcut 注册表）也纳入：双向都不让保存
+    /// （拍板 D5），返回的 label 形如「扩展「翻译」的「划词翻译」」。
     fn conflicts_with_other(
         &self,
         cfg: &crate::config::AppConfig,
         key: &str,
-    ) -> Option<(&'static str, String)> {
+    ) -> Option<(String, String)> {
         let others = [
             (
                 ConfiguredShortcut::Main,
@@ -2585,14 +2588,19 @@ impl ConfiguredShortcut {
             (ConfiguredShortcut::Notes, cfg.notes_shortcut.clone(), "速记"),
             (ConfiguredShortcut::Shot, cfg.shot_shortcut.clone(), "截图"),
         ];
-        others
+        if let Some((_, value, label)) = others.into_iter().find(|(which, value, _)| {
+            std::mem::discriminant(which) != std::mem::discriminant(self)
+                && !value.is_empty()
+                && crate::shortcut::same_hotkey(value, key)
+        }) {
+            return Some((label.to_string(), value));
+        }
+        // 扩展正在占用的键：与宿主键同口径拦下并点名
+        let id = crate::ext_shortcut::hotkey_id(key)?;
+        crate::ext_shortcut::active_keys()
             .into_iter()
-            .find(|(which, value, _)| {
-                std::mem::discriminant(which) != std::mem::discriminant(self)
-                    && !value.is_empty()
-                    && crate::shortcut::same_hotkey(value, key)
-            })
-            .map(|(_, value, label)| (label, value))
+            .find(|e| crate::ext_shortcut::hotkey_id(&e.key) == Some(id))
+            .map(|e| (format!("扩展「{}」的「{}」", e.ext_name, e.title), e.key))
     }
 }
 
@@ -2703,6 +2711,12 @@ pub fn set_shortcut_enabled(
         }
         // 存量坏值兜底：老版本可能已把裸空格/裸字母存进配置，启用时同样拦下
         crate::shortcut::validate_custom_shortcut(&value)?;
+        // 配置层预检（与改键同口径）：其它宿主键 / 扩展正在占用的键撞车时在注册前拦下并点名。
+        // 不预检的话下面的自愈会先 unregister 同键——把扩展的热键拆掉给宿主键让位，
+        // 正是拍板 D5 禁止的「宿主键压到扩展键上」
+        if let Some((label, _)) = which.conflicts_with_other(&config, &value) {
+            return Err(format!("与「{label}」快捷键冲突，请换一个组合"));
+        }
         // 只在实际未注册时注册（已注册则幂等跳过，避免「已注册」冲突）
         if !crate::shortcut::is_shortcut_registered(&app, &value) {
             if let Err(e) = crate::shortcut::register_toggle_shortcut(&app, &value) {
@@ -2923,24 +2937,43 @@ pub struct PathInfo {
 /// 待办视图「一键导出」：保存对话框走 Rust 侧（自定义命令不经过插件能力 ACL，
 /// dev 的 localhost 页面与生产页行为一致；前端曾用 plugin-dialog 的 save() 在 dev
 /// 环境被 ACL 拒绝、静默无反馈，表现为「点了没反应」）。返回 None = 用户取消。
+/// `filter_name`/`filter_ext` 成对给出保存对话框的类型过滤（如 "Excel 工作簿"/"xlsx"），
+/// 缺省按 Markdown 过滤——导出格式由前端弹窗决定，这里不知道也不该猜。
 #[tauri::command]
 pub async fn pick_save_path(
     app: tauri::AppHandle,
     default_name: String,
+    filter_name: Option<String>,
+    filter_ext: Option<String>,
 ) -> Result<Option<String>, String> {
+    let (name, ext) = match (filter_name, filter_ext) {
+        (Some(n), Some(e)) if !n.is_empty() && !e.is_empty() => (n, e),
+        _ => ("Markdown".to_string(), "md".to_string()),
+    };
     let picked = tauri_plugin_dialog::DialogExt::dialog(&app)
         .file()
         .set_file_name(default_name)
-        .add_filter("Markdown", &["md"])
+        .add_filter(&name, &[&ext])
         .blocking_save_file();
     Ok(picked.map(|p| p.to_string()))
 }
 
-/// 待办视图「一键导出」：Markdown 内容由前端按当前筛选（范围/标签/完成态）组装好，
+/// 待办视图「一键导出」：Markdown 内容由前端按导出弹窗选项（内容/年月/格式）组装好，
 /// 这里只负责把文本写到用户经保存对话框选定的路径（与 note_io「前端传 bodies」同分工）。
 #[tauri::command]
 pub fn export_todos(path: String, content: String) -> Result<(), String> {
     std::fs::write(&path, content.as_bytes()).map_err(|e| format!("写入文件失败: {}", e))
+}
+
+/// 待办导出的二进制落盘（Excel 等）：xlsx 字节由前端 exceljs 生成后 base64 过桥
+/// （Tauri invoke 的数组参数对大字节串序列化开销远大于 base64），这里解码写入所选路径。
+#[tauri::command]
+pub fn export_todos_file(path: String, data_b64: String) -> Result<(), String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_b64.as_bytes())
+        .map_err(|e| format!("导出内容解码失败: {}", e))?;
+    std::fs::write(&path, bytes).map_err(|e| format!("写入文件失败: {}", e))
 }
 
 // ---------- 数据备份 / 恢复 ----------
@@ -5248,19 +5281,307 @@ pub fn list_chat_sessions(state: State<'_, DbState>) -> Result<Vec<ChatSession>,
     chat::list_sessions(&conn).map_err(err_str)
 }
 
+// ---- AI 助手工作区（ADR 0018）：工作区是顶层实体，会话创建时固定归属 ----
+
+/// 工作区路径规范化：必须是存在的目录；canonicalize 后**剥掉 Windows verbatim 前缀**再落库。
+/// 此前连 `\\?\` 一起落库，前缀跟着 `workspaces.path` 漏到工作区切换器、system prompt、
+/// 工具摘要与产物卡片里（2026-12-31 修）。文件工具的根校验不依赖落库形态：
+/// `fs_tools::resolve_under_root` 对 root 自己再 canonicalize，两侧同形态才比对
+fn canonical_workspace_path(raw: &str) -> Result<String, String> {
+    let p = std::path::Path::new(raw.trim());
+    if !p.is_dir() {
+        return Err(format!("目录不存在或不是文件夹：{raw}"));
+    }
+    let c = std::fs::canonicalize(p).map_err(|e| format!("解析目录失败：{e}"))?;
+    Ok(crate::paths::simplify_path(&c).to_string_lossy().into_owned())
+}
+
+/// 目录存在性现查填充（repo 层读出恒 true，不是持久字段）
+fn ws_with_dir_exists(mut ws: Workspace) -> Workspace {
+    ws.dir_exists = std::path::Path::new(&ws.path).is_dir();
+    ws
+}
+
+/// 确保工作区目录存在；首次建出的空目录放一份 README 说明用途（用户在资源管理器里
+/// 看到它时知道这是什么、AI 会往里写什么）
+pub fn materialize_workspace_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let created = !path.exists();
+    std::fs::create_dir_all(path)?;
+    let readme = path.join("README.md");
+    if (created || std::fs::read_dir(path)?.next().is_none()) && !readme.exists() {
+        std::fs::write(
+            &readme,
+            "# x-hub 工作区\n\n这个目录是 AI 助手的工作区：在对话里让它读写文件、执行命令时，它只能操作这个目录里的内容。\n\n\
+             - 这个 README 可以随意删除或修改\n- 有 git 的目录：每轮对话开始前会自动做一次快照（`git stash` 悬空提交，存在 `refs/x-hub/snapshots/` 下），可随时回退\n- 想换目录：AI 助手 → 工作区菜单 → 重新定位\n",
+        )?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_workspaces(state: State<'_, DbState>) -> Result<Vec<Workspace>, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let list = crate::repo::workspace::list(&conn).map_err(err_str)?;
+    Ok(list.into_iter().map(ws_with_dir_exists).collect())
+}
+
+/// 新建工作区（任意目录）：以目录名命名（可传 name 覆盖）；同一目录重复登记拒绝
+#[tauri::command]
+pub fn create_workspace(
+    state: State<'_, DbState>,
+    path: String,
+    name: Option<String>,
+) -> Result<Workspace, String> {
+    let canon = canonical_workspace_path(&path)?;
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(existing) = crate::repo::workspace::find_by_path(&conn, &canon).map_err(err_str)? {
+        return Err(format!("该目录已经是工作区「{}」", existing.name));
+    }
+    let name = name
+        .unwrap_or_else(|| {
+            std::path::Path::new(&canon)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "工作区".to_string())
+        })
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return Err("工作区名称不能为空".into());
+    }
+    let ws = crate::repo::workspace::create(&conn, &name, &canon, false).map_err(err_str)?;
+    log::info!("新建工作区: id={} name={} path={}", ws.id, ws.name, ws.path);
+    Ok(ws)
+}
+
+#[tauri::command]
+pub fn rename_workspace(state: State<'_, DbState>, id: i64, name: String) -> Result<Workspace, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("工作区名称不能为空".into());
+    }
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    crate::repo::workspace::rename(&conn, id, name).map_err(err_str)
+}
+
+/// 删除工作区：默认工作区拒绝（它是兜底归属）；只删记录，目录与文件不动，会话归入默认工作区
+#[tauri::command]
+pub fn delete_workspace(state: State<'_, DbState>, id: i64) -> Result<(), String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let ws = crate::repo::workspace::get(&conn, id).map_err(err_str)?;
+    if ws.is_default {
+        return Err("默认工作区不能删除（其它工作区删除时会话会归入它）；可以「重新定位」到别的目录".into());
+    }
+    // 移会话 + 删行放在同一个事务：中途失败不会留下「会话归了默认、工作区还在」的半截状态
+    let tx = conn.unchecked_transaction().map_err(err_str)?;
+    let d = crate::repo::workspace::get_default(&tx).map_err(err_str)?;
+    let moved = crate::repo::workspace::move_sessions(&tx, id, d.id).map_err(err_str)?;
+    crate::repo::workspace::delete(&tx, id).map_err(err_str)?;
+    tx.commit().map_err(err_str)?;
+    log::info!("删除工作区: id={} name={} 会话归入默认 {moved} 条（目录未动）", ws.id, ws.name);
+    Ok(())
+}
+
+/// 重新定位：同一工作区换目录（名字与会话归属不变）；默认工作区目录被删时也走这里
+#[tauri::command]
+pub fn relocate_workspace(
+    state: State<'_, DbState>,
+    id: i64,
+    path: String,
+) -> Result<Workspace, String> {
+    let canon = canonical_workspace_path(&path)?;
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(other) = crate::repo::workspace::find_by_path(&conn, &canon).map_err(err_str)? {
+        if other.id != id {
+            return Err(format!("该目录已经是工作区「{}」", other.name));
+        }
+    }
+    crate::repo::workspace::set_path(&conn, id, &canon).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn open_workspace_dir(state: State<'_, DbState>, id: i64) -> Result<(), String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let ws = crate::repo::workspace::get(&conn, id).map_err(err_str)?;
+    crate::process::open_path(&ws.path)
+}
+
+/// AI 助手产物卡片点击：用系统默认程序打开工作区内的某个文件（ADR 0018 回合产物）。
+/// 路径限定在该工作区根内——前端只应传后端 FileChange 给出的 abs，这里再守一道
+/// （两侧 canonicalize 后比对，与 fs_tools::resolve_under_root 同形态）
+#[tauri::command]
+pub fn open_workspace_file(state: State<'_, DbState>, workspace_id: i64, path: String) -> Result<(), String> {
+    let root = {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        crate::repo::workspace::get(&conn, workspace_id).map_err(err_str)?.path
+    };
+    let root_c = std::fs::canonicalize(&root).map_err(|_| format!("工作区目录不存在：{}", root))?;
+    let target_c = std::fs::canonicalize(&path).map_err(|_| format!("路径不存在：{path}"))?;
+    if !target_c.starts_with(&root_c) {
+        return Err("只能打开当前工作区内的文件".into());
+    }
+    // 默认会被 ShellExecute 直接执行 / 安装的类型拒绝：AI（含被注入的指令）往工作区写的 .lnk/.bat
+    // 可能指向任意程序，用户点产物卡片预期是「查看」而不是「运行」。
+    // 黑名单永远补不全（.js/.py/.ps1/.jar/.application/带宏 Office 文档……），改为白名单：
+    // 只放「查看类」类型（图片 / PDF / 纯文本与代码 / 音视频），其余一律不直接打开。
+    const VIEWABLE_EXTS: &[&str] = &[
+        // 图片
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "tif", "tiff",
+        // 文档
+        "pdf", "txt", "md", "markdown", "log", "csv", "tsv",
+        // 结构化文本 / 代码
+        "json", "jsonc", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
+        "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rs", "go", "java", "kt", "c", "h", "cpp", "hpp",
+        "cs", "rb", "php", "sql", "css", "scss", "less", "vue",
+        // 音视频
+        "mp3", "wav", "flac", "ogg", "m4a", "mp4", "webm", "mov", "mkv", "avi",
+    ];
+    let ext = target_c
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ext.is_empty() && !VIEWABLE_EXTS.contains(&ext.as_str()) {
+        return Err(format!("为安全起见不直接打开 .{ext} 文件（可能被执行而不是查看）；请在工作区目录里手动处理"));
+    }
+    // 打开校验过的真实路径（而不是前端传来的原始字串）：校验与打开之间不留间隙
+    crate::process::open_path(&crate::paths::simplify_path(&target_c).display().to_string())
+}
+
+/// 默认工作区目录被删后的「重建目录」出口（普通工作区请走「重新定位」）
+#[tauri::command]
+pub fn rebuild_default_workspace_dir(state: State<'_, DbState>) -> Result<Workspace, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let ws = crate::repo::workspace::get_default(&conn).map_err(err_str)?;
+    materialize_workspace_dir(std::path::Path::new(&ws.path)).map_err(|e| format!("重建目录失败：{e}"))?;
+    Ok(ws)
+}
+
 /// 新建会话
 #[tauri::command]
 pub fn create_chat_session(
     state: State<'_, DbState>,
     title: Option<String>,
     model_name: Option<String>,
+    // 所属工作区（ADR 0018）：缺省 = 默认工作区
+    workspace_id: Option<i64>,
 ) -> Result<ChatSession, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let title = title.unwrap_or_else(|| "新对话".to_string());
     let model_name = model_name.unwrap_or_else(|| default_session_model_name(&config::load().chat_models));
-    let s = chat::create_session(&conn, &title, &model_name).map_err(err_str)?;
+    let ws_id = match workspace_id {
+        Some(id) => {
+            crate::repo::workspace::get(&conn, id).map_err(|_| format!("工作区 {id} 不存在"))?;
+            id
+        }
+        None => crate::repo::workspace::get_default(&conn).map_err(err_str)?.id,
+    };
+    let s = chat::create_session_in(&conn, ws_id, &title, &model_name).map_err(err_str)?;
     log::info!("新建对话会话: id={} title={}", s.id, s.title);
     Ok(s)
+}
+
+// ---- 对话附件（ADR 0018 §7）----
+
+const ATTACH_MAX_BYTES: usize = 20 * 1024 * 1024;
+const ATTACH_MAX_COUNT: usize = 5;
+const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
+const TEXT_EXTS: &[&str] = &[
+    "txt", "md", "markdown", "csv", "json", "log", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
+    "rs", "ts", "js", "mjs", "cjs", "vue", "py", "go", "java", "c", "h", "cpp", "hpp", "cs", "sh", "ps1",
+    "sql", "html", "css", "scss", "env", "gitignore", "lock",
+];
+
+/// 附件落盘目录：<数据根>/chat-attachments/<session_id>/（asset 协议白名单子目录，界面可预览图片）
+fn chat_attach_dir(session_id: i64) -> std::path::PathBuf {
+    crate::paths::data_root().join("chat-attachments").join(session_id.to_string())
+}
+
+/// 附件类型判定 + 落盘：一期只收图片（image）与 UTF-8 文本（text），其它类型拒绝并说明
+fn store_attachment(session_id: i64, name: &str, bytes: Vec<u8>) -> Result<ChatAttachment, String> {
+    if bytes.is_empty() {
+        return Err("附件为空文件".into());
+    }
+    if bytes.len() > ATTACH_MAX_BYTES {
+        return Err(format!("附件 {} 超过上限（{} MB）", name, ATTACH_MAX_BYTES / 1024 / 1024));
+    }
+    // 用 Path::extension 而不是 rsplit('.')：无扩展名的文本文件（Makefile / LICENSE）不能被当成扩展名拒收
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let kind = if IMAGE_EXTS.contains(&ext.as_str()) {
+        "image"
+    } else if TEXT_EXTS.contains(&ext.as_str()) || ext.is_empty() {
+        if std::str::from_utf8(&bytes).is_err() {
+            return Err(format!("附件 {name} 不是 UTF-8 文本（二进制 / 其它编码一期不支持）"));
+        }
+        "text"
+    } else {
+        return Err(format!(
+            "不支持的附件类型：{name}（一期支持图片 png/jpg/jpeg/webp/gif 与文本类文件；PDF / Office / 视频暂不支持）"
+        ));
+    };
+    let dir = chat_attach_dir(session_id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建附件目录失败：{e}"))?;
+    // 文件名只做 Windows 非法字符替换，原名保留在 JSON 的 name 字段
+    let safe: String = name
+        .chars()
+        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .collect();
+    let stamp = chrono::Local::now().format("%Y%m%d%H%M%S%3f");
+    let file = dir.join(format!("{stamp}_{safe}"));
+    std::fs::write(&file, &bytes).map_err(|e| format!("写入附件失败：{e}"))?;
+    Ok(ChatAttachment {
+        name: name.to_string(),
+        kind: kind.to_string(),
+        size: bytes.len() as i64,
+        path: file.to_string_lossy().into_owned(),
+    })
+}
+
+/// 按路径上传（附件按钮选的文件）
+#[tauri::command]
+pub fn upload_chat_attachment(state: State<'_, DbState>, session_id: i64, path: String) -> Result<ChatAttachment, String> {
+    {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        chat::get_session(&conn, session_id).map_err(err_str)?;
+    }
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "attachment".into());
+    // 先校验大小再整读：避免把远超上限的文件整份读进内存
+    let size = std::fs::metadata(&path).map_err(|e| format!("读取附件失败：{e}"))?.len();
+    if size as usize > ATTACH_MAX_BYTES {
+        return Err(format!("附件 {} 超过上限（{} MB）", name, ATTACH_MAX_BYTES / 1024 / 1024));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("读取附件失败：{e}"))?;
+    store_attachment(session_id, &name, bytes)
+}
+
+/// 按 base64 上传（粘贴的截图：前端只有 blob 没有路径）
+#[tauri::command]
+pub fn upload_chat_attachment_bytes(
+    state: State<'_, DbState>,
+    session_id: i64,
+    name: String,
+    data: String,
+) -> Result<ChatAttachment, String> {
+    {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        chat::get_session(&conn, session_id).map_err(err_str)?;
+    }
+    use base64::Engine;
+    // 解码前按 base64 膨胀估算上限（4/3 倍 + 余量），避免解码巨大字符串后才报超限
+    if data.len() > (ATTACH_MAX_BYTES / 3 + 1) * 4 + 64 {
+        return Err(format!("附件 {name} 超过上限（{} MB）", ATTACH_MAX_BYTES / 1024 / 1024));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.trim())
+        .map_err(|e| format!("附件数据不是合法 base64：{e}"))?;
+    store_attachment(session_id, &name, bytes)
 }
 
 /// 删除会话（级联删除消息；同时清掉该会话的「本会话允许」授权，防残留语义直跑）
@@ -5272,6 +5593,13 @@ pub fn delete_chat_session(
 ) -> Result<(), String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     chat::delete_session(&conn, id).map_err(err_str)?;
+    // 附件目录随会话删除（ADR 0018）；失败只记日志，不影响删除本身
+    let dir = chat_attach_dir(id);
+    if dir.exists() {
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            log::warn!("删除会话附件目录失败 {}: {e}", dir.display());
+        }
+    }
     drop(conn);
     // 会话删了，其进行中的 agent 回合也要中断：不取消会继续烧模型调用，
     // 收尾写入还会因外键级联（消息已随会话清掉）而报错（0.9.0 审查优化）
@@ -5505,6 +5833,7 @@ fn platform_model_entry(name: &str, base_url: &str) -> ChatModelConfig {
         api_key: String::new(),
         is_default: false,
         has_api_key: false,
+        supports_vision: false,
         provider_name: crate::chat::PLATFORM_ENTRY_NAME.to_string(),
     }
 }
@@ -5862,6 +6191,7 @@ pub async fn send_chat_message(
                 .send(crate::chat::ChatStreamEvent::Error {
                     message: e,
                     partial: reply,
+                    file_changes: Vec::new(),
                 })
                 .map_err(|e2| e2.to_string())?;
         }
@@ -5896,12 +6226,25 @@ impl crate::agent::turn::ModelInvoke for AgentStreamInvoke {
         let flag = self.flag.clone();
         Box::pin(async move {
             let mut buf = String::new();
+            // 本轮思维链：经 Channel 实时推 Reasoning 事件，同时累积进 RoundOutput（随 assistant 消息落库）
+            let mut reasoning_buf = String::new();
             let cancelled = flag.clone();
             let mut fwd = |delta: String| -> Result<(), String> {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err("已中断".into());
                 }
                 ch.send(crate::chat::ChatStreamEvent::Chunk { content: delta })
+                    .map_err(|e| e.to_string())
+            };
+            let cancelled_r = flag.clone();
+            let ch_r = ch.clone();
+            let mut fwd_reasoning = |delta: String| -> Result<(), String> {
+                if cancelled_r.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("已中断".into());
+                }
+                reasoning_buf.push_str(&delta);
+                ch_r
+                    .send(crate::chat::ChatStreamEvent::Reasoning { content: delta })
                     .map_err(|e| e.to_string())
             };
             let res = crate::chat::stream_chat_ex_with_cancel(
@@ -5912,11 +6255,13 @@ impl crate::agent::turn::ModelInvoke for AgentStreamInvoke {
                 Some(flag.clone()),
                 &mut buf,
                 &mut fwd,
+                Some(&mut fwd_reasoning),
             )
             .await?;
             Ok(crate::agent::turn::RoundOutput {
                 content: buf,
                 usage: res.usage,
+                reasoning: reasoning_buf,
                 tool_calls: res.tool_calls,
             })
         })
@@ -5959,6 +6304,199 @@ impl crate::agent::turn::Approver for OneshotApprover {
     }
 }
 
+/// 有 git 的工作区：回合前 `git stash create` 生成悬空提交并挂到 `refs/x-hub/snapshots/<turn_id>`
+///（不动分支与工作区，`git stash list` 看不到，`git show` / `checkout` 可回退）。无变更返回 None。
+fn git_snapshot(root: &std::path::Path, turn_id: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["stash", "create"])
+        .current_dir(root)
+        .no_console_window()
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        log::warn!("工作区快照：git stash create 失败：{}", String::from_utf8_lossy(&out.stderr).trim());
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() {
+        return None; // 工作区无变更，没有可快照的内容
+    }
+    let ref_name = format!("refs/x-hub/snapshots/{turn_id}");
+    let ok = std::process::Command::new("git")
+        .args(["update-ref", &ref_name, &sha])
+        .current_dir(root)
+        .no_console_window()
+        .output()
+        .ok()?
+        .status
+        .success();
+    if !ok {
+        log::warn!("工作区快照：git update-ref {ref_name} 失败");
+        return None;
+    }
+    Some(sha)
+}
+
+/// 回合环境（ADR 0018）：有 git → 悬空快照（一次覆盖整个工作区，文件工具不再逐个复制）；
+/// 无 git → 文件级快照目录，写删工具在改动前把目标复制进去。快照失败只记日志，不是回合的前置条件
+async fn prepare_turn_env(workspace: &Workspace, turn_id: &str) -> crate::agent::turn::TurnEnv {
+    let root = std::path::PathBuf::from(&workspace.path);
+    if root.join(".git").exists() {
+        let (r, t) = (root.clone(), turn_id.to_string());
+        let sha = tauri::async_runtime::spawn_blocking(move || git_snapshot(&r, &t))
+            .await
+            .unwrap_or(None);
+        if let Some(sha) = sha {
+            log::info!("[agent:{turn_id}] 工作区快照 {sha} → refs/x-hub/snapshots/{turn_id}");
+        }
+        return crate::agent::turn::TurnEnv { workspace_root: Some(root), snapshot_dir: None, ..Default::default() };
+    }
+    let snap = crate::paths::data_root()
+        .join("snapshots")
+        .join(workspace.id.to_string())
+        .join(turn_id);
+    crate::agent::turn::TurnEnv { workspace_root: Some(root), snapshot_dir: Some(snap), ..Default::default() }
+}
+
+/// 组装 agent 上下文并按需执行长会话自动压缩（compact.rs，2026-12-30）。
+/// 体积 = system prompt + 已有摘要 + 窗口内全部消息的字符数；超阈值时把「最近 keep 轮之外」的
+/// 完整 turn 摘要化：模型摘要失败退化为纯文本要点；用户取消按中断口径发 Error 事件并返回
+/// `Ok(None)`（前端已本地冻结为「已停止」）。压缩调用的用量记入 `extra_usage`，收尾一并落库
+#[allow(clippy::too_many_arguments)]
+async fn build_agent_history(
+    app: &tauri::AppHandle,
+    state: &DbState,
+    session_id: i64,
+    turn_id: &str,
+    model: &crate::models::ChatModelConfig,
+    system_prompt: &str,
+    cfg: &crate::config::AppConfig,
+    mode: crate::agent::approval::PermissionMode,
+    ws_memory: Option<&str>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_event: &tauri::ipc::Channel<crate::chat::ChatStreamEvent>,
+    extra_usage: &mut crate::chat::ChatUsage,
+) -> Result<Option<Vec<crate::models::ChatMessage>>, String> {
+    use crate::agent::{compact, context};
+    let (session, all) = {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        let s = chat::get_session(&conn, session_id).map_err(err_str)?;
+        // 上下文组装只需要模型侧上限内的 tool 结果（全文留给界面）；SQL 层先截，避免 500 条全文进内存
+        let m = chat::list_recent_messages_for_context(
+            &conn,
+            session_id,
+            context::CONTEXT_ROW_LIMIT,
+            crate::agent::tools::MODEL_RESULT_MAX_CHARS,
+        )
+        .map_err(err_str)?;
+        (s, m)
+    };
+    let groups = context::group_turns(context::drop_compacted(all, session.compacted_before_msg_id));
+    let flat: Vec<crate::models::ChatMessage> = groups.iter().flatten().cloned().collect();
+    let chars = compact::estimate_chars(&flat)
+        + system_prompt.chars().count()
+        + session.compacted_summary.chars().count()
+        + ws_memory.map_or(0, |s| s.chars().count());
+    let keep = compact::keep_turns(cfg.agent_compact_keep_turns);
+    let compressible = groups.len().saturating_sub(keep);
+    if !compact::should_compact(chars, cfg.agent_compact_threshold_chars, compressible) {
+        return Ok(Some(context::build_context_with_memories(flat, 0, &session.compacted_summary, ws_memory)));
+    }
+    let Some((to_summarize, kept)) = compact::split_turns(&groups, keep) else {
+        return Ok(Some(context::build_context_with_memories(flat, 0, &session.compacted_summary, ws_memory)));
+    };
+    log::info!(
+        "[agent:{turn_id}] 上下文 {chars} 字符超阈值 {}，压缩最近 {keep} 轮之外的 {compressible} 轮",
+        cfg.agent_compact_threshold_chars
+    );
+    // `get_session` 读出的 compacted_summary 已是记忆笔记的当前内容（用户可能编辑过）：以它为准滚动合并
+    let previous = session.compacted_summary.as_str();
+    // 摘要请求重放原始前缀（ADR 0018）：system + 上次请求同款 tools + 被压缩区域的原始消息 +
+    // 末尾指令——与上次路由请求 byte 级一致，provider 的 KV cache 直接复用
+    let tools = crate::agent::tools::global().schemas_for_in(mode, true);
+    let tools_ref: Option<&[serde_json::Value]> = if tools.is_empty() { None } else { Some(&tools) };
+    let summary = match compact::summarize(
+        model,
+        system_prompt,
+        &to_summarize,
+        tools_ref,
+        Some(previous),
+        turn_id,
+        Some(cancel.clone()),
+    )
+    .await
+    {
+        Ok((text, usage)) => {
+            extra_usage.accumulate(usage);
+            text
+        }
+        Err(e) if cancel.load(std::sync::atomic::Ordering::Relaxed) || e == "已中断" => {
+            // 用户在压缩期间点了停止：与回合中断同一收尾口径（前端已冻结为「已停止」，不渲染报错）
+            let _ = on_event.send(crate::chat::ChatStreamEvent::Error {
+                message: "已中断".into(),
+                partial: String::new(),
+                file_changes: Vec::new(),
+            });
+            return Ok(None);
+        }
+        Err(e) => {
+            log::warn!("[agent:{turn_id}] 摘要模型调用失败，退化为纯文本要点：{e}");
+            compact::fallback_summary(&to_summarize, Some(previous))
+        }
+    };
+    let before_msg_id = to_summarize.last().map_or(0, |m| m.id);
+    // 记忆笔记写进速记「AI 记忆」文件夹（2027-01-01）：标题 = 会话标题（仍叫「新对话」时取首个用户提问），
+    // 用户可读可改；写不进去（库未迁移 / 文件夹被删）就只留 compacted_summary 副本，不影响对话
+    let memory_title = if session.title.trim().is_empty() || session.title == "新对话" {
+        to_summarize
+            .iter()
+            .find(|m| m.role == "user" && !m.content.trim().is_empty())
+            .map(|m| truncate_title(&m.content))
+            .unwrap_or_else(|| "对话记忆".to_string())
+    } else {
+        session.title.clone()
+    };
+    {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        let note_id = match crate::repo::note::upsert_memory_note(&conn, session.memory_note_id, &memory_title, &summary) {
+            Ok(id) => id,
+            Err(e) => {
+                log::warn!("[agent:{turn_id}] 记忆笔记写入失败，仅保留 compacted_summary 副本：{e}");
+                0
+            }
+        };
+        chat::set_compaction_with_note(&conn, session_id, &summary, before_msg_id, note_id).map_err(err_str)?;
+        if note_id != 0 {
+            // 记忆笔记已写入：广播速记刷新，否则已打开的速记视图看不到新摘要，还可能用旧内容覆盖
+            drop(conn);
+            let _ = app.emit("notes-changed", ());
+        }
+    }
+    let _ = on_event.send(crate::chat::ChatStreamEvent::Compacted {
+        turn_id: turn_id.to_string(),
+        summary: summary.clone(),
+        turns: compressible,
+    });
+    let history = context::build_context_with_memories(kept, 0, &summary, ws_memory);
+    let after = compact::estimate_chars(&history);
+    if after > cfg.agent_compact_threshold_chars as usize {
+        // 保留的最近几轮本身就超阈值（比如一 turn 内塞了多个 50k 工具结果）：不再压——keep 轮是
+        // 下限，本回合膨胀由 cap_for_model + 10 轮上限兜底，下次发消息再评估
+        log::warn!("[agent:{turn_id}] 压缩后仍有 {after} 字符（保留的最近 {keep} 轮体积大），交给上限兜底");
+    }
+    Ok(Some(history))
+}
+
+/// 记忆笔记标题：首个用户提问的首行，截 40 字
+fn truncate_title(content: &str) -> String {
+    let first = content.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    if first.chars().count() > 40 {
+        format!("{}…", first.chars().take(40).collect::<String>())
+    } else {
+        first.to_string()
+    }
+}
+
 /// Agent 模式发消息：带工具循环的对话（计划 §4）。
 /// 与 `send_chat_message` 的区别：下发权限档过滤后的工具清单，模型发起工具调用时
 /// 循环执行（Ask 档先经前端内联确认），过程事件（ToolCall/ToolResult/ApprovalRequest）
@@ -5972,6 +6510,8 @@ pub async fn send_agent_message(
     content: String,
     // 对话框快捷切换的权限档（readonly/ask/full）；缺省回落配置（#t47 接 AppConfig，当前默认 ask）
     permission_mode: Option<String>,
+    // 本条消息的附件（已上传到 chat-attachments/<session>/，ADR 0018）
+    attachments: Option<Vec<ChatAttachment>>,
     on_event: tauri::ipc::Channel<crate::chat::ChatStreamEvent>,
 ) -> Result<(), String> {
     let content = content.trim().to_string();
@@ -5985,21 +6525,66 @@ pub async fn send_agent_message(
         let conn = state.0.lock().map_err(|e| e.to_string())?;
         chat::get_session(&conn, session_id).map_err(err_str)?
     };
-    let user_msg = {
+    // 工作区（ADR 0018）：会话所属目录必须仍存在——目录被删 / 移走时如实报错并给两个出口，
+    // 否则文件工具与 bash 会在一个不存在的 cwd 上失败得一头雾水。路径随后进 system prompt
+    //（会话内固定，不破坏前缀缓存）
+    let workspace = {
         let conn = state.0.lock().map_err(|e| e.to_string())?;
-        let m = chat::add_message(&conn, session_id, "user", &content).map_err(err_str)?;
+        let ws = crate::repo::workspace::get(&conn, session.workspace_id).map_err(err_str)?;
+        if !std::path::Path::new(&ws.path).is_dir() {
+            return Err(format!(
+                "工作区「{}」的目录已不存在：{}\n请在 AI 助手的工作区菜单里「重新定位」到新目录，或确认路径后「重建目录」。",
+                ws.name, ws.path
+            ));
+        }
+        ws
+    };
+    // 工作区记忆笔记（2027-01-01，跨会话共享的项目级事实）：注入上下文最前；每次发消息读当前内容（用户可能编辑过）
+    let ws_memory = {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        crate::repo::workspace::memory_content(&conn, &workspace).map_err(err_str)?
+    };
+    // 附件校验（ADR 0018）：每条 ≤ 5 个；含图片而模型未开「支持图片」→ 拦下提示（不静默降级）。
+    // 放在落库之前：报错时库里不留半条消息
+    let attachments = attachments.unwrap_or_default();
+    if attachments.len() > ATTACH_MAX_COUNT {
+        return Err(format!("一条消息最多 {ATTACH_MAX_COUNT} 个附件"));
+    }
+    if attachments.iter().any(|a| a.kind == "image") {
+        let m0 = pick_chat_model(&config::load().chat_models, &session.model_name)?;
+        if !m0.supports_vision {
+            return Err(format!(
+                "模型「{}」未开启图片支持：设置 → AI 助手 → 该模型打开「支持图片」后再发，或换一个识图模型",
+                m0.name
+            ));
+        }
+    }
+    // 回合 id 先生成：时间 reminder 要与用户消息同 turn 且排在它之前（ADR 0018 缓存优化——
+    // 时间不进 system prompt，每回合落一条隐藏的 <system-reminder> user 消息，前缀 byte 级稳定）
+    let turn_id = format!("turn_{}", chrono::Utc::now().timestamp_micros());
+    {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        let _ = chat::add_hidden_message(
+            &conn,
+            session_id,
+            &turn_id,
+            "user",
+            &crate::agent::prompt::time_reminder_text(chrono::Local::now()),
+        );
+        let m = chat::add_message_ex(&conn, session_id, Some(&turn_id), "user", &content, None, None, None, None)
+            .map_err(err_str)?;
+        if !attachments.is_empty() {
+            let json = serde_json::to_string(&attachments).unwrap_or_default();
+            if let Err(e) = chat::attach_to_message(&conn, m.id, &json) {
+                log::warn!("附件写入消息失败（消息已发送但附件可能丢失）: message={} err={e}", m.id);
+            }
+        }
         let _ = chat::touch_session(&conn, session_id);
         if session.title == "新对话" {
             let title = auto_chat_title(&content);
             let _ = chat::rename_session(&conn, session_id, &title);
         }
-        m
     };
-    // user 消息落库时一定生成了 turn_id；兜底以防历史数据/未来改动破坏该约定
-    let turn_id = user_msg
-        .turn_id
-        .clone()
-        .unwrap_or_else(|| format!("turn_{}", chrono::Utc::now().timestamp_micros()));
 
     // 2) 模型配置 + 权限档：对话框快捷切换优先；未传时读持久默认档（非法值回落安全默认 ask）
     let cfg = config::load();
@@ -6011,22 +6596,51 @@ pub async fn send_agent_message(
         .unwrap_or(crate::agent::approval::DEFAULT_PERMISSION_MODE);
     let prompt_on_dangerous = cfg.agent_prompt_on_dangerous;
 
-    // 3) 上下文：system prompt（四段：身份/时间/准则/关于我——档案为空时该段省略）+ 按 turn 截断历史
+    // 3) system prompt（身份 / 准则 / 工作区 / 关于我——会话内 byte 级稳定；时间已移到隐藏 user 消息）
     let about_me = Some(cfg.agent_about_me.as_str()).filter(|s| !s.trim().is_empty());
-    let system_prompt = crate::agent::prompt::build_system_prompt(chrono::Local::now(), about_me);
-    let history = {
-        let conn = state.0.lock().map_err(|e| e.to_string())?;
-        crate::agent::context::build_context(&conn, session_id).map_err(err_str)?
-    };
+    let system_prompt = crate::agent::prompt::build_system_prompt(about_me, Some(&workspace));
 
-    // 4) 运行时：中断旗标 + 三个实现体（模型调用 / 审批 / 事件转发）
-    // 开工即告知前端 turn_id：停止键立刻可用（不必等首个工具事件才知道 id）。
+    // 4) 开工：中断旗标 + 三个实现体（模型调用 / 审批 / 事件转发）。
+    // 开工即告知前端 turn_id：停止键立刻可用（不必等首个工具事件才知道 id）；长会话压缩
+    // 可能调模型耗时数秒，停止键必须已经亮出、取消也能掐断摘要调用。
     // 先发再登记：发送失败（前端窗口已销毁）直接早退——若先 register_turn 再失败，
     // cancels 登记无人清理（turn_id 每条消息唯一，慢泄漏只增不减）
     on_event
         .send(crate::chat::ChatStreamEvent::TurnStart { turn_id: turn_id.clone() })
         .map_err(|e| e.to_string())?;
     let cancel_flag = agent.register_turn(session_id, &turn_id);
+    // 压缩调用的用量：收尾一并计入会话（它也是真金白银的 token）
+    let mut extra_usage = crate::chat::ChatUsage::default();
+
+    // 5) 上下文：按 turn 截断历史 + 长会话自动压缩（体积超阈值先把旧 turn 摘要化，compact.rs）。
+    // None = 压缩期间用户点了停止：已按中断口径发过 Error 事件，这里只做收尾
+    let history = match build_agent_history(
+        &app,
+        state.inner(),
+        session_id,
+        &turn_id,
+        &model,
+        &system_prompt,
+        &cfg,
+        mode,
+        ws_memory.as_deref(),
+        cancel_flag.clone(),
+        &on_event,
+        &mut extra_usage,
+    )
+    .await
+    {
+        Ok(Some(h)) => h,
+        Ok(None) => {
+            agent.finish_turn(&turn_id);
+            return Ok(());
+        }
+        Err(e) => {
+            agent.finish_turn(&turn_id);
+            return Err(e);
+        }
+    };
+
     let mut invoke = AgentStreamInvoke {
         model: model.clone(),
         turn_id: turn_id.clone(),
@@ -6055,7 +6669,16 @@ pub async fn send_agent_message(
     // 5) 循环（grants 用快照：0.9.0 修复——原先 tokio 锁跨整个回合 await 持有，
     // Ask 档等确认期间其它回合会全部卡死在取锁上；现在各回合在副本上判定，结束并回）
     let mut grants = agent.grants_snapshot();
-    let result = crate::agent::turn::run_agent_turn(
+    // 工作区环境（ADR 0018）：根 + 快照（有 git 做悬空快照，无 git 用文件级快照目录）
+    let mut env = prepare_turn_env(&workspace, &turn_id).await;
+    // 历史检索工具的作用域：当前会话
+    env.session_id = session_id;
+    // 回合预算（ADR 0018）：超时 / token 任一触顶 → 末轮强制收尾
+    env.budget = crate::agent::turn::TurnBudget {
+        timeout: std::time::Duration::from_secs(cfg.agent_turn_timeout_secs),
+        max_tokens: cfg.agent_turn_token_budget,
+    };
+    let result = crate::agent::turn::run_agent_turn_with_env(
         session_id,
         &turn_id,
         mode,
@@ -6070,6 +6693,7 @@ pub async fn send_agent_message(
         emit,
         is_cancelled,
         || crate::db::open_tool_connection().map_err(|e| e.to_string()),
+        env,
     )
     .await;
     agent.grants_merge(&grants);
@@ -6102,7 +6726,9 @@ pub async fn send_agent_message(
     };
     match result {
         Ok(art) => {
-            let usage = art.usage;
+            // 压缩调用的 token 同样是本回合的真实消耗：落库与 TurnDone 都按合计口径
+            let mut usage = art.usage;
+            usage.accumulate(extra_usage);
             let tool_count = art.tool_count;
             broadcast_domains(&art.domains);
             let mut last: Option<crate::models::ChatMessage> = None;
@@ -6110,16 +6736,20 @@ pub async fn send_agent_message(
                 let conn = state.0.lock().map_err(|e| e.to_string())?;
                 for p in &art.pending {
                     last = Some(
-                        chat::add_message_ex(
+                        chat::insert_message(
                             &conn,
-                            session_id,
-                            Some(&turn_id),
-                            &p.role,
-                            &p.content,
-                            p.tool_calls.as_deref(),
-                            p.tool_call_id.as_deref(),
-                            p.tool_name.as_deref(),
-                            p.tool_status.as_deref(),
+                            &chat::NewMessage {
+                                session_id,
+                                turn_id: Some(&turn_id),
+                                role: &p.role,
+                                content: &p.content,
+                                tool_calls: p.tool_calls.as_deref(),
+                                tool_call_id: p.tool_call_id.as_deref(),
+                                tool_name: p.tool_name.as_deref(),
+                                tool_status: p.tool_status.as_deref(),
+                                meta: p.meta.as_deref(),
+                                reasoning: p.reasoning.as_deref(),
+                            },
                         )
                         .map_err(err_str)?,
                     );
@@ -6138,6 +6768,32 @@ pub async fn send_agent_message(
             let conn = state.0.lock().map_err(|e| e.to_string())?;
             let updated = chat::get_session(&conn, session_id).map_err(err_str)?;
             drop(conn);
+            // 工作区记忆后台更新（2027-01-01）：本回合改过文件 / 跑过命令 / 写过本机数据才值得再花一次小调用；
+            // 不阻塞回合收尾（用户已收到回复），下次发消息生效；失败只记日志。token 计入会话用量
+            let tool_names: Vec<String> =
+                art.pending.iter().filter(|p| p.role == "tool").filter_map(|p| p.tool_name.clone()).collect();
+            if !art.file_changes.is_empty()
+                || !art.domains.is_empty()
+                || tool_names.iter().any(|n| n == "bash")
+            {
+                let app_bg = app.clone();
+                let model_bg = model.clone();
+                let ws_bg = workspace.clone();
+                let report = crate::agent::compact::build_turn_report(
+                    art.final_reply.as_deref().unwrap_or(""),
+                    &art.file_changes,
+                    &tool_names,
+                );
+                let tid = turn_id.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = app_bg.state::<DbState>();
+                    if let Err(e) =
+                        update_workspace_memory_bg(&app_bg, &state, &model_bg, &ws_bg, &report, &tid, session_id).await
+                    {
+                        log::warn!("[agent:{tid}] 工作区记忆更新失败（不影响对话）：{e}");
+                    }
+                });
+            }
             match last {
                 Some(message) => on_event
                     .send(crate::chat::ChatStreamEvent::TurnDone {
@@ -6146,6 +6802,8 @@ pub async fn send_agent_message(
                         session: updated,
                         usage,
                         tool_count,
+                        elapsed_ms: started.elapsed().as_millis() as i64,
+                        file_changes: art.file_changes.clone(),
                     })
                     .map_err(|e| e.to_string())?,
                 // 中断发生在任何轮次完成之前：无内容可落库，按错误收尾（前端保留已流出部分）
@@ -6153,22 +6811,84 @@ pub async fn send_agent_message(
                     .send(crate::chat::ChatStreamEvent::Error {
                         message: "已中断".into(),
                         partial: partial_buf.lock().map(|b| b.clone()).unwrap_or_default(),
+                        file_changes: art.file_changes.clone(),
                     })
                     .map_err(|e| e.to_string())?,
             }
         }
         Err((e, art)) => {
-            // 已执行的写入照常广播刷新（见 broadcast_domains 注释）；过程消息按既有口径不落库
+            // 已执行的写入照常广播刷新（见 broadcast_domains 注释）
             broadcast_domains(&art.domains);
+            // 已执行的工具调用 / 结果与过程消息照常落库：否则出错后历史里过程与产物全丢
+            // （可能含未配对的 assistant(tool_calls)——历史还原时显示为叙述步骤，不阻塞收尾）
+            if !art.pending.is_empty() {
+                if let Ok(conn) = state.0.lock() {
+                    for p in &art.pending {
+                        let _ = chat::insert_message(
+                            &conn,
+                            &chat::NewMessage {
+                                session_id,
+                                turn_id: Some(&turn_id),
+                                role: &p.role,
+                                content: &p.content,
+                                tool_calls: p.tool_calls.as_deref(),
+                                tool_call_id: p.tool_call_id.as_deref(),
+                                tool_name: p.tool_name.as_deref(),
+                                tool_status: p.tool_status.as_deref(),
+                                meta: p.meta.as_deref(),
+                                reasoning: p.reasoning.as_deref(),
+                            },
+                        );
+                    }
+                    let _ = chat::touch_session(&conn, session_id);
+                }
+            }
             on_event
                 .send(crate::chat::ChatStreamEvent::Error {
                     message: e,
                     partial: partial_buf.lock().map(|b| b.clone()).unwrap_or_default(),
+                    file_changes: art.file_changes.clone(),
                 })
                 .map_err(|e2| e2.to_string())?;
         }
     }
 
+    Ok(())
+}
+
+/// 工作区记忆后台更新串行锁：同一时刻只允许一个「读旧 → 调模型 → 写」，
+/// 避免并发回合各读旧笔记、后写覆盖前写
+static WORKSPACE_MEMORY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 回合结束后台：读旧工作区记忆 → 模型产出新笔记 → upsert 进速记「AI 记忆」+ 记回 `workspaces.memory_note_id`
+async fn update_workspace_memory_bg(
+    app: &tauri::AppHandle,
+    state: &DbState,
+    model: &crate::models::ChatModelConfig,
+    ws: &crate::models::Workspace,
+    report: &str,
+    turn_id: &str,
+    session_id: i64,
+) -> Result<(), String> {
+    let _guard = WORKSPACE_MEMORY_LOCK.lock().await;
+    let (previous, ws) = {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        // 锁内重读工作区：拿最新的 memory_note_id / 名称（笔记可能被删/重建、工作区可能被改名）
+        let cur = crate::repo::workspace::get(&conn, ws.id).map_err(err_str)?;
+        let previous = crate::repo::workspace::memory_content(&conn, &cur).map_err(err_str)?;
+        (previous, cur)
+    };
+    let (text, usage) =
+        crate::agent::compact::update_workspace_memory(model, &ws.name, previous.as_deref(), report, turn_id).await?;
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    // 写前再取一次最新 memory_note_id：模型调用期间笔记可能被用户删除/新建
+    let cur = crate::repo::workspace::get(&conn, ws.id).map_err(err_str)?;
+    let title = format!("工作区 · {}", cur.name);
+    let note_id = crate::repo::note::upsert_memory_note(&conn, cur.memory_note_id, &title, &text).map_err(err_str)?;
+    crate::repo::workspace::set_memory_note(&conn, ws.id, note_id).map_err(err_str)?;
+    let _ = chat::add_session_usage(&conn, session_id, usage.input, usage.output, usage.cache_read, usage.reasoning, 0);
+    drop(conn);
+    let _ = app.emit("notes-changed", ());
     Ok(())
 }
 
@@ -6322,6 +7042,10 @@ pub async fn ai_transform_note(
         tool_call_id: None,
         tool_name: None,
         tool_status: None,
+        hidden: false,
+        attachments: String::new(),
+        meta: None,
+        reasoning: None,
         created_at: String::new(),
     };
 
@@ -7203,6 +7927,7 @@ mod tests {
             api_key: String::new(),
             is_default,
             has_api_key: true,
+            supports_vision: false,
             provider_name: "自备供应商".to_string(),
         }
     }
@@ -7216,6 +7941,7 @@ mod tests {
             api_key: crate::chat::PLATFORM_KEY_SENTINEL.to_string(),
             is_default: false,
             has_api_key: true,
+            supports_vision: false,
             provider_name: crate::chat::PLATFORM_ENTRY_NAME.to_string(),
         }
     }

@@ -5,8 +5,10 @@ import { useStore } from '../stores/workbench'
 import type { Resource } from '../api/tauri'
 import { iconSrc, accentOf, useResourceIcon } from '../composables/useResourceIcon'
 import { useSudaDrag } from '../composables/useSudaDrag'
+import { useSudaContextMenu } from '../composables/useSudaContextMenu'
 import { sortRecent } from '../utils/recentOrder'
-import { isTargetMissingError } from '../utils/launchError'
+import ContextMenu from './ContextMenu.vue'
+import SudaFormDialog, { type ResourceFormPayload } from './SudaFormDialog.vue'
 
 // 标题可由工作台自定义布局覆盖：title = 自定义文案，hideTitle = 关闭标题行
 defineProps<{ title?: string; hideTitle?: boolean }>()
@@ -102,22 +104,41 @@ async function onResetOrder() {
 const { onIconError, showImageIcon, showWebFallbackIcon, iconText, fileIconOf, accentFor } =
   useResourceIcon()
 
-async function onOpen(r: Resource) {
+// ---- 右键菜单 + 「编辑」表单：与速达页 / 自定义速达卡片同一份实现（useSudaContextMenu），
+//      点击启动也走它返回的 openResource（应用已卸载时 toast 直接给「删除」出口，不再只提示去速达页）。
+//      删除 / 编辑后 recent 是 computed，列表自动跟随 ----
+const formVisible = ref(false)
+const editing = ref<Resource | null>(null)
+const { menu, openResourceMenu, openResource } = useSudaContextMenu({
+  onEdit: (r) => {
+    editing.value = r
+    formVisible.value = true
+  },
+})
+
+function onItemContext(e: MouseEvent, r: Resource) {
+  // 条目自带资源菜单，截断冒泡：否则工作台容器的「自定义布局」右键菜单会一起弹出、两层叠着
+  e.stopPropagation()
+  void openResourceMenu(e, r)
+}
+
+/** 表单提交：这里只有右键「编辑」一个入口，弹窗 editing 非空、载荷必带 id；保存成功才关窗 */
+async function onFormSubmit(payload: ResourceFormPayload) {
   try {
-    await store.launchResource(r.id)
-  } catch (e) {
-    if (isTargetMissingError(e)) {
-      showToast(`找不到「${r.name}」对应的应用（可能已卸载或移动），可在速达页删除该条目`)
-      return
+    if (payload.id != null) {
+      await store.editResource({ ...payload, id: payload.id })
+      showToast(`已更新「${payload.name}」`)
     }
-    showToast(`无法启动「${r.name}」：${String(e)}`)
+    formVisible.value = false
+  } catch (e) {
+    showToast(`保存「${payload.name}」失败：${e instanceof Error ? e.message : String(e)}`)
   }
 }
 
 function onCardClick(r: Resource) {
   // 拎起过的那次 click 要吞掉，否则「想拖动排序，结果打开了程序」
   if (swallowClick()) return
-  void onOpen(r)
+  void openResource(r)
 }
 </script>
 
@@ -157,9 +178,10 @@ function onCardClick(r: Resource) {
           :style="dragStyleOf(r)"
           @click="onCardClick(r)"
           @pointerdown="onCardPointerDown(r, $event)"
+          @contextmenu="onItemContext($event, r)"
           @dragstart.prevent
-          @keydown.enter="onOpen(r)"
-          @keydown.space.prevent="onOpen(r)"
+          @keydown.enter="openResource(r)"
+          @keydown.space.prevent="openResource(r)"
         >
           <span
             class="rb-icon"
@@ -200,6 +222,23 @@ function onCardClick(r: Resource) {
         去速达添加
       </button>
     </div>
+
+    <!-- 右键菜单：与速达页资源卡片同一份（ContextMenu 自带视口钳制与点击外部/Esc 关闭） -->
+    <ContextMenu
+      :visible="menu.visible"
+      :x="menu.x"
+      :y="menu.y"
+      :items="menu.items"
+      @close="menu.visible = false"
+    />
+    <!-- 右键「编辑」的资源表单弹窗（仅编辑态） -->
+    <SudaFormDialog
+      :visible="formVisible"
+      :editing="editing"
+      :prefill="null"
+      @close="formVisible = false"
+      @submit="onFormSubmit"
+    />
   </section>
 </template>
 

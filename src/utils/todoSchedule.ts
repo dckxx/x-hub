@@ -355,6 +355,30 @@ export function inDoneHorizon(
   return anchorInHorizon(anchor, horizon, today)
 }
 
+/**
+ * 导出弹窗「年月」筛选的归档键（`YYYY-MM`，月份补零——字典序即时间序，下拉直接字符串排序；
+ * 与月份下拉的 value 同一格式）：
+ * - 已完成按**完成时间**——「导出 11 月做完的事」是回顾口径；列表范围把已完成按计划时间落档
+ *   （inDoneHorizon）是为了不污染各档统计，两者场景不同，不必强行同口径。完成时间缺失（旧数据）回退时间锚；
+ * - 未完成按时间锚（有截止按截止，没截止按创建，scopeAnchorOf）——「11 月要做的事」。
+ * 两个时间都解析不了返回 null，这类条目只在「全部时间」下出现（不编造归档）。
+ */
+export function exportMonthKeyOf(t: {
+  done: boolean
+  due_at: number | null
+  created_at: string
+  completed_at: string | null
+}): string | null {
+  const monthKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+  if (t.done) {
+    const d = parseServerDate(t.completed_at)
+    if (d) return monthKey(d)
+  }
+  const anchor = scopeAnchorOf(t)
+  if (anchor == null) return null
+  return monthKey(new Date(anchor))
+}
+
 const WEEKDAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'] as const
 
 /** 周期规则的短文案（行内展示用；规则的权威解释在 Rust 侧） */

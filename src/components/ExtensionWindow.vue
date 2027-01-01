@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { MessageSquare } from '@lucide/vue'
+import { isTauri, tauriApi } from '../api/tauri'
+import type { ExtShortcutFired } from '../api/tauri'
 import {
   isUnauthorizedMessage,
   requestOpenExtensionSettings,
   useExtensionFrame,
 } from '../composables/useExtensionFrame'
+import { hasLiveExtensionFrame, queueExtensionEvent, sendEventToExtension } from '../composables/themeTokens'
 import { useTheme } from '../composables/useTheme'
 import ExtensionFeedbackDialog from './ExtensionFeedbackDialog.vue'
 
@@ -59,6 +62,47 @@ const { frameRef, frameSandbox, loading, error } = useExtensionFrame(
 )
 // frameRef 仅用于模板 ref 绑定（vue-tsc 不把模板 ref 计为读取，此处显式保留引用通过 noUnusedLocals）
 void frameRef
+
+// 扩展快捷键命中 window / background 形态（window 形态 Rust 侧已负责建窗 / 显示本窗；
+// background 不显示、只投事件）：独立窗是另一个 WebView 的 JS 上下文，主窗的帧注册表投递
+// 不到，必须在这里自己投递。帧已活直接 postMessage，刚建窗还没活就入队，由 useExtensionFrame
+// 在首条桥消息后补投。background 的分工：独立窗存在就归这里（此时 payload.windowOpen 恒真）
+let unlistenExtShortcut: (() => void) | null = null
+let extShortcutUnmounted = false
+onMounted(async () => {
+  if (!isTauri()) return
+  try {
+    const { listen } = await import('@tauri-apps/api/event')
+    const un = await listen<ExtShortcutFired>('ext-shortcut', (e) => {
+      const p = e.payload
+      if (!p || p.extId !== extId.value || (p.surface !== 'window' && p.surface !== 'background')) return
+      const payload = { action: p.actionId, surface: p.surface }
+      if (hasLiveExtensionFrame(extId.value)) sendEventToExtension(extId.value, 'shortcut', payload, p.surface)
+      else queueExtensionEvent(extId.value, 'shortcut', payload, 'window')
+    })
+    // listen 解析前组件已卸载：立刻注销，避免泄漏
+    if (extShortcutUnmounted) un()
+    else unlistenExtShortcut = un
+    // 首次按快捷键建窗时事件早于本窗监听注册：Rust 侧暂存了这次动作，挂载后取走补投
+    try {
+      const pending = await tauriApi.takePendingExtShortcut(extId.value)
+      for (const p of pending) {
+        if (!p || p.extId !== extId.value || (p.surface !== 'window' && p.surface !== 'background')) continue
+        const payload = { action: p.actionId, surface: p.surface }
+        if (hasLiveExtensionFrame(extId.value)) sendEventToExtension(extId.value, 'shortcut', payload, p.surface)
+        else queueExtensionEvent(extId.value, 'shortcut', payload, 'window')
+      }
+    } catch {
+      /* 老后端无此命令：不影响扩展本体 */
+    }
+  } catch {
+    /* 监听失败不影响扩展本体 */
+  }
+})
+onBeforeUnmount(() => {
+  extShortcutUnmounted = true
+  unlistenExtShortcut?.()
+})
 
 // service 后端未授权时宿主拦截入口加载：错误态给「去授权」（广播全局事件，主窗接手弹设置）
 const unauthorized = computed(() => isUnauthorizedMessage(error.value))

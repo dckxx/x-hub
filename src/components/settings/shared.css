@@ -697,6 +697,67 @@
   font-size: 0.75rem;
   color: var(--c-red);
 }
+/* ---- 扩展快捷键分组（GeneralPanel）：行结构复用 shortcut-row，键位是 input 的静态替身 ---- */
+.settings-view .ext-shortcut-title{
+  margin: 18px 0 4px;
+  font-size: 0.875rem;
+  font-weight: 650;
+  color: var(--text-1);
+}
+.settings-view .ext-shortcut-desc{
+  margin-bottom: 10px;
+}
+.settings-view .ext-shortcut-reason{
+  margin-top: 2px;
+  font-size: 0.75rem;
+  color: var(--c-red);
+}
+/* 与 .shortcut-input 同高同框，看起来就是那个框（点它也能录入）；右padding 留出「录入」按钮位 */
+.settings-view .shortcut-static{
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 37px;
+  box-sizing: border-box;
+  padding: 9px 84px 9px 32px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--input-bg);
+  color: var(--text-1);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 150ms ease-out;
+}
+.settings-view .shortcut-static:hover{
+  border-color: var(--brand-500);
+}
+.settings-view .shortcut-static.muted{
+  color: var(--text-4);
+}
+/* 冲突 / 非法：键位红字（原因在行左侧说明） */
+.settings-view .shortcut-static.conflict{
+  color: var(--c-red);
+}
+.settings-view .ext-shortcut-reset{
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  transition: color 150ms ease-out, border-color 150ms ease-out;
+}
+.settings-view .ext-shortcut-reset:hover{
+  color: var(--brand-500);
+  border-color: var(--brand-500);
+}
 .settings-view .shot-gif-hint{
   margin: 6px 0 0;
   line-height: 1.5;

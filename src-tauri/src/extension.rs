@@ -87,12 +87,61 @@ pub struct DisableCondition {
 }
 
 /// 扩展动作（manifest.actions）：预定义的快捷动作，点击打开对应形态（能力注入）。
+/// `shortcut` 为全局快捷键槽位（docs/extension-shortcut-plan.md）：缺省 = 不绑键；
+/// `""` = 有槽位无默认键（用户 / 扩展后设）；`"Alt+T"` = 默认键。带该字段的 action
+/// 计入每扩展上限（`ext_shortcut::MAX_PER_EXT`），生效状态由 `ext_shortcut::plan` 裁定。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtensionAction {
     pub id: String,
     pub title: String,
     /// 点击打开哪个形态：module / view / window / drawer
     pub surface: String,
+    #[serde(default)]
+    pub shortcut: Option<String>,
+}
+
+/// 某个带 `shortcut` 槽位的 action 的快捷键信息。
+///
+/// `scan_extensions` 产出的是**声明层**（`state` 为空串、`effective_key` = 默认键）；
+/// 经 `ext_shortcut::plan` 裁定后 `state` ∈ active | unbound | conflict | invalid | disabled，
+/// 设置页 / 桥 API `shortcut.list` 拿到的都是裁定后的。序列化保持 snake_case，与
+/// `ExtensionEntry` 其它字段及 skill 的 `xhub.d.ts` 一致。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ExtensionShortcutInfo {
+    pub action_id: String,
+    pub title: String,
+    pub surface: String,
+    /// manifest 原文（`""` = 空槽位）
+    pub shortcut: String,
+    /// 当前生效的键（没改过则 = shortcut；unbound 时为空）
+    pub effective_key: String,
+    /// 是否被用户 / 扩展改过（设置页据此显示「恢复默认」）
+    pub customized: bool,
+    pub state: String,
+    /// conflict / invalid / disabled 的原因（设置页红字直接展示）
+    pub reason: Option<String>,
+}
+
+/// manifest.actions → 声明层快捷键信息（只收带 `shortcut` 字段的 action）
+pub(crate) fn declared_shortcuts(manifest: &ExtensionManifest) -> Vec<ExtensionShortcutInfo> {
+    manifest
+        .actions
+        .iter()
+        .filter(|a| a.shortcut.is_some())
+        .map(|a| {
+            let key = a.shortcut.clone().unwrap_or_default();
+            ExtensionShortcutInfo {
+                action_id: a.id.clone(),
+                title: a.title.clone(),
+                surface: a.surface.clone(),
+                shortcut: key.clone(),
+                effective_key: key,
+                customized: false,
+                state: String::new(),
+                reason: None,
+            }
+        })
+        .collect()
 }
 
 /// 宿主当前已实现的能力全集（`namespace.method`），供 manifest.requires 校验。
@@ -342,6 +391,8 @@ pub struct ExtensionEntry {
     pub expose: Vec<String>,
     /// 快捷动作（manifest.actions）
     pub actions: Vec<ExtensionAction>,
+    /// 带 `shortcut` 槽位的动作（声明层，`state` 未裁定；裁定结果见 `list_extension_shortcuts`）
+    pub shortcuts: Vec<ExtensionShortcutInfo>,
     /// 工作台模块形态声明（module 形态多形态注册；空 = 单个默认形态）
     pub module_variants: Vec<ModuleVariant>,
     /// 工作台模块选项（manifest.moduleOptions 原样透传；module 卡片表头默认显隐用）
@@ -498,6 +549,7 @@ fn load_extension(dir: &Path, source: &str) -> ExtensionEntry {
         depends_on: Vec::new(),
         expose: Vec::new(),
         actions: Vec::new(),
+        shortcuts: Vec::new(),
         module_variants: Vec::new(),
         module_options: ModuleOptions::default(),
         titlebar_position: None,
@@ -534,6 +586,8 @@ fn load_extension(dir: &Path, source: &str) -> ExtensionEntry {
     // AI 工具声明校验：合格的进 Entry（扩展设置弹窗展示 + Agent 聚合共用），
     // 坏声明跳过并落日志——一条坏声明不能弄哑整个扩展
     let agent_tools = filter_agent_tools(&manifest.id, manifest.agent.as_ref());
+    // 快捷键声明层要在 manifest.actions 被移动前算
+    let shortcuts = declared_shortcuts(&manifest);
 
     ExtensionEntry {
         id: manifest.id,
@@ -558,6 +612,7 @@ fn load_extension(dir: &Path, source: &str) -> ExtensionEntry {
         depends_on: manifest.depends_on,
         expose: manifest.expose,
         actions: manifest.actions,
+        shortcuts,
         module_variants: manifest.module_variants,
         module_options: manifest.module_options,
         titlebar_position: titlebar_position_of(manifest.titlebar_options.as_ref()),
@@ -990,6 +1045,36 @@ pub(crate) const XHUB_BRIDGE_SCRIPT: &str = r#"
   });
   // 本扩展暴露给其它扩展调用的方法（跨扩展调用）
   var exposed={};
+  // ---- 快捷键录制助手（xhub.shortcut.record）：把 keydown 归一成插件认的键串 ----
+  // 口径同宿主 utils/shortcutKeys.ts：物理键位 e.code 优先（中文输入法开着时 e.key 可能是
+  // "Process"），IME 组合态忽略；mac 上 Meta 记 CommandOrControl（后端注册成 ⌘）、Win 键
+  // 记 Super；修饰键固定顺序、主键在最后。单键是否合法由宿主 set 时校验（只放行 F1–F24）。
+  var CODE_TOKENS={Space:'Space',Enter:'Enter',Tab:'Tab',Backspace:'Backspace',Delete:'Delete',Insert:'Insert',Home:'Home',End:'End',PageUp:'PageUp',PageDown:'PageDown',ArrowUp:'Up',ArrowDown:'Down',ArrowLeft:'Left',ArrowRight:'Right',CapsLock:'CapsLock',NumLock:'NumLock',ScrollLock:'ScrollLock',Pause:'Pause',PrintScreen:'PrintScreen',Backquote:'`',Minus:'-',Equal:'=',BracketLeft:'[',BracketRight:']',Backslash:'\\',Semicolon:';',Quote:"'",Comma:',',Period:'.',Slash:'/'};
+  var FK_RE=/^F([1-9]|1[0-9]|2[0-4])$/;
+  var IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||'');
+  function mainToken(e){
+    var c=e.code||'';
+    if(CODE_TOKENS[c])return CODE_TOKENS[c];
+    if(/^Key[A-Z]$/.test(c))return c.slice(3);
+    if(/^Digit[0-9]$/.test(c))return c.slice(5);
+    if(/^Numpad[0-9]$/.test(c))return c;
+    if(FK_RE.test(c))return c;
+    var k=e.key||'';
+    if(k===' '||k==='Spacebar')return 'Space';
+    if(k.length===1&&/^[\x21-\x7e]$/.test(k))return k.toUpperCase();
+    return CODE_TOKENS[k]||(FK_RE.test(k)?k:null);
+  }
+  function shortcutFromEvent(e){
+    if(e.isComposing||e.key==='Process'||e.keyCode===229)return null;
+    var main=mainToken(e);if(!main)return null;
+    var parts=[];
+    if(e.metaKey)parts.push(IS_MAC?'CommandOrControl':'Super');
+    if(e.ctrlKey)parts.push('Ctrl');
+    if(e.altKey)parts.push('Alt');
+    if(e.shiftKey)parts.push('Shift');
+    parts.push(main);
+    return parts.join('+');
+  }
   window.xhub={
     // 通用调用通道：直接调任意 CAPABILITIES 方法（新增能力无需等桥封装更新）。
     // 函数体内的 call 解析到闭包私有的 rpc 实现，不会递归到 window.xhub.call
@@ -1156,6 +1241,33 @@ pub(crate) const XHUB_BRIDGE_SCRIPT: &str = r#"
         return Promise.resolve();
       }
     },
+    // 快捷键（manifest.actions[].shortcut 槽位，见 references/bridge-api.md）：
+    // record 纯页面内录制（不调宿主，无需权限）；list 只读；set / reset 需 `shortcut` 权限，
+    // 只能在 manifest 已声明 shortcut 字段的 action 内改键——冲突 / 非法时 reject，message
+    // 与宿主设置页同一文案，且不会保存。热键按下时宿主先打开该 action 的 surface，再经
+    // events.on('shortcut', fn) 投递 {action, surface}（页面刚加载时首条桥消息后补投）。
+    shortcut:{
+      // 开始录制：回调收到键串（"Ctrl+Shift+K"），Esc / 窗口失焦取消并回调 null。返回停止函数
+      record:function(cb){
+        function stop(){
+          window.removeEventListener('keydown',onKey,true);
+          window.removeEventListener('blur',onBlur);
+        }
+        function onBlur(){stop();cb(null);}
+        function onKey(e){
+          if(e.isComposing)return;
+          if(e.key==='Escape'&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey){e.preventDefault();stop();cb(null);return;}
+          var k=shortcutFromEvent(e);if(!k)return;
+          e.preventDefault();e.stopPropagation();stop();cb(k);
+        }
+        window.addEventListener('keydown',onKey,true);
+        window.addEventListener('blur',onBlur);
+        return stop;
+      },
+      list:function(){return call('shortcut','list',{});},
+      set:function(actionId,key){return call('shortcut','set',{actionId:String(actionId||''),key:String(key||'')});},
+      reset:function(actionId){return call('shortcut','reset',{actionId:String(actionId||'')});}
+    },
     expose:function(method,handler){
       exposed[method]=handler;
     }
@@ -1253,7 +1365,7 @@ pub fn read_extension_entry(
 /// 前端 `ExtensionWindow.vue` 再解码回真实 id。
 const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn ext_window_label(id: &str) -> String {
+pub(crate) fn ext_window_label(id: &str) -> String {
     let bytes = id.as_bytes();
     let mut out = String::from("ext-");
     let mut i = 0usize;
@@ -1332,7 +1444,7 @@ pub fn open_extension_dir(app: tauri::AppHandle, id: String) -> Result<String, S
 /// 卸载扩展：停止其 service 后端进程（如有）并删除扩展目录。
 /// （卸载 UI 在 §12.7 扩展中心补全时接入，此处先落地服务端清理逻辑）
 #[tauri::command]
-pub fn uninstall_extension(app: tauri::AppHandle, id: String) -> Result<(), String> {
+pub async fn uninstall_extension(app: tauri::AppHandle, id: String) -> Result<(), String> {
     crate::service::stop_service(&app, &id);
     let dir = extensions_root(&app)?.join(&id);
     if !dir.is_dir() {
@@ -1348,6 +1460,9 @@ pub fn uninstall_extension(app: tauri::AppHandle, id: String) -> Result<(), Stri
         }
         return Err(format!("NOT_FOUND: 扩展 {id} 未安装"));
     }
+    // 先拆热键再删目录：删目录失败时键还在，注册表与磁盘状态一致；
+    // 顺序反了会出现「目录没了、键还占着」的幽灵热键直到下次 sync
+    crate::ext_shortcut::remove_extension(&app, &id).await;
     std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
     // 共享存储按命名空间 `ext:<id>:` 精确清理（storage/config/permissions 都在扩展
     // 目录内，已随 remove_dir_all 删除；旧版平铺键无归属，保持原样）
@@ -1385,7 +1500,7 @@ fn permissions_path(app: &tauri::AppHandle, ext_id: &str) -> Result<std::path::P
     Ok(crate::ext_protocol::resolve_ext_dir(app, ext_id)?.join(".permissions.json"))
 }
 
-fn read_permission_overrides(app: &tauri::AppHandle, ext_id: &str) -> Map<String, Value> {
+pub(crate) fn read_permission_overrides(app: &tauri::AppHandle, ext_id: &str) -> Map<String, Value> {
     let path = match permissions_path(app, ext_id) {
         Ok(p) => p,
         Err(_) => return Map::new(),
@@ -1400,7 +1515,7 @@ fn read_permission_overrides(app: &tauri::AppHandle, ext_id: &str) -> Map<String
         .unwrap_or_default()
 }
 
-fn write_permission_overrides(
+pub(crate) fn write_permission_overrides(
     app: &tauri::AppHandle,
     ext_id: &str,
     map: &Map<String, Value>,
@@ -1411,7 +1526,34 @@ fn write_permission_overrides(
     }
     let content =
         serde_json::to_string_pretty(&Value::Object(map.clone())).map_err(|e| e.to_string())?;
-    std::fs::write(&path, content).map_err(|e| e.to_string())
+    // 原子替换：先写临时文件再 rename，避免并发读方读到截断/半写的 JSON
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, content).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+/// `.permissions.json` 的读改写进程级锁：set_extension_permission 与扩展快捷键
+/// set_key / set_enabled 并发时不会互相覆盖对方刚写的字段
+static PERM_OVERRIDES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 原子读改写权限覆盖：锁内重新读取最新内容 → 闭包修改 → 落盘。所有写入都应走这里
+pub(crate) fn update_permission_overrides<F>(
+    app: &tauri::AppHandle,
+    ext_id: &str,
+    f: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut Map<String, Value>) -> Result<(), String>,
+{
+    let _guard = PERM_OVERRIDES_LOCK
+        .lock()
+        .map_err(|_| "INTERNAL: 权限覆盖锁中毒".to_string())?;
+    let mut overrides = read_permission_overrides(app, ext_id);
+    f(&mut overrides)?;
+    write_permission_overrides(app, ext_id, &overrides)
 }
 
 /// 某权限是否被授予：manifest 声明后默认授权，除非用户显式关闭。
@@ -1476,27 +1618,42 @@ pub fn get_extension_permissions(
 
 /// 设置扩展某权限开关（仅记录「关闭」项；开启则删除覆盖）。
 #[tauri::command]
-pub fn set_extension_permission(
+pub async fn set_extension_permission(
     app: tauri::AppHandle,
     id: String,
     permission: String,
     granted: bool,
 ) -> Result<(), String> {
-    let mut overrides = read_permission_overrides(&app, &id);
     let manifest = read_manifest(&crate::ext_protocol::resolve_ext_dir(&app, &id)?)?;
-    if permission == "service:execute" && manifest.runtime == ExtensionRuntime::Service {
-        overrides.insert(permission.clone(), Value::Bool(granted));
-        overrides.insert("service:version".into(), Value::String(manifest.version));
-    } else if !manifest.permissions.contains(&permission) {
-        return Err("INVALID_ARGUMENT: 扩展未声明此权限".into());
-    } else if granted {
-        overrides.remove(&permission);
-    } else {
-        overrides.insert(permission.clone(), Value::Bool(false));
-    }
-    write_permission_overrides(&app, &id, &overrides)?;
+    update_permission_overrides(&app, &id, |overrides| {
+        if permission == "service:execute" && manifest.runtime == ExtensionRuntime::Service {
+            overrides.insert(permission.clone(), Value::Bool(granted));
+            overrides.insert("service:version".into(), Value::String(manifest.version.clone()));
+        } else if !manifest.permissions.contains(&permission) {
+            return Err("INVALID_ARGUMENT: 扩展未声明此权限".into());
+        } else if granted {
+            overrides.remove(&permission);
+        } else {
+            overrides.insert(permission.clone(), Value::Bool(false));
+        }
+        Ok(())
+    })?;
     if !granted && matches!(permission.as_str(), "service:execute" | "network") {
         crate::service::stop_service(&app, &id);
+    }
+    // 快捷键权限：关 = 立刻拆掉该扩展全部热键（否则开关形同虚设，用户按了还有反应）；
+    // 开 = 重新裁定注册。摘除走同步（本命令不在 emit 链上），注册必须进 async runtime
+    if permission == crate::ext_shortcut::PERMISSION {
+        if granted {
+            let h = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = crate::ext_shortcut::sync(h).await {
+                    log::warn!("[快捷键] 权限开启后同步失败: {e}");
+                }
+            });
+        } else {
+            crate::ext_shortcut::remove_extension(&app, &id).await;
+        }
     }
     use tauri::Emitter;
     let _ = app.emit("extension-permissions-changed", &id);

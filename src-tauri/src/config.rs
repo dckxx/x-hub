@@ -157,6 +157,22 @@ pub struct AppConfig {
     /// 键为扩展 id，false = 该扩展声明的 AI 工具整体退出聚合清单（运行时审批三档照常兜底）
     #[serde(default)]
     pub agent_ext_tool_grants: std::collections::HashMap<String, bool>,
+    /// 长会话自动压缩（2026-12-30）：发消息前估算模型上下文的字符数，超过阈值就把
+    /// 「最近 `agent_compact_keep_turns` 轮之外」的完整 turn 交给当前模型摘要化（Claude Code
+    /// auto-compact / Codex 同款）。默认 80,000 字符：中文约 1 字≈1 token，给 128k 窗口留足
+    /// system prompt、34 个工具定义与本轮工具结果膨胀的余量；小窗口模型按比例调低，0 = 关闭
+    #[serde(default = "default_agent_compact_threshold_chars")]
+    pub agent_compact_threshold_chars: u32,
+    /// 压缩时原样保留的最近完整 turn 数（默认 3，下限 1）：近期对话与工具过程对当前任务最关键，
+    /// 本轮 user 消息所在的 turn 永远不进摘要
+    #[serde(default = "default_agent_compact_keep_turns")]
+    pub agent_compact_keep_turns: u32,
+    /// 回合预算（ADR 0018）：回合总超时秒数（默认 600）与累计 token 预算（默认 200,000；0 = 不限），
+/// 任一触顶即进入「末轮不下发工具强制收尾」。轮数上限另见 `turn::MAX_ROUNDS`（50）
+    #[serde(default = "default_agent_turn_timeout_secs")]
+    pub agent_turn_timeout_secs: u64,
+    #[serde(default = "default_agent_turn_token_budget")]
+    pub agent_turn_token_budget: i64,
     /// 隐藏窗口降低内存占用（默认开启）：窗口隐藏时把 WebView2 内存目标级别设为
     /// Low（弃缓存换页、脚本照常运行），显示前恢复 Normal。见 webview_mem.rs
     #[serde(default = "default_true")]
@@ -527,6 +543,22 @@ fn default_agent_permission_mode() -> String {
     "ask".to_string()
 }
 
+fn default_agent_compact_threshold_chars() -> u32 {
+    80_000
+}
+
+fn default_agent_compact_keep_turns() -> u32 {
+    3
+}
+
+fn default_agent_turn_timeout_secs() -> u64 {
+    600
+}
+
+fn default_agent_turn_token_budget() -> i64 {
+    200_000
+}
+
 fn default_wallpaper_veil() -> f64 {
     0.3
 }
@@ -638,6 +670,10 @@ impl Default for AppConfig {
             agent_prompt_on_dangerous: false,
             agent_ext_tools_enabled: true,
             agent_ext_tool_grants: std::collections::HashMap::new(),
+            agent_compact_threshold_chars: default_agent_compact_threshold_chars(),
+            agent_compact_keep_turns: default_agent_compact_keep_turns(),
+            agent_turn_timeout_secs: default_agent_turn_timeout_secs(),
+            agent_turn_token_budget: default_agent_turn_token_budget(),
             webview_mem_low_on_hide: true,
             weather_city: String::new(),
             weather_lat: 0.0,
@@ -740,6 +776,7 @@ pub fn default_chat_models() -> Vec<ChatModelConfig> {
         api_key: String::new(),
         is_default: true,
         has_api_key: false,
+        supports_vision: false,
     }]
 }
 
@@ -1135,6 +1172,7 @@ mod tests {
                 api_key: String::new(),
                 is_default: true,
                 has_api_key: false,
+                supports_vision: false,
                 provider_name: "Disk".to_string(),
             }],
             chat_window_mode: true,

@@ -1,11 +1,16 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { marked, Renderer } from 'marked'
 import DOMPurify from 'dompurify'
 import { emit as emitTauri, listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { BookmarkPlus, Check, ChevronDown, CircleOff, Copy, MessageSquare, PanelRightClose, Plus, Send, Settings2, Square, X, Zap } from '@lucide/vue'
-import { PLATFORM_ENTRY_NAME, isPlatformModel, isTauri, tauriApi, type AccountStatus, type AgentApprovalAsk, type AppConfig, type ChatMessage, type ChatModelConfig, type ChatSession, type ChatStreamEvent } from '../api/tauri'
+import { convertFileSrc } from '@tauri-apps/api/core'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
+import { BookmarkPlus, Check, ChevronDown, Circle, CircleCheck, CircleDot, CircleOff, Copy, FileOutput, FilePen, FilePlus, FileText, FileX, Files, MessageSquare, Paperclip, PanelRightClose, Plus, Send, Settings2, Square, X, Zap } from '@lucide/vue'
+import { PLATFORM_ENTRY_NAME, isPlatformModel, isTauri, tauriApi, type AccountStatus, type AgentApprovalAsk, type AppConfig, type ChatAttachment, type ChatMessage, type ChatModelConfig, type ChatSession, type ChatStreamEvent, type ChatTask, type FileChange, type Workspace } from '../api/tauri'
+import { artifactsTitle, artifactsTotals, groupTurns, restoreCards, turnStatusText, type TurnGroup, type TurnMeta } from '../utils/chatTurns'
+import { parseTimestamp } from '../utils/time'
 import AppSelect from './AppSelect.vue'
+import WorkspaceSwitcher from './WorkspaceSwitcher.vue'
 
 const props = defineProps<{
   side?: 'left' | 'right' | 'top' | 'bottom'
@@ -35,6 +40,126 @@ const isView = computed(() => props.mode === 'view')
 // ---- 状态 ----
 const sessions = ref<ChatSession[]>([])
 const activeSessionId = ref<number | null>(null)
+
+// ---- 工作区（ADR 0018）：工作区是顶层实体，会话创建时固定归属；这里持有当前工作区与管理动作，
+//      三种形态（抽屉 / 独立窗 / 侧栏视图）共用，侧栏经 expose 读取 ----
+const workspaces = ref<Workspace[]>([])
+/** 当前工作区 id：localStorage 共享（独立窗与主窗同 origin，切一处另一处同步） */
+const WS_STORAGE_KEY = 'xhub.ai.activeWorkspaceId'
+const activeWorkspaceId = ref<number | null>(null)
+const currentWorkspace = computed<Workspace | null>(
+  () => workspaces.value.find((w) => w.id === activeWorkspaceId.value) ?? null,
+)
+/** 当前工作区的会话：会话菜单 / 侧栏列表 / 空态都用它，其它工作区的会话不混显示 */
+const visibleSessions = computed<ChatSession[]>(() =>
+  sessions.value.filter((s) => s.workspace_id === activeWorkspaceId.value),
+)
+
+async function loadWorkspaces() {
+  if (!isTauri()) return
+  workspaces.value = await tauriApi.listWorkspaces()
+  const saved = Number(localStorage.getItem(WS_STORAGE_KEY))
+  const target =
+    workspaces.value.find((w) => w.id === saved) ??
+    workspaces.value.find((w) => w.is_default) ??
+    workspaces.value[0]
+  if (target && activeWorkspaceId.value !== target.id) activeWorkspaceId.value = target.id
+}
+
+/** 切工作区 = 换一组会话：当前会话不属于它就打开该工作区最近一条（没有则回到空白态）。
+ *  进行中的回合不动——它按 turn_id 登记，与视图无关，切回来事件照常接上（Q20） */
+function switchWorkspace(id: number) {
+  if (id === activeWorkspaceId.value) return
+  activeWorkspaceId.value = id
+  localStorage.setItem(WS_STORAGE_KEY, String(id))
+  const cur = sessions.value.find((s) => s.id === activeSessionId.value)
+  if (cur && cur.workspace_id === id) return
+  const first = visibleSessions.value[0]
+  if (first) {
+    void openSession(first.id)
+  } else {
+    activeSessionId.value = null
+    messages.value = []
+    pendingAttachments.value = []
+    turnTasks.value = []
+    liveTurnId.value = ''
+    turnMeta.value = {}
+    compactNote.value = null
+    turnFlow.value = []
+    streamingContent.value = ''
+    streamingReasoning.value = ''
+    reasoningView.value = ''
+    streamHtml.value = ''
+    streamError.value = ''
+  }
+}
+
+/** 选目录 → 新建工作区 → 切到它（任意目录；目录名即工作区名，可事后重命名） */
+async function createWorkspace() {
+  if (!isTauri()) return
+  try {
+    const picked = await openDialog({ directory: true, multiple: false, title: '选择工作区目录' })
+    const path = Array.isArray(picked) ? picked[0] : picked
+    if (!path) return
+    const ws = await tauriApi.createWorkspace({ path })
+    await loadWorkspaces()
+    switchWorkspace(ws.id)
+    showToast(`已新建工作区「${ws.name}」`)
+  } catch (err) {
+    showToast(String(err))
+  }
+}
+
+async function renameWorkspace(id: number, name: string) {
+  try {
+    await tauriApi.renameWorkspace(id, name)
+    await loadWorkspaces()
+  } catch (err) {
+    showToast(String(err))
+  }
+}
+
+async function deleteWorkspace(id: number) {
+  try {
+    await tauriApi.deleteWorkspace(id)
+    showToast('工作区已删除，其会话已归入默认工作区（目录与文件未动）')
+    await Promise.all([loadWorkspaces(), loadSessions()])
+  } catch (err) {
+    showToast(String(err))
+  }
+}
+
+/** 重新定位：同一工作区换目录（名字与会话归属不变）；默认工作区目录被移走时也走这里 */
+async function relocateWorkspace(id: number) {
+  if (!isTauri()) return
+  try {
+    const picked = await openDialog({ directory: true, multiple: false, title: `重新定位工作区：${workspaces.value.find((w) => w.id === id)?.name ?? ''}` })
+    const path = Array.isArray(picked) ? picked[0] : picked
+    if (!path) return
+    await tauriApi.relocateWorkspace(id, path)
+    await loadWorkspaces()
+  } catch (err) {
+    showToast(String(err))
+  }
+}
+
+async function openWorkspaceDir(id: number) {
+  try {
+    await tauriApi.openWorkspaceDir(id)
+  } catch (err) {
+    showToast(String(err))
+  }
+}
+
+async function rebuildDefaultWorkspaceDir() {
+  try {
+    await tauriApi.rebuildDefaultWorkspaceDir()
+    await loadWorkspaces()
+    showToast('默认工作区目录已重建')
+  } catch (err) {
+    showToast(String(err))
+  }
+}
 const messages = ref<ChatMessage[]>([])
 const input = ref('')
 
@@ -51,6 +176,12 @@ const sending = computed(
   () => activeSessionId.value != null && !!turnStates.value[activeSessionId.value],
 )
 const streamingContent = ref('')
+/** 推理模型的思维链增量累积（与正文分通道）：首个正文 / 工具调用 / 收尾边界收进 turnFlow 的 reasoning 块 */
+const streamingReasoning = ref('')
+/** 思维链的节流视图（纯文本，不走 markdown）：与正文同一次 80ms 节流刷新 */
+const reasoningView = ref('')
+/** 工具结果「查看全文」弹层（bash 输出等长文本；ADR 0018 Q23）：全文留在 tool 消息里，不另落文件 */
+const fullView = ref<{ title: string; text: string; image?: string } | null>(null)
 // 流式渲染节流产物：每次增量不再全量重解析 markdown，按 ~80ms 节流刷新，
 // 避免长回复 O(n²) 的 marked 重解析与整块 v-html 替换把主线程卡死、反压流式推送
 const streamHtml = ref('')
@@ -82,7 +213,6 @@ interface ToolCard {
   turnId: string
   summary: string
   detail: string
-  detailOpen: boolean
 }
 /** 中间过程文本块：模型在发起工具调用前后的叙述（0.9.0 起保留），默认折叠省空间 */
 interface TextStep {
@@ -90,12 +220,147 @@ interface TextStep {
   key: string
   /** 已渲染的 Markdown HTML（收进块时渲染一次） */
   html: string
-  open: boolean
 }
-/** 时间线流程项：叙述文本与工具卡片按发生顺序混排（0.9.0 起文本保留为可折叠块） */
-type TurnItem = ({ kind: 'card'; key: string } & ToolCard) | TextStep
+/** 思维链块（推理模型）：一轮模型调用的 reasoning 全文，纯文本展示、默认折叠（进行中展开） */
+interface ReasoningStep {
+  kind: 'reasoning'
+  key: string
+  text: string
+}
+/** 时间线流程项：思维链 / 叙述文本 / 工具卡片按发生顺序混排（0.9.0 起文本保留为可折叠块） */
+type TurnItem = ({ kind: 'card'; key: string } & ToolCard) | TextStep | ReasoningStep
 const turnFlow = ref<TurnItem[]>([])
 let stepSeq = 0
+/** 本回合任务清单（ADR 0018 §6）：task_* 工具变更时后端推全量快照，时间线顶部渲染进度块 */
+const turnTasks = ref<ChatTask[]>([])
+/** 压缩分隔卡片（2026-12-30）：长会话自动压缩把更早的 turn 摘要化后标出 AI 的记忆边界，点开看摘要。
+ *  实时压缩发生在回合开工时 → 挂在该回合过程顶部；重开会话还原时没有 live 回合 → 置顶 */
+const compactNote = ref<{ summary: string; turns: number; open: boolean; turnId?: string } | null>(null)
+
+// ---- 回合展示（2026-12-31，对齐 DSH）：每个回合一块——状态行 / 可折叠执行过程 / 产物卡片 / 最终回复 ----
+/** 本会话实时回合的 turn_id（进行中或刚完成、turnFlow 还在承载其过程）；'' = 无，全部回合按落库消息还原 */
+const liveTurnId = ref('')
+/** 实时回合的运行时元信息（TurnDone / 出错 / 停止时写入；重开会话后清空、改从消息时间差推算） */
+const turnMeta = ref<Record<string, TurnMeta>>({})
+/** 执行过程展开态（按回合 key）；未设置时默认：进行中展开、已结束折叠 */
+const turnOpen = ref<Record<string, boolean>>({})
+/** 中间叙述块展开态（按块 key） */
+const stepOpen = ref<Record<string, boolean>>({})
+/** 工具卡片详情展开态（按 callId；审批中的危险操作默认展开参数） */
+const cardDetailOpen = ref<Record<string, boolean>>({})
+/** 产物卡片文件列表展开态（超过预览条数时可展开全部） */
+const filesOpen = ref<Record<string, boolean>>({})
+/** 产物卡片默认只列前几个文件，其余收进「显示全部」 */
+const FILE_PREVIEW = 5
+/** 进行中回合的「已用时」每秒走字 */
+const nowTick = ref(Date.now())
+let tickTimer: number | undefined
+function ensureTicker() {
+  if (tickTimer !== undefined) return
+  tickTimer = window.setInterval(() => (nowTick.value = Date.now()), 1000)
+}
+function stopTicker() {
+  if (tickTimer !== undefined) {
+    clearInterval(tickTimer)
+    tickTimer = undefined
+  }
+}
+// 有回合在跑才走字（当前会话视角）；卸载时 onBeforeUnmount 收尾
+watch(sending, (on) => (on ? ensureTicker() : stopTicker()))
+
+// ---- 附件（ADR 0018 §7）：图片（image_url 内联）+ 文本类；入口 = 附件按钮 / 拖入输入区 / 粘贴截图 ----
+const pendingAttachments = ref<ChatAttachment[]>([])
+const attaching = ref(false)
+const inputWrapEl = ref<HTMLElement | null>(null)
+let unlistenDragDrop: UnlistenFn | null = null
+
+/** 解析消息上的附件 JSON（坏 JSON 当无附件）；按消息对象缓存，避免模板每次渲染重复 JSON.parse */
+const attsCache = new WeakMap<ChatMessage, ChatAttachment[]>()
+function attsOf(m: ChatMessage): ChatAttachment[] {
+  const hit = attsCache.get(m)
+  if (hit) return hit
+  const raw = (m.attachments ?? '').trim()
+  if (!raw) {
+    attsCache.set(m, [])
+    return []
+  }
+  try {
+    const v = JSON.parse(raw)
+    const res = Array.isArray(v) ? (v as ChatAttachment[]) : []
+    attsCache.set(m, res)
+    return res
+  } catch {
+    attsCache.set(m, [])
+    return []
+  }
+}
+
+function fmtSize(n: number): string {
+  if (n >= 1024 * 1024) return `${(n / 1048576).toFixed(1)}MB`
+  if (n >= 1024) return `${(n / 1024).toFixed(0)}KB`
+  return `${n}B`
+}
+
+/** 按路径上传（附件按钮 / 拖入）：逐个上传，单个失败只 toast 不影响其它 */
+async function addAttachmentPaths(paths: string[]) {
+  const sid = activeSessionId.value
+  if (!sid || !isTauri()) return
+  attaching.value = true
+  try {
+    for (const p of paths.slice(0, 5)) {
+      try {
+        pendingAttachments.value.push(await tauriApi.uploadChatAttachment(sid, p))
+      } catch (err) {
+        showToast(String(err))
+      }
+    }
+  } finally {
+    attaching.value = false
+  }
+}
+
+async function pickAttachments() {
+  if (!isTauri() || !activeSessionId.value) return
+  try {
+    const picked = await openDialog({ multiple: true, title: '添加附件（图片或文本文件）' })
+    const paths = Array.isArray(picked) ? picked : picked ? [picked] : []
+    if (paths.length) await addAttachmentPaths(paths)
+  } catch (err) {
+    showToast(String(err))
+  }
+}
+
+/** 粘贴截图：浏览器只给 blob 没有路径，转 base64 走字节上传 */
+async function onPaste(e: ClipboardEvent) {
+  const files = Array.from(e.clipboardData?.files ?? []).filter((f) => f.type.startsWith('image/'))
+  const sid = activeSessionId.value
+  if (!files.length || !sid || !isTauri()) return
+  e.preventDefault()
+  attaching.value = true
+  try {
+    for (const f of files.slice(0, 5)) {
+      const ext = f.type.split('/')[1]?.replace('jpeg', 'jpg') ?? 'png'
+      const data = await new Promise<string>((resolve, reject) => {
+        const r = new FileReader()
+        r.onload = () => resolve(String(r.result).split(',')[1] ?? '')
+        r.onerror = () => reject(new Error('读取粘贴的图片失败'))
+        r.readAsDataURL(f)
+      })
+      const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+      try {
+        pendingAttachments.value.push(await tauriApi.uploadChatAttachmentBytes(sid, `截图_${stamp}.${ext}`, data))
+      } catch (err) {
+        showToast(String(err))
+      }
+    }
+  } finally {
+    attaching.value = false
+  }
+}
+
+function removeAttachment(i: number) {
+  pendingAttachments.value.splice(i, 1)
+}
 
 function findCard(callId: string): (ToolCard & { kind: 'card'; key: string }) | undefined {
   const it = turnFlow.value.find((i) => i.kind === 'card' && i.callId === callId)
@@ -103,15 +368,17 @@ function findCard(callId: string): (ToolCard & { kind: 'card'; key: string }) | 
 }
 
 /** 追加一张工具卡片（去重以支持历史还原与实时事件重叠） */
-function pushCard(c: Omit<ToolCard, 'detailOpen'>) {
+function pushCard(c: ToolCard) {
   if (findCard(c.callId)) return
   // 危险操作的确认卡默认展开参数：只显示工具名就让用户点「允许」等于盲批（0.9.0 审查修复）
-  turnFlow.value.push({
-    kind: 'card',
-    key: `card_${c.callId}`,
-    detailOpen: c.status === 'awaiting' && c.level === 'dangerous',
-    ...c,
-  })
+  cardDetailOpen.value[c.callId] = c.status === 'awaiting' && c.level === 'dangerous'
+  turnFlow.value.push({ kind: 'card', key: `card_${c.callId}`, ...c })
+}
+
+/** 压缩分隔卡片：一会话只保留一张——新一次压缩（滚动摘要）覆盖旧的，归属回合随 liveTurnId / anchor 走。
+ *  发新消息时**不清**：上一回合折叠区里的那张要留着（anchor 按 compacted_before_msg_id 定位回去） */
+function pushDivider(d: { summary: string; turns: number; turnId?: string }) {
+  compactNote.value = { open: false, ...d }
 }
 
 /** 模型产出的参数 JSON 原文 → 展示用（能格式化就缩进，坏 JSON 原样返回） */
@@ -124,15 +391,27 @@ function prettyArgs(args: string): string {
   }
 }
 
+/** 把累积的思维链收进 turnFlow 的 reasoning 块（首个正文增量 / 工具调用 / 收尾边界调用） */
+function flushReasoningToStep() {
+  const text = streamingReasoning.value.trim()
+  streamingReasoning.value = ''
+  reasoningView.value = ''
+  if (text) {
+    turnFlow.value.push({ kind: 'reasoning', key: `reasoning_${++stepSeq}`, text })
+  }
+}
+
 /** 把当前流式缓冲里的叙述文本收进可折叠的中间过程块。
  *  在回合边界（工具调用/审批到达）与出错收尾时调用：文字保留可见但不占地方。 */
 function flushStreamToStep() {
+  // 思维链先于正文：一段叙述之前若还有没收的 reasoning，先收
+  flushReasoningToStep()
   const text = streamingContent.value.trim()
   streamingContent.value = ''
   cancelStreamRender()
   streamHtml.value = ''
   if (text) {
-    turnFlow.value.push({ kind: 'text', key: `step_${++stepSeq}`, html: renderMd(text), open: false })
+    turnFlow.value.push({ kind: 'text', key: `step_${++stepSeq}`, html: renderMd(text) })
   }
 }
 
@@ -165,6 +444,19 @@ function endTurn(sessionId: number) {
   const next = { ...turnStates.value }
   delete next[sessionId]
   turnStates.value = next
+}
+
+/** 回合收尾后从库里重载消息：本回合的 assistant(tool_calls) / tool 消息此时已落库，
+ *  重载后下一回合开始（liveTurnId 切换）时分组才能从消息还原执行过程与产物卡片 */
+async function reloadTurnMessages(sessionId: number, fallback: ChatMessage) {
+  if (sessionId !== activeSessionId.value) return
+  try {
+    const msgs = await tauriApi.listChatMessages(sessionId)
+    if (sessionId !== activeSessionId.value) return
+    messages.value = msgs
+  } catch {
+    if (sessionId === activeSessionId.value) messages.value = [...messages.value, fallback]
+  }
 }
 /** 权限档快捷切换（§5：像模型选择器一样随时切）。初始值 = 设置里的持久默认档（loadDefaultPerm） */
 const permMode = ref<'readonly' | 'ask' | 'full'>('ask')
@@ -226,30 +518,6 @@ async function stopTurn() {
   }
 }
 
-/** 重开会话时，把最近一个 turn 落库的工具过程还原成卡片（只读态，可展开看结果全文）。
- *  更早 turn 的工具行不还原；各 turn 的中间叙述由消息列表里的折叠块呈现（0.9.0）。 */
-function restoreToolCards(msgs: ChatMessage[]) {
-  const lastTurn = msgs.length ? msgs[msgs.length - 1].turn_id : null
-  if (!lastTurn) return
-  for (const m of msgs) {
-    if (m.role !== 'tool' || m.turn_id !== lastTurn) continue
-    const cancelled = m.tool_status === 'cancelled'
-    const status = m.tool_status === 'ok' ? 'ok' : m.tool_status === 'denied' || cancelled ? 'denied' : 'error'
-    pushCard({
-      callId: m.tool_call_id ?? `restored_${m.id}`,
-      name: m.tool_name ?? 'tool',
-      args: '',
-      // 落库消息不带等级，未知时显示中性灰点——不该把历史里执行过的写/危险操作
-      // 一律伪装成绿色只读级（0.9.0 审查优化）
-      level: '',
-      status,
-      turnId: m.turn_id ?? '',
-      summary: status === 'ok' ? '已执行（历史回合）' : cancelled ? '已中断（历史回合）' : status === 'denied' ? '已拒绝（历史回合）' : '执行失败（历史回合）',
-      detail: m.content,
-    })
-  }
-}
-
 /** 还原仍在等待确认的审批（0.9.0）：挂起审批不落库，面板重开/切回会话后原先
  *  只剩「停止」自救；现在向后端查询该会话的挂起审批，恢复可操作的 awaiting 卡片。
  *  若回合仍在跑，同时恢复 sending/activeTurnId，让流式与停止键接得上。 */
@@ -277,6 +545,7 @@ async function restorePendingApprovals(sessionId: number) {
   if (pending.length) {
     if (!turnStates.value[sessionId]) beginTurn(sessionId)
     if (!turnStates.value[sessionId]?.turnId) setTurnId(sessionId, pending[0].turnId)
+    liveTurnId.value = pending[0].turnId
   }
 }
 
@@ -402,15 +671,32 @@ function modelGroup(m: ChatModelConfig): string {
 async function loadSessions() {
   if (!isTauri()) return
   sessions.value = await tauriApi.listChatSessions()
-  if (!activeSessionId.value && sessions.value.length > 0) {
-    await openSession(sessions.value[0].id)
+  // 当前会话已不属于当前工作区（切了工作区 / 独立窗 refresh）：清掉，只从当前工作区里选
+  const cur = sessions.value.find((s) => s.id === activeSessionId.value)
+  if (cur && cur.workspace_id !== activeWorkspaceId.value) activeSessionId.value = null
+  if (!activeSessionId.value) {
+    const first = visibleSessions.value[0]
+    if (first) await openSession(first.id)
   }
 }
 
 async function openSession(id: number) {
   activeSessionId.value = id
   streamingContent.value = ''
+  streamingReasoning.value = ''
+  reasoningView.value = ''
   streamError.value = ''
+  // 待发附件 / 任务清单属于旧会话：切换即清，避免附件发到别的会话、任务串台
+  pendingAttachments.value = []
+  turnTasks.value = []
+  // 切回仍在运行的会话：恢复其 live 回合（状态行才能显示「执行中」）
+  liveTurnId.value = turnStates.value[id]?.turnId ?? ''
+  turnMeta.value = {}
+  turnOpen.value = {}
+  stepOpen.value = {}
+  cardDetailOpen.value = {}
+  filesOpen.value = {}
+  compactNote.value = null
   // 切换会话时清掉上一会话的渲染缓存，避免缓存随会话数量无限累积
   mdCache.clear()
   if (!isTauri()) return
@@ -423,13 +709,14 @@ async function openSession(id: number) {
   // 会话（commitSessionModel 按当前 activeSessionId 落库）
   if (activeSessionId.value !== id) return
   messages.value = msgs
-  // 新会话的时间线从库里重建（历史卡片 + 挂起审批），不带上一会话的实时状态。
+  // 新会话的时间线只挂挂起审批（历史回合的工具过程由分组 computed 从落库消息还原）。
   // activeTurnId 不清：切走的会话若回合仍在跑，回来后停止键要接得上
   turnFlow.value = []
-  restoreToolCards(msgs)
   await restorePendingApprovals(id)
   if (s) {
     selectedModel.value = sessionModelValue(s.model_name)
+    // 压缩过的会话：还原「更早的对话已压缩」分隔卡片（可展开看摘要）
+    if (s.compacted_summary) compactNote.value = { summary: s.compacted_summary, turns: 0, open: false }
     // 同步本地会话条目（标题 / token 等可能已变化）
     const i = sessions.value.findIndex((x) => x.id === id)
     if (i >= 0) sessions.value = sessions.value.map((x) => (x.id === id ? s : x))
@@ -455,7 +742,11 @@ async function commitSessionModel() {
 
 async function createSession() {
   if (!isTauri()) return
-  const s = await tauriApi.createChatSession({ modelName: selectedModel.value || undefined })
+  // 新会话归当前工作区（ADR 0018：创建时固定归属）
+  const s = await tauriApi.createChatSession({
+    modelName: selectedModel.value || undefined,
+    workspaceId: activeWorkspaceId.value ?? undefined,
+  })
   sessions.value.unshift(s)
   await openSession(s.id)
 }
@@ -469,8 +760,13 @@ async function deleteSession(id: number) {
   if (activeSessionId.value === id) {
     activeSessionId.value = null
     messages.value = []
+    pendingAttachments.value = []
+    turnTasks.value = []
     streamingContent.value = ''
-    if (sessions.value.length > 0) await openSession(sessions.value[0].id)
+    streamingReasoning.value = ''
+    reasoningView.value = ''
+    const first = visibleSessions.value[0]
+    if (first) await openSession(first.id)
   }
 }
 
@@ -527,6 +823,10 @@ function onWindowClick(e: MouseEvent) {
 }
 
 function onWindowKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && fullView.value) {
+    fullView.value = null
+    return
+  }
   if (e.key === 'Escape' && menuOpen.value) menuOpen.value = false
 }
 
@@ -610,7 +910,9 @@ function openModelSettings() {
 
 // ---- 发送 ----
 async function send() {
-  const content = input.value.trim()
+  // 只有附件没有文字也允许发送（正文给一句占位）；文字与附件都没有才拦
+  const attachments = pendingAttachments.value.slice()
+  const content = input.value.trim() || (attachments.length ? '请查看附件' : '')
   if (!content || sending.value || !activeSessionId.value || !isTauri()) return
   if (!hasModels.value) {
     showToast('请先配置大模型（设置 → AI 助手）', {
@@ -637,17 +939,27 @@ async function send() {
     session_id: turnSessionId,
     role: 'user',
     content,
+    attachments: attachments.length ? JSON.stringify(attachments) : undefined,
     created_at: new Date().toISOString(),
   }
   messages.value.push(userMsg)
   input.value = ''
+  pendingAttachments.value = []
   beginTurn(turnSessionId)
+  // 上一次的实时回合状态到此为止：liveTurnId 由 TurnStart 重新标记
+  liveTurnId.value = ''
   streamingContent.value = ''
+  streamingReasoning.value = ''
+  reasoningView.value = ''
   streamError.value = ''
-  // 新回合：清上一回合的时间线（中间过程块 + 工具卡片）
+  // 新回合：清上一回合的时间线（中间过程块 + 工具卡片）；压缩分隔卡保留——它属于上一回合的折叠区，
+  // 由 compactAnchor 按会话的 compacted_before_msg_id 挂回去，本回合若再压缩则由 compacted 事件覆盖
   turnFlow.value = []
+  turnTasks.value = []
   // 用户主动发送：强制定位到最新消息，后续流式输出保持跟随
   scrollToBottom(true)
+  // 点「发送」按钮发出的回合焦点会落在按钮上，拉回输入框（Enter 发送时本来就在，多余但无害）
+  focusInput()
 
   // 本回合的 turn_id：TurnStart/工具事件首次到达时补上；停止后用它过滤迟到增量
   let thisTurnId = ''
@@ -658,17 +970,44 @@ async function send() {
       const stopped = !!thisTurnId && stoppedTurns.has(thisTurnId)
       if (e.type === 'chunk') {
         if (cross || stopped) return
+        // 首个正文增量到达 = 这一轮「想完了」：把思维链收成块，正文开始流式
+        if (!streamingContent.value && streamingReasoning.value) flushReasoningToStep()
         streamingContent.value += e.content
+        scheduleStreamRender()
+        scrollToBottom()
+      } else if (e.type === 'reasoning') {
+        if (cross || stopped) return
+        streamingReasoning.value += e.content
         scheduleStreamRender()
         scrollToBottom()
       } else if (e.type === 'turnStart') {
         // 回合开工即拿到 turn_id：停止键立刻亮出（不等首个工具事件）
         thisTurnId = e.turnId
+        // 回填刚发出的 user 消息的 turn_id（前端构造时还没有）：分组靠它把本回合认成 live、查到收尾状态。
+        // 用户已切走时 messages 是别的会话、find 不到，自然不回填
+        const um = messages.value.find((m) => m.id === userMsg.id)
+        if (!cross) {
+          liveTurnId.value = e.turnId
+          if (um && !um.turn_id) um.turn_id = e.turnId
+        }
         setTurnId(turnSessionId, e.turnId)
+      } else if (e.type === 'compacted') {
+        // 长会话压缩发生在开工时：时间线顶部标出记忆边界，用户知道 AI 从哪一轮开始「只记得摘要」
+        thisTurnId = e.turnId
+        setTurnId(turnSessionId, e.turnId)
+        if (cross || stopped) return
+        liveTurnId.value = e.turnId
+        pushDivider({ summary: e.summary, turns: e.turns, turnId: e.turnId })
+        scrollToBottom()
+      } else if (e.type === 'tasks') {
+        if (cross || stopped) return
+        turnTasks.value = e.tasks
+        scrollToBottom()
       } else if (e.type === 'toolCall') {
         thisTurnId = e.turnId
         setTurnId(turnSessionId, e.turnId)
         if (cross || stopped) return
+        liveTurnId.value = e.turnId
         // 回合边界：把上一段叙述收进可折叠的中间过程块（0.9.0 起保留）
         flushStreamToStep()
         pushCard({
@@ -695,6 +1034,7 @@ async function send() {
         thisTurnId = e.turnId
         setTurnId(turnSessionId, e.turnId)
         if (cross || stopped) return
+        liveTurnId.value = e.turnId
         flushStreamToStep()
         pushCard({
           callId: e.callId,
@@ -712,11 +1052,17 @@ async function send() {
         endTurn(turnSessionId)
         refreshCredits()
         if (!cross) {
+          liveTurnId.value = e.turnId
           cancelStreamRender()
           streamHtml.value = ''
-          // 中间过程留在时间线（折叠态）；最终回复按库里的权威消息追加
-          messages.value = [...messages.value, e.message]
+          // 中间过程与最终回复都以库里的权威消息为准：重载后本回合的 tool 消息一并带回，
+          // 下一回合开始 liveTurnId 切换、本回合转为历史时过程与产物才不会消失
+          void reloadTurnMessages(turnSessionId, e.message)
+          // 流末尾补推的思维链尾巴先收进块（后端攒批的最后一段在流结束时才到）
+          flushReasoningToStep()
           streamingContent.value = ''
+          // 状态行数据源：后端计时（含压缩耗时）+ 按文件聚合的产物；过程回到默认折叠态
+          settleTurn(e.turnId, 'done', e.elapsedMs, e.fileChanges)
         }
         const idx = sessions.value.findIndex((x) => x.id === e.session.id)
         if (idx >= 0) {
@@ -727,6 +1073,8 @@ async function send() {
           sessions.value.unshift(e.session)
         }
         if (!cross) scrollToBottom(true)
+        // 回合结束：焦点回输入框，接着问下一句不用再点一下
+        if (!cross) focusInput()
         stoppedTurns.delete(thisTurnId)
       } else if (e.type === 'done') {
         endTurn(turnSessionId)
@@ -736,7 +1084,10 @@ async function send() {
           // 用后端落库的权威消息替换占位回复
           const i = messages.value.findIndex((m) => m.id === userMsg.id)
           messages.value = [...messages.value.slice(0, i + 1), e.message]
+          flushReasoningToStep()
           streamingContent.value = ''
+          if (e.message.turn_id) liveTurnId.value = e.message.turn_id
+          settleTurn(e.message.turn_id ?? liveTurnId.value, 'done', Date.now() - Date.parse(userMsg.created_at))
         }
         // 后端返回的会话含自动生成的标题与累计 token，直接替换本地条目
         const idx = sessions.value.findIndex((x) => x.id === e.session.id)
@@ -748,11 +1099,15 @@ async function send() {
           sessions.value.unshift(e.session)
         }
         if (!cross) scrollToBottom(true)
+        if (!cross) focusInput()
         stoppedTurns.delete(thisTurnId)
       } else if (e.type === 'error') {
         const wasStopped = stopped || (!!thisTurnId && stoppedTurns.has(thisTurnId))
         endTurn(turnSessionId)
         if (!cross) {
+          // 思维链（含流末补推的尾巴）先进过程区；已流出的正文由下面的分支决定去向
+          flushReasoningToStep()
+          settleTurn(thisTurnId || liveTurnId.value, wasStopped ? 'stopped' : 'error', Date.now() - Date.parse(userMsg.created_at), e.fileChanges)
           cancelStreamRender()
           if (wasStopped) {
             // 用户主动停止：不渲染「出错了」，把已流出的正文保留成一条本地消息
@@ -780,14 +1135,19 @@ async function send() {
             streamHtml.value = renderMd(streamingContent.value)
           }
           scrollToBottom(true)
+          focusInput()
         }
         stoppedTurns.delete(thisTurnId)
       }
-    })
+    }, attachments)
   } catch (err) {
     endTurn(turnSessionId)
     cancelStreamRender()
     streamError.value = String(err)
+    if (liveTurnId.value) settleTurn(liveTurnId.value, 'error', Date.now() - Date.parse(userMsg.created_at))
+    // 发送失败（如模型未开图片支持）：附件退回待发区，用户改模型或删附件后重发
+    if (attachments.length && !pendingAttachments.value.length) pendingAttachments.value = attachments
+    focusInput()
   }
 }
 
@@ -991,10 +1351,142 @@ async function copyMessage(m: ChatMessage) {
   }, 1200)
 }
 
-// 历史中间过程块的展开状态（按消息 id，默认折叠）
-const stepOpen = ref<Record<number, boolean>>({})
-function toggleStep(id: number) {
-  stepOpen.value[id] = !stepOpen.value[id]
+// ---- 回合展示（对齐 DSH）：分组 + 状态行 + 可折叠过程 + 产物卡片；分组口径在 utils/chatTurns.ts ----
+/** 实时回合收尾：写入状态行数据（状态 / 用时 / 产物），过程回到默认折叠态 */
+function settleTurn(turnId: string, status: TurnMeta['status'], elapsedMs: number, fileChanges: FileChange[] = []) {
+  if (!turnId) return
+  const prev = turnMeta.value[turnId]
+  turnMeta.value = {
+    ...turnMeta.value,
+    [turnId]: { status, elapsedMs, fileChanges: fileChanges.length ? fileChanges : (prev?.fileChanges ?? []) },
+  }
+  delete turnOpen.value[turnId]
+}
+
+/** 过程项（叙述块 / 工具卡片）的统一形态：live 回合取 turnFlow 实时对象，历史回合从落库消息还原 */
+type ProcessItem =
+  | { kind: 'text'; key: string; html: string }
+  | { kind: 'reasoning'; key: string; text: string }
+  | ({ kind: 'card'; key: string } & ToolCard)
+
+// 分组结构不依赖每秒 tick：只在消息 / 回合状态变化时重算（历史分支的 meta 解析与聚合不再每秒重跑）
+const turnGroups = computed<TurnGroup[]>(() => {
+  const now = Date.now()
+  const groups = groupTurns(messages.value, liveTurnId.value, turnMeta.value, now)
+  for (const g of groups) {
+    // live 回合的过程在 turnFlow / turnTasks 里，分组函数看不到
+    if (g.isLive && (turnFlow.value.length > 0 || turnTasks.value.length > 0)) g.hasProcess = true
+  }
+  // 刚发送、TurnStart 还没到（liveTurnId 为空）：最后一组先按 live 渲染，流式占位才有地方挂
+  const last = groups[groups.length - 1]
+  if (!liveTurnId.value && sending.value && last) {
+    last.isLive = true
+    last.status = 'running'
+    const startedAt = last.user ? parseTimestamp(last.user.created_at) : 0
+    last.elapsedMs = startedAt ? Math.max(0, now - startedAt) : 0
+    last.finishedAt = 0
+  }
+  return groups
+})
+
+/** 渲染用：进行中回合的「已用时」每秒走字（只复制 running 组，不重跑分组 / JSON.parse） */
+const displayTurnGroups = computed<TurnGroup[]>(() => {
+  const now = nowTick.value
+  return turnGroups.value.map((g) => {
+    if (g.status !== 'running' || !g.user) return g
+    const tid = g.turnId ?? liveTurnId.value
+    if (tid && turnMeta.value[tid]) return g
+    const startedAt = parseTimestamp(g.user.created_at)
+    if (!startedAt) return g
+    return { ...g, elapsedMs: Math.max(0, now - startedAt) }
+  })
+})
+
+/** 压缩分隔卡归属的回合（重开会话 / 下一回合起）：压缩发生在某回合开工时，挂在「已覆盖边界之后
+ *  第一条消息」所在的回合的过程区顶部；live 回合直接挂（见 holdsCompact）。找不到返回空串 */
+const compactAnchor = computed(() => {
+  if (!compactNote.value || liveTurnId.value) return ''
+  const boundary = activeSession.value?.compacted_before_msg_id ?? 0
+  const first = messages.value.find((m) => m.id > boundary)
+  if (!first) return ''
+  const key = first.turn_id || `msg_${first.id}`
+  return turnGroups.value.some((g) => g.key === key) ? key : ''
+})
+/** 该回合的过程区是否承载压缩分隔卡（承载的回合即使没有工具过程也显示状态行与折叠区） */
+function holdsCompact(g: TurnGroup): boolean {
+  if (!compactNote.value) return false
+  // 压缩发生的那一回合：按 turnId 精确归属，避免下一回合 TurnStart 后分隔卡漂走
+  if (compactNote.value.turnId) return g.turnId === compactNote.value.turnId
+  // 重开会话还原的摘要没有 turnId：挂在压缩边界之后第一条消息所在回合
+  return g.isLive || g.key === compactAnchor.value
+}
+
+const processCache = new WeakMap<TurnGroup, ProcessItem[]>()
+function processItems(g: TurnGroup): ProcessItem[] {
+  if (g.isLive) return turnFlow.value
+  const hit = processCache.get(g)
+  if (hit) return hit
+  // 历史回合：叙述块与工具卡片按消息顺序混排（assistant(tool_calls) → tool×N → …）
+  const cards = restoreCards(g.tools)
+  const items: { id: number; item: ProcessItem }[] = []
+  for (const m of g.steps) {
+    // 一轮助手消息 = [思维链] + [叙述]：思维链排在该轮叙述与工具卡片之前
+    if (m.reasoning?.trim()) items.push({ id: m.id, item: { kind: 'reasoning', key: `reasoning_${m.id}`, text: m.reasoning } })
+    items.push({ id: m.id, item: { kind: 'text', key: `step_${m.id}`, html: mdHtml(m) } })
+  }
+  g.tools.forEach((m, i) => {
+    const c = cards[i]
+    // 落库消息不带等级：中性灰点，不把历史里执行过的写/危险操作伪装成绿色只读级（0.9.0 审查口径）
+    items.push({
+      id: m.id,
+      item: { kind: 'card', key: `card_${c.callId}`, callId: c.callId, name: c.name, args: '', level: '', status: c.status, turnId: g.turnId ?? '', summary: c.summary, detail: c.detail },
+    })
+  })
+  const res = items.sort((a, b) => a.id - b.id).map((x) => x.item)
+  processCache.set(g, res)
+  return res
+}
+
+/** 执行过程展开态：进行中默认展开（看得见进度），结束默认折叠成一行状态；用户点过的以点过的为准 */
+function isTurnOpen(g: TurnGroup): boolean {
+  return turnOpen.value[g.key] ?? g.status === 'running'
+}
+function toggleTurn(g: TurnGroup) {
+  turnOpen.value[g.key] = !isTurnOpen(g)
+}
+function isCardOpen(callId: string): boolean {
+  return !!cardDetailOpen.value[callId]
+}
+/** 中间叙述块展开态：回合进行中默认展开（看得到它边想边做），结束后随过程区一起折叠；用户点过的以点过的为准 */
+function isStepOpen(g: TurnGroup, key: string): boolean {
+  return stepOpen.value[key] ?? g.status === 'running'
+}
+function toggleCard(callId: string) {
+  cardDetailOpen.value[callId] = !cardDetailOpen.value[callId]
+}
+/** live 回合有执行中 / 待确认的工具时，不显示「思考中」占位（卡片自带状态） */
+const hasActiveCards = computed(() =>
+  turnFlow.value.some((i) => i.kind === 'card' && (i.status === 'running' || i.status === 'awaiting')),
+)
+function visibleFiles(g: TurnGroup): FileChange[] {
+  return filesOpen.value[g.key] ? g.fileChanges : g.fileChanges.slice(0, FILE_PREVIEW)
+}
+/** 产物卡片图标的组件映射（按改动类型） */
+const FILE_ICONS: Record<FileChange['kind'], typeof FilePlus> = {
+  created: FilePlus,
+  modified: FilePen,
+  deleted: FileX,
+  moved: FileOutput,
+}
+/** 产物卡片点击：用系统默认程序打开（后端限定在工作区内）；已删除的文件不再存在，错误如实提示 */
+async function openChangedFile(fc: FileChange) {
+  const ws = activeSession.value?.workspace_id
+  if (ws == null || !isTauri()) return
+  try {
+    await tauriApi.openWorkspaceFile(ws, fc.abs)
+  } catch (err) {
+    showToast(String(err))
+  }
 }
 
 // ---- 流式渲染节流 ----
@@ -1009,6 +1501,7 @@ function scheduleStreamRender() {
     renderTimer = undefined
     lastRenderAt = performance.now()
     streamHtml.value = renderMd(streamingContent.value)
+    reasoningView.value = streamingReasoning.value
   }, delay)
 }
 // 结束/出错时清掉挂起的节流定时器，避免卸载后写入
@@ -1114,6 +1607,7 @@ function onResizeUp() {
   if (isTauri() && !isWindow.value) void tauriApi.setChatPanel(panelWidth.value, panelHeight.value, true)
 }
 
+let panelUnmounted = false
 onMounted(async () => {
   window.addEventListener('click', onWindowClick)
   window.addEventListener('keydown', onWindowKeydown)
@@ -1125,23 +1619,43 @@ onMounted(async () => {
     panelHeight.value = h
     emit('resized', w, h)
   }
+  // 工作区先于会话：visibleSessions 依赖当前工作区，首开默认会话才不会挑到别的工作区
+  await loadWorkspaces()
   await Promise.all([loadSessions(), loadModels()])
   // 模型配置落盘后刷新，两个触发源（约定 33）：① 平台模型清单后台对账（服务端加减模型）；
   // ② 设置页保存供应商 / 切换平台额度开关（`save_chat_models`，2026-12-15 修「增删改供应商后
   // 下拉仍是历史数据」——此前只有 ① 广播，本组件的 models 是私有快照、不读 store）。
   // 已打开的对话面板不必重开就能拿到新清单，loadModels 会顺带归一当前选中值
   // （被删的模型回落默认项并写回会话）
-  unlistenModelsChanged = await listen('chat-models-changed', () => {
+  const unModels = await listen('chat-models-changed', () => {
     void loadModels()
   })
+  if (panelUnmounted) unModels()
+  else unlistenModelsChanged = unModels
+  // 文件拖到输入区（Tauri 原生拖放拦截了 HTML5 drop）：按落点是否在输入区矩形内判定（物理像素 → 逻辑）
+  const unDrag = await listen<{ paths: string[]; position: { x: number; y: number } }>('tauri://drag-drop', (e) => {
+    const el = inputWrapEl.value
+    const paths = e.payload.paths ?? []
+    if (!el || !paths.length) return
+    const r = el.getBoundingClientRect()
+    const s = window.devicePixelRatio || 1
+    const x = e.payload.position.x / s
+    const y = e.payload.position.y / s
+    if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) void addAttachmentPaths(paths)
+  })
+  if (panelUnmounted) unDrag()
+  else unlistenDragDrop = unDrag
   if (isWindow.value) focusInput()
 })
 
 onBeforeUnmount(() => {
+  panelUnmounted = true
   cancelStreamRender()
+  stopTicker()
   if (copiedTimer) clearTimeout(copiedTimer)
   if (clippedTimer) clearTimeout(clippedTimer)
   unlistenModelsChanged?.()
+  unlistenDragDrop?.()
   window.removeEventListener('click', onWindowClick)
   window.removeEventListener('keydown', onWindowKeydown)
   window.removeEventListener('resize', onWindowResize)
@@ -1155,7 +1669,9 @@ function autosize() {
   el.style.height = Math.min(el.scrollHeight, 132) + 'px'
 }
 
-/** 聚焦输入框（独立窗口每次唤起时调用，省一次点击） */
+/** 聚焦输入框：独立窗口每次唤起、每次发送、每个回合结束（含出错/停止）都调一次，
+ *  用户接着问下一句不用再点一下。回复期间输入框不再 disabled（2026-12-30），所以发送中也能聚焦、
+  *  能提前编辑下一句——Enter 在发送中由 send() 的 sending 守卫拦下，不会重复发送 */
 function focusInput() {
   void nextTick(() => inputEl.value?.focus())
 }
@@ -1174,6 +1690,8 @@ defineExpose({
    * 隐藏期间 unload() 卸过消息的话，这里把当前会话的消息拉回来 */
   refresh: () => {
     void (async () => {
+      // 主窗可能新建了工作区 / 切了当前工作区（localStorage 共享），唤起时一并重拉
+      await loadWorkspaces()
       await Promise.all([loadSessions(), loadModels()])
       if (activeSessionId.value) await openSession(activeSessionId.value)
     })()
@@ -1185,13 +1703,29 @@ defineExpose({
   unload: () => {
     if (sending.value) return
     messages.value = []
+    liveTurnId.value = ''
+    turnMeta.value = {}
+    compactNote.value = null
     streamingContent.value = ''
+    streamingReasoning.value = ''
+    reasoningView.value = ''
     streamHtml.value = ''
     streamError.value = ''
     turnFlow.value = []
     mdCache.clear()
   },
   focusInput,
+  // ---- 工作区（ADR 0018）：侧栏左栏的选择器与列表经此驱动 ----
+  workspaces,
+  activeWorkspaceId,
+  visibleSessions,
+  switchWorkspace,
+  createWorkspace,
+  renameWorkspace,
+  deleteWorkspace,
+  relocateWorkspace,
+  openWorkspaceDir,
+  rebuildDefaultWorkspaceDir,
   // ---- 侧栏「AI 助手」视图（mode=view）左栏会话列表的驱动接口 ----
   sessions,
   activeSessionId,
@@ -1207,7 +1741,20 @@ defineExpose({
     <div v-if="!isWindow && !isView" class="resize-h" @mousedown="onResizeDown"></div>
 
     <div class="cp-header">
-      <div class="cp-title" :title="currentTitle">{{ currentTitle }}</div>
+      <!-- 工作区切换器（ADR 0018）：抽屉 / 独立窗形态放头部；侧栏视图形态在左栏顶部另有一个 -->
+      <WorkspaceSwitcher
+        v-if="!isView"
+        :workspaces="workspaces"
+        :model-value="activeWorkspaceId"
+        @update:model-value="switchWorkspace"
+        @create="createWorkspace"
+        @open-dir="openWorkspaceDir"
+        @rename="renameWorkspace"
+        @relocate="relocateWorkspace"
+        @delete="deleteWorkspace"
+        @rebuild-default="rebuildDefaultWorkspaceDir"
+      />
+      <div class="cp-title" :title="currentWorkspace ? `${currentTitle}\n工作区：${currentWorkspace.path}` : currentTitle">{{ currentTitle }}</div>
       <!-- 平台剩余积分（#t47）：只在用平台入口时显示；点按去账号页兑换。
            每回合结束 refreshCredits 随结算刷新，本地不做推算 -->
       <button
@@ -1257,7 +1804,7 @@ defineExpose({
 
     <div class="cp-body-wrap">
       <div class="cp-body" ref="bodyEl" @scroll="onBodyScroll" @click="onBodyClick">
-        <div v-if="sessions.length === 0" class="cp-empty">
+        <div v-if="visibleSessions.length === 0" class="cp-empty">
           <MessageSquare :size="26" :stroke-width="1.5" />
           <template v-if="hasModels">
             <p>还没有对话</p>
@@ -1271,96 +1818,255 @@ defineExpose({
         </div>
 
         <template v-else>
-          <template v-for="m in messages" :key="m.id">
-            <!-- 中间过程（0.9.0）：带 tool_calls 的 assistant 叙述保留为折叠块，点按展开 -->
-            <div v-if="m.role === 'assistant' && m.tool_calls && m.content" class="msg ai">
-              <div class="ava">X</div>
-              <div class="step-block" :class="{ open: !!stepOpen[m.id] }" @click="toggleStep(m.id)">
-                <div class="step-head">
-                  <ChevronDown :size="12" class="step-chev" />
-                  <span class="step-label">中间过程</span>
-                </div>
-                <div v-if="stepOpen[m.id]" class="bubble md step-body" v-html="mdHtml(m)"></div>
-              </div>
-            </div>
-            <!-- tool 结果行已由卡片时间线呈现，不重复渲染 -->
-            <div v-else-if="m.role !== 'tool' && !m.tool_calls" class="msg" :class="m.role === 'user' ? 'user' : 'ai'">
-              <div class="ava">{{ m.role === 'user' ? '你' : 'X' }}</div>
+          <!-- 按回合渲染（对齐 DSH）：用户消息 → 状态行 → 可折叠执行过程 → 产物卡片 → 最终回复 -->
+          <template v-for="g in displayTurnGroups" :key="g.key">
+            <div v-if="g.user" class="msg user">
+              <div class="ava">你</div>
               <div class="bubble-col">
-                <div v-if="m.role === 'assistant'" class="bubble md" v-html="mdHtml(m)"></div>
-                <div v-else class="bubble">{{ m.content }}</div>
+                <div class="bubble">
+                  <div v-if="attsOf(g.user).length" class="bubble-atts">
+                    <template v-for="(a, ai) in attsOf(g.user)" :key="ai">
+                      <img
+                        v-if="a.kind === 'image'"
+                        class="bubble-att-img"
+                        :src="convertFileSrc(a.path)"
+                        :alt="a.name"
+                        :title="`${a.name}（点击查看）`"
+                        draggable="false"
+                        @click="fullView = { title: a.name, text: '', image: convertFileSrc(a.path) }"
+                      />
+                      <span v-else class="bubble-att-file" :title="a.path">
+                        <FileText :size="12" aria-hidden="true" /> {{ a.name }} <i>{{ fmtSize(a.size) }}</i>
+                      </span>
+                    </template>
+                  </div>
+                  <span v-if="g.user.content && g.user.content !== '请查看附件'">{{ g.user.content }}</span>
+                </div>
                 <div class="msg-actions">
                   <button
                     class="msg-copy"
-                    :class="{ copied: clippedMsgId === m.id }"
+                    :class="{ copied: clippedMsgId === g.user.id }"
                     type="button"
-                    :title="clippedMsgId === m.id ? '已收录到剪藏' : '收录为剪藏文档'"
-                    :aria-label="clippedMsgId === m.id ? '已收录到剪藏' : '把这条消息收录为剪藏文档'"
-                    :disabled="clipSavingId === m.id"
-                    @click="saveMessageClip(m)"
+                    :title="clippedMsgId === g.user.id ? '已收录到剪藏' : '收录为剪藏文档'"
+                    :aria-label="clippedMsgId === g.user.id ? '已收录到剪藏' : '把这条消息收录为剪藏文档'"
+                    :disabled="clipSavingId === g.user.id"
+                    @click="saveMessageClip(g.user)"
                   >
-                    <Check v-if="clippedMsgId === m.id" :size="12" :stroke-width="2.6" />
+                    <Check v-if="clippedMsgId === g.user.id" :size="12" :stroke-width="2.6" />
                     <BookmarkPlus v-else :size="12" :stroke-width="2" />
                   </button>
                   <button
                     class="msg-copy"
-                    :class="{ copied: copiedMsgId === m.id }"
+                    :class="{ copied: copiedMsgId === g.user.id }"
                     type="button"
-                    :title="copiedMsgId === m.id ? '已复制' : '复制内容'"
-                    :aria-label="copiedMsgId === m.id ? '已复制' : '复制这条消息内容'"
-                    @click="copyMessage(m)"
+                    :title="copiedMsgId === g.user.id ? '已复制' : '复制内容'"
+                    :aria-label="copiedMsgId === g.user.id ? '已复制' : '复制这条消息内容'"
+                    @click="copyMessage(g.user)"
                   >
-                    <Check v-if="copiedMsgId === m.id" :size="12" :stroke-width="2.6" />
+                    <Check v-if="copiedMsgId === g.user.id" :size="12" :stroke-width="2.6" />
                     <Copy v-else :size="12" :stroke-width="2" />
                   </button>
                 </div>
               </div>
             </div>
-          </template>
 
-          <!-- 本回合时间线：中间过程块（折叠）与工具卡片按发生顺序混排 + 内联审批 -->
-          <div v-if="turnFlow.length" class="msg ai">
-            <div class="ava">X</div>
-            <div class="tool-timeline">
-              <template v-for="item in turnFlow" :key="item.key">
-                <div v-if="item.kind === 'text'" class="step-block" :class="{ open: item.open }" @click="item.open = !item.open">
+            <!-- AI 侧：状态行 / 过程 / 产物 / 回复共用一列（一个头像）；没有过程也没有回复的空组不渲染 -->
+            <div v-if="g.hasProcess || g.reply || (g.isLive && sending)" class="msg ai turn-group" :class="g.status">
+              <div class="ava">X</div>
+              <div class="turn-col">
+                <!-- 状态行：点按展开 / 收起该回合的全部执行过程 -->
+                <button
+                  v-if="g.hasProcess || holdsCompact(g)"
+                  class="turn-status"
+                  type="button"
+                  :aria-expanded="isTurnOpen(g)"
+                  @click="toggleTurn(g)"
+                >
+                  <ChevronDown :size="12" class="step-chev" :class="{ open: isTurnOpen(g) }" />
+                  <span class="ts-text">{{ turnStatusText(g) }}</span>
+                  <span v-if="g.status === 'running'" class="ts-pulse"></span>
+                </button>
+
+                <!-- 执行过程：压缩分隔（若有）+ 任务进度 + 叙述块 + 工具卡片按发生顺序 -->
+                <div v-if="(g.hasProcess || holdsCompact(g)) && isTurnOpen(g)" class="turn-process">
+                  <!-- 压缩分隔：压缩发生在回合开工时，属于这一回合的过程，随状态行折叠 -->
+                  <div v-if="holdsCompact(g)" class="compact-divider" :class="{ open: compactNote!.open }">
+                    <button class="cd-head" type="button" :aria-expanded="compactNote!.open" @click="compactNote!.open = !compactNote!.open">
+                      <ChevronDown :size="12" class="step-chev" />
+                      <span class="cd-label">{{ compactNote!.turns > 0 ? `已压缩更早的 ${compactNote!.turns} 轮对话` : '更早的对话已压缩' }}</span>
+                      <span class="cd-hint">{{ compactNote!.open ? '收起摘要' : '查看摘要' }}</span>
+                    </button>
+                    <pre v-if="compactNote!.open" class="cd-body">{{ compactNote!.summary }}</pre>
+                  </div>
+                  <div v-if="g.isLive && turnTasks.length" class="task-block" aria-label="任务进度">
+                    <div
+                      v-for="t in turnTasks"
+                      :key="t.id"
+                      class="task-item"
+                      :class="[t.status, { sub: t.parentId != null }]"
+                    >
+                      <CircleCheck v-if="t.status === 'done'" :size="12" class="task-ico done" aria-hidden="true" />
+                      <CircleDot v-else-if="t.status === 'in_progress'" :size="12" class="task-ico active" aria-hidden="true" />
+                      <Circle v-else :size="12" class="task-ico" aria-hidden="true" />
+                      <span class="task-title">{{ t.title }}</span>
+                    </div>
+                  </div>
+                  <template v-for="item in processItems(g)" :key="item.key">
+                    <!-- 思维链（推理模型）：一轮模型调用的 reasoning，进行中展开、结束后折叠 -->
+                    <div
+                      v-if="item.kind === 'reasoning'"
+                      class="reasoning-block"
+                      :class="{ open: isStepOpen(g, item.key) }"
+                      @click="stepOpen[item.key] = !isStepOpen(g, item.key)"
+                    >
+                      <div class="step-head">
+                        <ChevronDown :size="12" class="step-chev" />
+                        <span class="step-label">思考过程</span>
+                      </div>
+                      <div v-if="isStepOpen(g, item.key)" class="reasoning-body">{{ item.text }}</div>
+                    </div>
+                    <div
+                      v-else-if="item.kind === 'text'"
+                      class="step-block"
+                      :class="{ open: isStepOpen(g, item.key) }"
+                      @click="stepOpen[item.key] = !isStepOpen(g, item.key)"
+                    >
+                      <div class="step-head">
+                        <ChevronDown :size="12" class="step-chev" />
+                        <span class="step-label">中间过程</span>
+                      </div>
+                      <div v-if="isStepOpen(g, item.key)" class="bubble md step-body" v-html="item.html"></div>
+                    </div>
+                    <div v-else class="tool-card" :class="[levelClass(item.level), item.status]">
+                      <div class="tc-head" @click="toggleCard(item.callId)">
+                        <span class="tc-dot"></span>
+                        <span class="tc-name">{{ item.name }}</span>
+                        <span class="tc-status" :class="item.status">{{ statusText(item.status) }}</span>
+                      </div>
+                      <div v-if="item.summary" class="tc-summary">{{ item.summary }}</div>
+                      <!-- awaiting 态还没有结果：展开时展示参数 JSON——审批前先看清楚将执行什么 -->
+                      <div v-if="isCardOpen(item.callId) && (item.detail || item.args)" class="tc-detail">
+                        {{ item.detail || prettyArgs(item.args) }}
+                      </div>
+                      <button
+                        v-if="isCardOpen(item.callId) && item.detail.length > 1500"
+                        class="tc-more"
+                        type="button"
+                        @click.stop="fullView = { title: `${item.name} · 输出`, text: item.detail }"
+                      >
+                        查看全文
+                      </button>
+                      <div v-if="item.status === 'awaiting'" class="tc-actions">
+                        <button class="tc-btn ok" @click.stop="respondApproval(item, 'once')">允许</button>
+                        <button class="tc-btn always" @click.stop="respondApproval(item, 'always')">本会话允许</button>
+                        <button class="tc-btn no" @click.stop="respondApproval(item, 'deny')">拒绝</button>
+                      </div>
+                    </div>
+                  </template>
+                </div>
+
+                <!-- 流式输出 / 实时思维链 / 思考中 / 停止中（只属于 live 回合；有工具在跑时不显示「思考中」，卡片自带状态） -->
+                <template v-if="g.isLive && sending">
+                  <div v-if="streamingContent" class="bubble streaming md">
+                    <span v-html="streamHtml"></span><span v-if="!stopping" class="cursor"></span>
+                  </div>
+                  <div v-else-if="stopping" class="bubble streaming">已停止</div>
+                  <div v-else-if="streamingReasoning" class="reasoning-block live">
+                    <div class="step-head">
+                      <span class="step-label">思考中</span><span class="cursor"></span>
+                    </div>
+                    <div class="reasoning-body">{{ reasoningView }}</div>
+                  </div>
+                  <div v-else-if="!hasActiveCards" class="bubble streaming">
+                    <span class="dots">思考中<span>.</span><span>.</span><span>.</span></span><span class="cursor"></span>
+                  </div>
+                </template>
+
+                <!-- 历史回合最终回复的思维链（live 回合的那段已在过程区）：回复前的折叠块 -->
+                <div
+                  v-if="g.reply?.reasoning && !g.isLive"
+                  class="reasoning-block"
+                  :class="{ open: isStepOpen(g, `reasoning_${g.reply.id}`) }"
+                  @click="stepOpen[`reasoning_${g.reply.id}`] = !isStepOpen(g, `reasoning_${g.reply.id}`)"
+                >
                   <div class="step-head">
                     <ChevronDown :size="12" class="step-chev" />
-                    <span class="step-label">中间过程</span>
+                    <span class="step-label">思考过程</span>
                   </div>
-                  <div v-if="item.open" class="bubble md step-body" v-html="item.html"></div>
+                  <div v-if="isStepOpen(g, `reasoning_${g.reply.id}`)" class="reasoning-body">{{ g.reply.reasoning }}</div>
                 </div>
-                <div v-else class="tool-card" :class="levelClass(item.level)">
-                  <div class="tc-head" @click="item.detailOpen = !item.detailOpen">
-                    <span class="tc-dot"></span>
-                    <span class="tc-name">{{ item.name }}</span>
-                    <span class="tc-status" :class="item.status">{{ statusText(item.status) }}</span>
-                  </div>
-                  <div v-if="item.summary" class="tc-summary">{{ item.summary }}</div>
-                  <!-- awaiting 态还没有结果：展开时展示参数 JSON——审批前先看清楚将执行什么 -->
-                  <div v-if="item.detailOpen && (item.detail || item.args)" class="tc-detail">{{ item.detail || prettyArgs(item.args) }}</div>
-                  <div v-if="item.status === 'awaiting'" class="tc-actions">
-                    <button class="tc-btn ok" @click.stop="respondApproval(item, 'once')">允许</button>
-                    <button class="tc-btn always" @click.stop="respondApproval(item, 'always')">本会话允许</button>
-                    <button class="tc-btn no" @click.stop="respondApproval(item, 'deny')">拒绝</button>
-                  </div>
-                </div>
-              </template>
-            </div>
-          </div>
 
-          <div v-if="sending" class="msg ai">
-            <div class="ava">X</div>
-            <div v-if="streamingContent" class="bubble streaming md">
-              <span v-html="streamHtml"></span><span v-if="!stopping" class="cursor"></span>
+                <!-- 最终回复 -->
+                <div v-if="g.reply" class="bubble-col">
+                  <div class="bubble md" v-html="mdHtml(g.reply)"></div>
+                  <div class="msg-actions">
+                    <button
+                      class="msg-copy"
+                      :class="{ copied: clippedMsgId === g.reply.id }"
+                      type="button"
+                      :title="clippedMsgId === g.reply.id ? '已收录到剪藏' : '收录为剪藏文档'"
+                      :aria-label="clippedMsgId === g.reply.id ? '已收录到剪藏' : '把这条消息收录为剪藏文档'"
+                      :disabled="clipSavingId === g.reply.id"
+                      @click="saveMessageClip(g.reply)"
+                    >
+                      <Check v-if="clippedMsgId === g.reply.id" :size="12" :stroke-width="2.6" />
+                      <BookmarkPlus v-else :size="12" :stroke-width="2" />
+                    </button>
+                    <button
+                      class="msg-copy"
+                      :class="{ copied: copiedMsgId === g.reply.id }"
+                      type="button"
+                      :title="copiedMsgId === g.reply.id ? '已复制' : '复制内容'"
+                      :aria-label="copiedMsgId === g.reply.id ? '已复制' : '复制这条消息内容'"
+                      @click="copyMessage(g.reply)"
+                    >
+                      <Check v-if="copiedMsgId === g.reply.id" :size="12" :stroke-width="2.6" />
+                      <Copy v-else :size="12" :stroke-width="2" />
+                    </button>
+                  </div>
+                </div>
+
+                <!-- 产物卡片（总结之下）：这一回合改了哪些文件；行数是行级 diff 口径，点行用系统默认程序打开 -->
+                <div v-if="g.fileChanges.length" class="turn-artifacts">
+                  <div class="ta-head">
+                    <Files :size="15" class="ta-head-ico" aria-hidden="true" />
+                    <span class="ta-title">{{ artifactsTitle(g.fileChanges) }}</span>
+                    <span class="ta-total">
+                      <b class="ta-add">+{{ artifactsTotals(g.fileChanges)[0] }}</b>
+                      <b class="ta-del">−{{ artifactsTotals(g.fileChanges)[1] }}</b>
+                    </span>
+                  </div>
+                  <div class="ta-list">
+                    <button
+                      v-for="fc in visibleFiles(g)"
+                      :key="fc.abs"
+                      class="ta-row"
+                      type="button"
+                      :disabled="fc.kind === 'deleted'"
+                      :title="fc.kind === 'deleted' ? `${fc.abs}（已删除）` : `${fc.abs}（点击打开）`"
+                      @click="openChangedFile(fc)"
+                    >
+                      <component :is="FILE_ICONS[fc.kind]" :size="13" class="ta-ico" aria-hidden="true" />
+                      <span class="ta-path">{{ fc.path }}</span>
+                      <span v-if="fc.from" class="ta-from">← {{ fc.from }}</span>
+                      <span v-if="fc.added || fc.removed" class="ta-diff">
+                        <b v-if="fc.added" class="ta-add">+{{ fc.added }}</b>
+                        <b v-if="fc.removed" class="ta-del">−{{ fc.removed }}</b>
+                      </span>
+                    </button>
+                    <button
+                      v-if="!filesOpen[g.key] && g.fileChanges.length > FILE_PREVIEW"
+                      class="ta-more"
+                      type="button"
+                      @click="filesOpen[g.key] = true"
+                    >
+                      显示全部 {{ g.fileChanges.length }} 个文件
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
-            <div v-else class="bubble streaming">
-              <template v-if="stopping">已停止</template>
-              <template v-else>
-                <span class="dots">思考中<span>.</span><span>.</span><span>.</span></span><span class="cursor"></span>
-              </template>
-            </div>
-          </div>
+          </template>
 
           <div v-if="streamError" class="msg ai">
             <div class="ava">X</div>
@@ -1394,7 +2100,20 @@ defineExpose({
       </Transition>
     </div>
 
-    <div class="cp-input">
+    <div ref="inputWrapEl" class="cp-input">
+      <!-- 待发附件（ADR 0018）：图片缩略图 / 文件 chip，× 移除 -->
+      <div v-if="pendingAttachments.length || attaching" class="attach-chips" aria-label="待发送附件">
+        <span v-for="(a, i) in pendingAttachments" :key="a.path" class="attach-chip" :title="a.name">
+          <img v-if="a.kind === 'image'" class="attach-thumb" :src="convertFileSrc(a.path)" :alt="a.name" draggable="false" />
+          <FileText v-else :size="14" aria-hidden="true" />
+          <span class="attach-name">{{ a.name }}</span>
+          <span class="attach-size">{{ fmtSize(a.size) }}</span>
+          <button class="attach-x" type="button" title="移除" aria-label="移除附件" @click="removeAttachment(i)">
+            <X :size="11" />
+          </button>
+        </span>
+        <span v-if="attaching" class="attach-chip busy">上传中…</span>
+      </div>
       <!-- 当前会话 token 统计：输入 / 输出 / 缓存 / 缓存率 / TPS -->
       <div v-if="activeSessionId" class="cp-stats">
         <span class="stat"><span class="stat-label">输入</span><b>{{ fmtTokens(activeSession?.tokens_input ?? 0) }}</b></span>
@@ -1406,12 +2125,23 @@ defineExpose({
       <textarea
         ref="inputEl"
         v-model="input"
-        :disabled="sending || !activeSessionId"
+        :disabled="!activeSessionId"
         :placeholder="activeSessionId ? '问我任何事，或粘贴内容进来…（Enter 发送，Shift+Enter 换行）' : '请先新建一个对话'"
         @keydown.enter.exact.prevent="send"
         @input="autosize"
+        @paste="onPaste"
       ></textarea>
       <div class="cp-input-bar">
+        <button
+          class="cp-hbtn cp-attach"
+          type="button"
+          title="添加附件（图片 / 文本文件；也可拖入输入区或 Ctrl+V 粘贴截图）"
+          aria-label="添加附件"
+          :disabled="attaching || !activeSessionId"
+          @click="pickAttachments"
+        >
+          <Paperclip :size="15" />
+        </button>
         <div class="model-sel">
           <span class="dotg" :class="{ off: !selectedReady }" :title="readyHint"></span>
           <AppSelect
@@ -1455,6 +2185,21 @@ defineExpose({
     <!-- 新建 / 切换对话下拉菜单 -->
     <Teleport to="body">
       <Transition name="cpmenu">
+        <!-- 长输出全文弹层：遮罩点击 / Esc 关闭；正文可选中复制 -->
+        <div v-if="fullView" class="cp-full-mask" @click.self="fullView = null">
+          <div class="cp-full" role="dialog" aria-modal="true" :aria-label="fullView.title">
+            <div class="cp-full-head">
+              <span class="cp-full-title">{{ fullView.title }}</span>
+              <button class="cp-hbtn" type="button" title="关闭" aria-label="关闭" @click="fullView = null">
+                <X :size="15" />
+              </button>
+            </div>
+            <img v-if="fullView.image" class="cp-full-image" :src="fullView.image" :alt="fullView.title" />
+            <pre v-else class="cp-full-body">{{ fullView.text }}</pre>
+          </div>
+        </div>
+      </Transition>
+      <Transition name="cpmenu">
         <div
           v-if="menuOpen"
           ref="menuRef"
@@ -1468,10 +2213,10 @@ defineExpose({
             新建对话
           </button>
           <div class="cp-menu-sep"></div>
-          <div v-if="sessions.length === 0" class="cp-menu-empty">暂无对话</div>
+          <div v-if="visibleSessions.length === 0" class="cp-menu-empty">当前工作区还没有对话</div>
           <div v-else class="cp-menu-list">
             <div
-              v-for="s in sessions"
+              v-for="s in visibleSessions"
               :key="s.id"
               class="cp-menu-sess"
               :class="{ on: s.id === activeSessionId }"
@@ -2014,9 +2759,19 @@ defineExpose({
   border-top-right-radius: 4px;
 }
 .msg.ai .bubble {
-  background: var(--bg-card-solid);
-  border: 1px solid var(--border-soft);
+  /* AI 回复不加底色与边框，直接在对话流上呈现（用户气泡保留品牌色框）；横向内边距归零，
+     正文左缘与状态行 / 产物卡片对齐 */
+  background: transparent;
+  border: 0;
+  padding: 9px 0;
+}
+/* 出错气泡是例外：淡红底 + 红边，一眼区分于正文（特异性要压过上面那条，此前 .bubble.error
+   的底色一直被 .msg.ai .bubble 盖住） */
+.msg.ai .bubble.error {
+  background: color-mix(in srgb, var(--c-red-soft) 30%, var(--bg-card-solid));
+  border: 1px solid var(--c-red-soft);
   border-top-left-radius: 4px;
+  padding: 9px 12px;
 }
 /* AI 回复的 Markdown 渲染：区块元素重新换行布局，代码块等独立展示 */
 .bubble.md {
@@ -2209,11 +2964,6 @@ defineExpose({
   0%, 60%, 100% { opacity: 0.2; }
   30% { opacity: 1; }
 }
-.bubble.error {
-  border-color: var(--c-red-soft);
-  background: color-mix(in srgb, var(--c-red-soft) 30%, var(--bg-card-solid));
-  color: var(--text-1);
-}
 .err-title {
   display: block;
   font-weight: 600;
@@ -2377,13 +3127,293 @@ defineExpose({
   cursor: default;
 }
 
-/* ---- Agent 工具时间线（#t46）---- */
-.tool-timeline {
+/* ---- 回合展示（对齐 DSH，2026-12-31）：状态行 / 可折叠过程 / 产物卡片 ---- */
+/* 回合列：状态行、过程、产物、回复纵向排布、共用一个头像；列全宽让产物卡片能撑开 */
+.turn-col {
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-width: 0;
   width: 100%;
+}
+/* 回复气泡与流式气泡随内容宽（列全宽后 flex 默认 stretch 会把气泡拉成整行） */
+.turn-col > .bubble,
+.turn-col > .bubble-col {
+  align-self: flex-start;
+  max-width: 100%;
+}
+/* 有状态行的回合：头像对齐状态行而不是气泡内首行 */
+.turn-group:has(> .turn-col > .turn-status) > .ava {
+  margin-top: 2px;
+}
+.turn-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 3px 8px 3px 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-3);
+  font-size: 0.75rem;
+  font-family: inherit;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.turn-status:hover {
+  background: var(--bg-card-soft);
+  color: var(--text-2);
+}
+.turn-status .ts-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.turn-status .step-chev {
+  flex: none;
+  transition: transform 0.15s ease;
+}
+.turn-status .step-chev.open {
+  transform: rotate(180deg);
+}
+.turn-group.error .turn-status {
+  color: var(--c-red-ink);
+}
+.turn-group.error .turn-status:hover {
+  color: var(--c-red-ink);
+}
+/* 进行中的呼吸点 */
+.ts-pulse {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--brand-500);
+  animation: ts-pulse 1.2s ease-in-out infinite;
+}
+@keyframes ts-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
+}
+/* 执行过程区：左侧引导线标明归属状态行 */
+.turn-process {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--border-soft);
+}
+/* 思维链块（推理模型）：比中间过程更弱化——左侧细线 + 浅灰小字、纯文本 pre-wrap；进行中展开、结束折叠 */
+.reasoning-block {
+  min-width: 0;
+  padding: 2px 0 2px 10px;
+  border-left: 2px solid var(--border-soft);
+  cursor: pointer;
+  user-select: none;
+}
+.reasoning-block .step-chev {
+  transition: transform 0.15s ease;
+}
+.reasoning-block.open .step-chev {
+  transform: rotate(180deg);
+}
+.reasoning-block .step-label {
+  color: var(--text-4);
+}
+.reasoning-body {
+  margin-top: 4px;
+  font-size: 0.71875rem;
+  line-height: 1.6;
+  color: var(--text-3);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+  overflow-y: auto;
+  user-select: text;
+  cursor: auto;
+}
+/* 实时「思考中」：不可折叠，标题旁光标闪烁 */
+.reasoning-block.live {
+  cursor: default;
+}
+.reasoning-block.live .cursor {
+  height: 11px;
+  width: 6px;
+  margin-left: 4px;
+  vertical-align: -1px;
+}
+/* 产物卡片：已编辑 N 个文件 +a −b → 文件行（路径 + 增删行数，点行打开） */
+.turn-artifacts {
+  min-width: 0;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  background: var(--bg-card-soft);
+  padding: 8px 6px 6px 10px;
+  font-size: 0.75rem;
+}
+.ta-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-right: 4px;
+  color: var(--text-1);
+  font-weight: 600;
+}
+.ta-head-ico {
+  flex: none;
+  color: var(--c-blue);
+}
+.ta-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ta-total {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  gap: 6px;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ta-add {
+  color: var(--c-green-ink);
+  font-weight: 600;
+}
+.ta-del {
+  color: var(--c-red-ink);
+  font-weight: 600;
+}
+.ta-list {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ta-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-2);
+  font-size: 0.75rem;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ta-row:hover {
+  background: var(--brand-50);
+  color: var(--text-1);
+}
+.ta-row:disabled {
+  cursor: default;
+  color: var(--text-4);
+}
+.ta-row:disabled:hover {
+  background: none;
+}
+.ta-ico {
+  flex: none;
+  color: var(--c-blue);
+}
+.ta-row:disabled .ta-ico {
+  color: var(--text-4);
+}
+.ta-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ta-from {
+  flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-4);
+  font-size: 0.6875rem;
+}
+.ta-diff {
+  flex: none;
+  display: inline-flex;
+  gap: 5px;
+  font-size: 0.6875rem;
+  font-variant-numeric: tabular-nums;
+}
+.ta-more {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 2px 6px;
+  border: 0;
+  background: none;
+  color: var(--brand-500);
+  font-size: 0.6875rem;
+  font-family: inherit;
+  cursor: pointer;
+}
+.ta-more:hover {
+  text-decoration: underline;
+}
+
+/* ---- Agent 工具时间线（#t46）---- */
+/* 任务进度块（ADR 0018）：模型自己列的清单，用户一眼看到走到哪一步 */
+.task-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card-soft);
+}
+.task-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.75rem;
+  color: var(--text-2);
+}
+.task-item.sub {
+  padding-left: 18px;
+}
+.task-ico {
+  flex: none;
+  color: var(--text-4);
+}
+.task-ico.active {
+  color: var(--brand-500);
+}
+.task-ico.done {
+  color: var(--c-green);
+}
+.task-item.done .task-title {
+  color: var(--text-4);
+  text-decoration: line-through;
+}
+.task-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 /* 中间过程折叠块（0.9.0）：一行摘要头 + 展开正文，保留多轮叙述又不占空间 */
 .step-block {
@@ -2411,6 +3441,54 @@ defineExpose({
 .step-body {
   margin-top: 6px;
   cursor: auto;
+  user-select: text;
+}
+/* 压缩分隔卡片（2026-12-30）：标出 AI 的记忆边界，点开看模型拿到的摘要 */
+.compact-divider {
+  border: 1px dashed var(--border-soft);
+  border-radius: var(--radius-sm);
+  min-width: 0;
+}
+.cd-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 10px;
+  background: none;
+  border: 0;
+  color: var(--text-3);
+  font-size: 0.6875rem;
+  cursor: pointer;
+  user-select: none;
+}
+.cd-label {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+}
+.cd-hint {
+  flex: none;
+  opacity: 0.75;
+}
+.compact-divider .step-chev {
+  flex: none;
+  transition: transform 0.15s ease;
+}
+.compact-divider.open .step-chev {
+  transform: rotate(180deg);
+}
+.cd-body {
+  margin: 0;
+  padding: 0 10px 8px;
+  font-family: inherit;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
   user-select: text;
 }
 .tool-card {
@@ -2442,6 +3520,30 @@ defineExpose({
 }
 .tool-card.lv-danger .tc-dot {
   background: var(--c-red);
+}
+/* 执行中 / 等待确认：点用状态色 + 脉冲，不按等级显色——静止的红点像「停了 / 出错了」（2026-12-31 反馈）；
+   完成后才回到等级色，回顾时一眼看出当时跑的是什么级别的操作 */
+.tool-card.running .tc-dot {
+  background: var(--brand-500);
+  animation: tc-pulse 1.1s ease-in-out infinite;
+}
+.tool-card.running .tc-status {
+  color: var(--brand-500);
+}
+.tool-card.awaiting .tc-dot {
+  background: var(--c-yellow);
+  animation: tc-pulse 1.1s ease-in-out infinite;
+}
+@keyframes tc-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.7);
+  }
 }
 .tc-name {
   font-weight: 600;
@@ -2483,6 +3585,169 @@ defineExpose({
   overflow-y: auto;
   color: var(--text-2);
   font-size: 0.71875rem;
+}
+.tc-more {
+  display: block;
+  margin-top: 4px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--brand-500);
+  font-size: 0.6875rem;
+  font-family: inherit;
+  cursor: pointer;
+}
+.tc-more:hover {
+  text-decoration: underline;
+}
+/* 附件（ADR 0018） */
+.cp-attach {
+  flex: none;
+}
+.attach-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 220px;
+  padding: 3px 6px 3px 4px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card-soft);
+  color: var(--text-2);
+  font-size: 0.6875rem;
+}
+.attach-chip.busy {
+  color: var(--text-3);
+}
+.attach-thumb {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  object-fit: cover;
+  border-radius: 4px;
+}
+.attach-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attach-size {
+  flex: none;
+  color: var(--text-4);
+}
+.attach-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  padding: 0;
+}
+.attach-x:hover {
+  background: var(--c-red-soft);
+  color: var(--c-red-ink);
+}
+.bubble-atts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.bubble-att-img {
+  max-width: 160px;
+  max-height: 120px;
+  border-radius: var(--radius-sm);
+  cursor: zoom-in;
+  display: block;
+}
+.bubble-att-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-card-soft);
+  font-size: 0.6875rem;
+  color: var(--text-2);
+}
+.bubble-att-file i {
+  color: var(--text-4);
+  font-style: normal;
+}
+.cp-full-image {
+  display: block;
+  max-width: 100%;
+  max-height: 85vh;
+  object-fit: contain;
+  margin: 0 auto;
+}
+/* 「查看全文」弹层：瞬态表面（允许 backdrop-filter，约定 19），口径同对话面板其它弹层 */
+.cp-full-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 340;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--scrim);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+.cp-full {
+  display: flex;
+  flex-direction: column;
+  width: min(920px, 100%);
+  max-height: 85vh;
+  background: var(--bg-card);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-dock);
+  overflow: hidden;
+}
+.cp-full-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+  padding: 8px 10px 8px 14px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.cp-full-title {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cp-full-body {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 12px 16px;
+  overflow: auto;
+  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  font-size: 0.75rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-2);
+  user-select: text;
 }
 .tc-actions {
   margin-top: 7px;

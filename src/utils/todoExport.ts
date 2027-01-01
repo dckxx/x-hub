@@ -1,7 +1,8 @@
 /**
- * 待办视图「一键导出」的 Markdown 组装纯函数。
- * 输入是视图层（TodoView）按当前筛选（范围/标签/未完成/已完成）过滤好的结构化数据，
- * 这里只负责排版：分组标题 + 复选框清单 + 元信息圆括号 + 子待办缩进。
+ * 待办视图「一键导出」的纯函数层：Markdown 组装 + Excel 表格行扁平化。
+ * 输入是视图层（TodoView）按导出弹窗选项（内容/年月/范围/标签）过滤好的结构化数据，
+ * Markdown 负责排版（分组标题 + 复选框清单 + 元信息圆括号 + 子待办缩进），
+ * 表格行负责把同一份数据摊成「每项信息独立一列」的二维表（exceljs 落盘在 todoExportSheet.ts）。
  * 零依赖（同 markdownBeautify 的单测口径，node --test 直接加载 TS 源），
  * Todo 相关类型与格式化（dueBadge/repeatLabel…）留在视图层组装成 badges 字符串。
  */
@@ -17,6 +18,18 @@ export interface TodoExportItem {
   children: TodoExportItem[]
   /** 描述（轻量 Markdown 原文；空串/纯空白省略，逐行缩进两格承接在条目下） */
   description?: string
+
+  // ---- 结构化列（仅 Excel 导出读；Markdown 只读 badges，两处文案在视图层同源组装）----
+  /** 创建时间绝对文案 `YYYY年M月D日 HH:MM`；解析失败省略 */
+  createdAt?: string
+  /** 截止时间绝对文案；无截止省略 */
+  dueAt?: string
+  /** 完成时间绝对文案；未完成或时间缺失省略 */
+  completedAt?: string
+  /** 四象限文案：四档全写（含「不重要不紧急」——独立成列后不必像行内徽标那样省略第四档） */
+  quadrant?: string
+  /** 周期文案（含结束条件）；非周期待办省略 */
+  repeat?: string
 }
 
 export interface TodoExportGroup {
@@ -29,8 +42,71 @@ export interface TodoExportMeta {
   scope: string
   /** 导出时刻文案，如「2026年11月7日 14:30」 */
   time: string
-  /** 筛选维度描述片段（未完成/已完成、标签：…）；空数组 = 无补充说明 */
+  /** 筛选维度描述片段（未完成/已完成、标签：…、年月）；空数组 = 无补充说明 */
   filters: string[]
+}
+
+/** 导出格式：markdown 默认；excel 每项信息独立成列，便于筛选统计（弹窗与分流共用） */
+export type TodoExportFormat = 'markdown' | 'excel'
+
+export const TODO_EXPORT_FORMATS: ReadonlyArray<{ value: TodoExportFormat; label: string; desc: string }> = [
+  { value: 'markdown', label: 'Markdown（.md）', desc: '复选框清单，任何文本编辑器都能直接阅读' },
+  { value: 'excel', label: 'Excel（.xlsx）', desc: '每项信息独立成列，可用 Excel / WPS 筛选、排序、统计' },
+]
+
+/** Excel 导出的列顺序（buildTodosSheetRows 的 cells 与 todoExportSheet 的列宽/样式按此索引对应） */
+export const TODO_SHEET_COLUMNS = [
+  '状态',
+  '分组',
+  '标题',
+  '层级',
+  '父待办',
+  '标签',
+  '创建时间',
+  '截止时间',
+  '完成时间',
+  '优先级',
+  '周期',
+  '描述',
+] as const
+
+/** Excel 的一行数据：cells 与 TODO_SHEET_COLUMNS 对齐；depth 供 Excel 层做标题缩进/父行加粗（0 = 顶级） */
+export interface TodoSheetRow {
+  cells: string[]
+  depth: number
+}
+
+/**
+ * 分组数据 → 行数组（不含表头）。子待办紧随父行，分组沿用所属顶级待办的分组
+ * （子待办自身不进时间桶，与 Markdown 缩进清单同一阅读顺序）。
+ * 父子关系靠三处标识同时可辨（2026-12-30 反馈「层级标识不明显」）：层级列写「顶级 / 子待办」、
+ * 父待办列直接写父标题（按父筛子）、depth 交给 Excel 层做标题单元格原生缩进（不往文字里塞空格或树形符号，
+ * 复制/筛选不受污染）。缺失信息留空串而不是「无」——空串在筛选器里就是「空白」，不混进任何值。
+ */
+export function buildTodosSheetRows(groups: TodoExportGroup[]): TodoSheetRow[] {
+  const rows: TodoSheetRow[] = []
+  const push = (item: TodoExportItem, group: string, depth: number, parentTitle: string) => {
+    rows.push({
+      depth,
+      cells: [
+        item.done ? '已完成' : '未完成',
+        group,
+        item.title.trim(),
+        depth === 0 ? '顶级' : '子待办',
+        parentTitle,
+        item.tagNames.join('、'),
+        item.createdAt ?? '',
+        item.dueAt ?? '',
+        item.completedAt ?? '',
+        item.quadrant ?? '',
+        item.repeat ?? '',
+        (item.description ?? '').trim(),
+      ],
+    })
+    for (const c of item.children) push(c, group, depth + 1, item.title.trim())
+  }
+  for (const g of groups) for (const item of g.items) push(item, g.label, 0, '')
+  return rows
 }
 
 /** 单条待办 → 行数组（含描述与子待办）。depth 决定缩进档，顶级为 0 */

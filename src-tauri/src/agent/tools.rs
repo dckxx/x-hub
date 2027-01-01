@@ -7,28 +7,124 @@
 //!   ReadOnly 只下发读工具（写/危险**根本不进列表**，模型无从调用——§5 第一道防线；
 //!   循环里 `decide()` 的 Denied 是第二道兜底）。
 
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
 use rusqlite::Connection;
 use serde_json::Value;
 
 use super::approval::{Level, PermissionMode};
 
+/// 工作区文件改动类型（产物卡片的图标与文案据此选）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileChangeKind {
+    Created,
+    Modified,
+    Deleted,
+    Moved,
+}
+
+/// 一次文件改动的结构化记录（ADR 0018 回合产物）：写删工具执行成功时附在 `ToolOutcome` 上，
+/// 回合内按文件聚合（`TurnArtifacts::record_file_change`）后随 TurnDone 推给界面渲染
+/// 「已编辑 N 个文件 +a -b」产物卡片；同时随 tool 消息落库（`chat_messages.meta`），
+/// 重开会话时按 turn 还原。行数是行级 diff 口径（`diff_line_counts`），不是 git numstat。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChange {
+    /// 相对工作区根的展示路径（与工具 summary 口径一致）
+    pub path: String,
+    /// 绝对路径（界面点击打开用；聚合时按它判同一文件）
+    pub abs: String,
+    pub kind: FileChangeKind,
+    /// 新增 / 删除的行数（moved / 删目录为 0）
+    pub added: usize,
+    pub removed: usize,
+    /// moved 的原路径（相对根）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// moved 的原绝对路径：聚合判重的第二把钥匙——先按 `abs` 找，找不到再按它找，
+    /// 「先 edit 再 rename」才不会把同一个文件拆成两条产物
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_abs: Option<String>,
+}
+
+/// 行级 diff 代价上限（两侧行数之积）：超过则不算 LCS，退化为「全删全加」的保守上界
+///（4000 × 4000 的 DP 在 Rust 里约几十毫秒，再大就不值得让一次写文件等它）
+pub const DIFF_MAX_CELLS: usize = 16_000_000;
+
+/// 行级 diff 的增删行数（产物卡片 +N -M）：LCS 长度 L → added = new − L，removed = old − L。
+/// 只要 L 的值、不要具体哪些行，滚动数组即可。空串按 0 行计（`lines()` 口径）。
+pub fn diff_line_counts(old: &str, new: &str) -> (usize, usize) {
+    // 行尾 \r 归一：磁盘读出的 CRLF 与模型给的 LF 比，不归一会把整篇算成「改了」
+    let o = lines_crlf(old);
+    let n = lines_crlf(new);
+    if o.is_empty() {
+        return (n.len(), 0);
+    }
+    if n.is_empty() {
+        return (0, o.len());
+    }
+    if o == n {
+        return (0, 0);
+    }
+    if o.len().saturating_mul(n.len()) > DIFF_MAX_CELLS {
+        return (n.len(), o.len());
+    }
+    let l = lcs_len(&o, &n);
+    (n.len() - l, o.len() - l)
+}
+
+/// 按行切分并剥掉行尾 `\r`（diff 比较口径）
+fn lines_crlf(s: &str) -> Vec<&str> {
+    s.lines().map(|l| l.trim_end_matches('\r')).collect()
+}
+
+/// 两个行序列的最长公共子序列长度（滚动数组，内存 O(min(n, m))）
+fn lcs_len(a: &[&str], b: &[&str]) -> usize {
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    // dp[j] = 上一行在列 j 的 LCS 长度；j 从 1 起，dp[0] 恒 0
+    let mut dp = vec![0usize; short.len() + 1];
+    for &x in long {
+        let mut diag = 0; // dp[i-1][j-1]
+        for (j, &y) in short.iter().enumerate() {
+            let up = dp[j + 1];
+            if x == y {
+                dp[j + 1] = diag + 1;
+            } else if dp[j] > up {
+                dp[j + 1] = dp[j];
+            }
+            diag = up;
+        }
+    }
+    dp[short.len()]
+}
+
 /// 一次工具执行的结果：`ok` 决定 tool 消息状态（ok/error）；`summary` 一句话给 UI；
-/// `detail` 完整结果给模型（读类工具的正文明细都放这里）。
+/// `detail` 完整结果给模型（读类工具的正文明细都放这里）；`file_change` 是写删工具
+/// 成功时附带的工作区文件改动（回合聚合为产物卡片，见 `FileChange`）。
 #[allow(dead_code)] // ok() 由 #t45 的工具实现使用
 pub struct ToolOutcome {
     pub ok: bool,
     pub summary: String,
     pub detail: String,
+    pub file_change: Option<FileChange>,
 }
 
 impl ToolOutcome {
     #[allow(dead_code)] // #t45 的工具实现使用
     pub fn ok(summary: impl Into<String>, detail: impl Into<String>) -> Self {
-        ToolOutcome { ok: true, summary: summary.into(), detail: detail.into() }
+        ToolOutcome { ok: true, summary: summary.into(), detail: detail.into(), file_change: None }
     }
 
     pub fn err(summary: impl Into<String>, detail: impl Into<String>) -> Self {
-        ToolOutcome { ok: false, summary: summary.into(), detail: detail.into() }
+        ToolOutcome { ok: false, summary: summary.into(), detail: detail.into(), file_change: None }
+    }
+
+    /// 附上工作区文件改动（写删工具成功路径用）
+    pub fn with_file_change(mut self, fc: FileChange) -> Self {
+        self.file_change = Some(fc);
+        self
     }
 }
 
@@ -40,11 +136,19 @@ pub struct ToolCtx<'a> {
     /// 回合取消判定。长等待类工具（网络请求）应在等待循环里轮询它，
     /// 让用户点「停止」后不必等请求超时。
     cancel: Option<&'a dyn Fn() -> bool>,
+    /// 会话所属工作区根（ADR 0018）：文件 / bash 工具的唯一作用域；None = 无工作区，工具应报错
+    pub workspace_root: Option<&'a Path>,
+    /// 无 git 工作区的文件级快照目录：写删工具在改动前把目标复制进去（保留相对路径）；有 git 时为 None
+    pub snapshot_dir: Option<&'a Path>,
+    /// 内存态任务清单（ADR 0018）：task_* 工具读写；None = 无（测试 / 非循环调用）
+    pub tasks: Option<&'a Arc<Mutex<Vec<crate::chat::TaskItem>>>>,
+    /// 当前会话 id（search_history 用它限定检索范围）；None = 无会话上下文（测试 / 非循环调用）
+    pub session_id: Option<i64>,
 }
 
 impl<'a> ToolCtx<'a> {
     pub fn new(conn: &'a Connection) -> Self {
-        ToolCtx { conn, cancel: None }
+        ToolCtx { conn, cancel: None, workspace_root: None, snapshot_dir: None, tasks: None, session_id: None }
     }
 
     /// 注入回合取消判定（生产路径由 turn 循环传入）。
@@ -55,6 +159,25 @@ impl<'a> ToolCtx<'a> {
 
     pub fn cancelled(&self) -> bool {
         self.cancel.is_some_and(|f| f())
+    }
+
+    /// 注入工作区（ADR 0018）：文件 / bash 工具的作用域 + 无 git 时的快照目录
+    pub fn with_workspace(mut self, root: &'a Path, snapshot_dir: Option<&'a Path>) -> Self {
+        self.workspace_root = Some(root);
+        self.snapshot_dir = snapshot_dir;
+        self
+    }
+
+    /// 注入内存态任务清单（ADR 0018）
+    pub fn with_tasks(mut self, tasks: &'a Arc<Mutex<Vec<crate::chat::TaskItem>>>) -> Self {
+        self.tasks = Some(tasks);
+        self
+    }
+
+    /// 注入当前会话（历史检索工具的作用域）
+    pub fn with_session(mut self, session_id: i64) -> Self {
+        self.session_id = Some(session_id);
+        self
     }
 }
 
@@ -70,6 +193,11 @@ pub trait AgentTool: Send + Sync {
     /// 带 ext/tool 的键」，让 Ask 档「本会话内允许」按目标细粒度生效
     fn approval_for(&self, _args: &Value) -> (Level, String) {
         (self.level(), self.name().to_string())
+    }
+    /// 需要会话有工作区才下发（ADR 0018：文件 / bash 工具）。无工作区的会话根本看不到这些 schema——
+    /// 省 token、防模型空调；会话创建时按有无工作区定一次，会话内 tools 数组稳定（前缀缓存）
+    fn needs_workspace(&self) -> bool {
+        false
     }
     /// 执行：参数已由循环做 JSON 解析；实现内部自行做字段校验，
     /// 失败返回 `ToolOutcome::err`（作为工具结果回给模型自行纠错，不终止会话）。
@@ -123,10 +251,19 @@ impl ToolRegistry {
             .collect()
     }
 
-    /// 组装 OpenAI tools 数组（空列表时调用方应不下发 tools 字段，省 token）
+    /// 组装 OpenAI tools 数组（空列表时调用方应不下发 tools 字段，省 token）。
+    /// 生产走 `schemas_for_in`（按有无工作区过滤）；本函数是「无工作区」的便捷形态，测试与外部复用
+    #[allow(dead_code)]
     pub fn schemas_for(&self, mode: PermissionMode) -> Vec<Value> {
+        self.schemas_for_in(mode, false)
+    }
+
+    /// 同 `schemas_for`，但按「会话是否有工作区」决定是否下发工作区工具（ADR 0018）；
+    /// 顺序 = 注册顺序（固定），新工具只追加在末尾
+    pub fn schemas_for_in(&self, mode: PermissionMode, has_workspace: bool) -> Vec<Value> {
         self.available(mode)
             .iter()
+            .filter(|t| has_workspace || !t.needs_workspace())
             .map(|t| {
                 serde_json::json!({
                     "type": "function",
@@ -155,18 +292,29 @@ pub fn global() -> &'static ToolRegistry {
     REGISTRY.get_or_init(|| {
         let mut reg = ToolRegistry::empty();
         super::builtin::register_all(&mut reg);
+        // 工作区工具追加在内置工具之后（ADR 0018）：注册顺序即下发顺序，会话内稳定
+        super::fs_tools::register_all(&mut reg);
+        super::bash_tools::register_all(&mut reg);
+        super::task_tools::register_all(&mut reg);
+        // 历史检索（2027-01-01）：只读、不依赖工作区，永远在末尾
+        super::history_tools::register_all(&mut reg);
         reg
     })
 }
 
-/// 回填模型的正文硬截断（§5 结果长度控制：正文类最多 2000 字；列表条数由各工具自限 20 条）
+/// 回填模型的正文上限（字符数）。2026-12-30 自 2000 提至 50,000：工具对象是笔记/便签/提示词/
+/// 扩展 JSON 而非几万行代码，50k 字符基本等于全文，模型不再「只读了前 2000 字」。
+/// 界面与落库一律全文（turn.rs::push_tool_result），只有发给模型的消息过这道闸；
+/// 上下文体积由 compact.rs 的自动压缩兜底（业界同款：阈值够大 + 压缩，不做翻页）。
+pub const MODEL_RESULT_MAX_CHARS: usize = 50_000;
+
+/// 回填模型的正文硬截断（§5 结果长度控制：正文类最多 `MODEL_RESULT_MAX_CHARS` 字；列表条数由各工具自限 20 条）
 pub fn cap_for_model(s: &str) -> String {
-    const MAX: usize = 2000;
     let count = s.chars().count();
-    if count <= MAX {
+    if count <= MODEL_RESULT_MAX_CHARS {
         s.to_string()
     } else {
-        let head: String = s.chars().take(MAX).collect();
+        let head: String = s.chars().take(MODEL_RESULT_MAX_CHARS).collect();
         format!("{head}…（已截断，全文见界面，共 {count} 字）")
     }
 }
@@ -233,9 +381,14 @@ mod tests {
 
     #[test]
     fn cap_for_model_truncates_long_text() {
-        let long = "字".repeat(3000);
+        // 阈值以内（一篇几万字的长笔记）原样全量回填，不再被裁
+        let within = "字".repeat(MODEL_RESULT_MAX_CHARS);
+        assert_eq!(super::cap_for_model(&within).chars().count(), MODEL_RESULT_MAX_CHARS);
+        // 超过阈值才截，并告知总量（全文在界面与库里）
+        let long = "字".repeat(MODEL_RESULT_MAX_CHARS + 10_000);
         let capped = super::cap_for_model(&long);
-        assert!(capped.chars().count() < 2100);
+        let n = capped.chars().count();
+        assert!(n > MODEL_RESULT_MAX_CHARS && n < MODEL_RESULT_MAX_CHARS + 100, "截断后长度 {n}");
         assert!(capped.contains("已截断"));
         assert_eq!(super::cap_for_model("短文本"), "短文本");
     }
@@ -274,5 +427,57 @@ mod tests {
         assert!(o.ok && o.summary == "查到 3 条" && o.detail == "明细");
         let e = ToolOutcome::err("失败", "原因");
         assert!(!e.ok);
+        assert!(o.file_change.is_none() && e.file_change.is_none());
+    }
+
+    #[test]
+    fn diff_line_counts_is_lcs_based() {
+        // 完全相同 → 0/0
+        assert_eq!(diff_line_counts("a\nb\nc", "a\nb\nc"), (0, 0));
+        // 新建（旧为空）→ 全部是新增
+        assert_eq!(diff_line_counts("", "a\nb"), (2, 0));
+        // 清空 → 全部是删除
+        assert_eq!(diff_line_counts("a\nb", ""), (0, 2));
+        // 中间插一行：1 增 0 删
+        assert_eq!(diff_line_counts("a\nc", "a\nb\nc"), (1, 0));
+        // 改一行：1 增 1 删（LCS = a, c）
+        assert_eq!(diff_line_counts("a\nb\nc", "a\nB\nc"), (1, 1));
+        // 两边各加不同行
+        assert_eq!(diff_line_counts("x\na", "a\ny"), (1, 1));
+        // 末尾换行不产生空行（lines() 口径）
+        assert_eq!(diff_line_counts("a\nb\n", "a\nb"), (0, 0));
+        // CRLF 与 LF 同一行：不算改动；仅改一行的 CRLF 文件覆写为 LF 也只显示真实改动
+        assert_eq!(diff_line_counts("a\r\nb\r\nc\r\n", "a\nb\nc\n"), (0, 0));
+        assert_eq!(diff_line_counts("a\r\nb\r\nc\r\n", "a\nB\nc\n"), (1, 1));
+        // 超过代价上限退化为保守上界：全删全加
+        let big_old = "old\n".repeat(5000);
+        let big_new = "new\n".repeat(4000);
+        assert_eq!(diff_line_counts(&big_old, &big_new), (4000, 5000));
+    }
+
+    #[test]
+    fn file_change_serializes_camel_case() {
+        let fc = FileChange {
+            path: "src/a.rs".into(),
+            abs: "C:\\w\\src\\a.rs".into(),
+            kind: FileChangeKind::Moved,
+            added: 0,
+            removed: 0,
+            from: Some("src/b.rs".into()),
+            from_abs: Some(r"C:\w\src\b.rs".into()),
+        };
+        let v = serde_json::to_value(&fc).unwrap();
+        assert_eq!(v["kind"], "moved");
+        assert_eq!(v["from"], "src/b.rs");
+        assert_eq!(v["fromAbs"], r"C:\w\src\b.rs");
+        // 无 from 时不输出该键（落库 meta 更紧凑）
+        let fc2 = FileChange { kind: FileChangeKind::Created, from: None, ..fc.clone() };
+        let v2 = serde_json::to_value(&fc2).unwrap();
+        assert!(v2.get("from").is_none());
+        let fc3 = FileChange { from_abs: None, ..fc.clone() };
+        assert!(serde_json::to_value(&fc3).unwrap().get("fromAbs").is_none());
+        // 可反序列化（落库 meta 回读）
+        let back: FileChange = serde_json::from_value(v).unwrap();
+        assert_eq!(back, fc);
     }
 }

@@ -680,7 +680,62 @@ interface XHubTitlebar {
   clear(): Promise<{ ok: boolean }>
 }
 
-/** 订阅宿主事件（已实现 `theme-changed` + `xhub:variant-changed` + `titlebar.action` + 扩展间事件总线 emit，其余 @planned） */
+// ---------------------------------------------------------------------------
+// 扩展快捷键（宿主持有的全局热键；声明与规矩见 manifest.md「快捷键」节）
+// ---------------------------------------------------------------------------
+
+/** 快捷键槽位的生效状态 */
+type XHubShortcutState = 'active' | 'unbound' | 'conflict' | 'invalid' | 'disabled'
+
+/** 一条 action 的快捷键状态（xhub.shortcut.list/set/reset 返回；snake_case） */
+interface XHubShortcutInfo {
+  /** manifest.actions[].id */
+  action_id: string
+  title: string
+  surface: string
+  /** 作者声明的原文；空槽位为 '' */
+  shortcut: string
+  /** 当前生效的键：用户/扩展改过 = 改过的键，否则 = shortcut；unbound 时为 '' */
+  effective_key: string
+  /** 是否被改过（true 时设置页显示「恢复默认」） */
+  customized: boolean
+  /**
+   * active 已注册生效 / unbound 空槽位还没设键 / conflict 撞宿主键或扫描顺序靠前的扩展、让位未注册 /
+   * invalid 键值非法、缺权限、超上限或被别的程序占用 /
+   * disabled 用户关了这个动作，或用户关闭了该扩展的 shortcut 权限
+   */
+  state: XHubShortcutState
+  /** conflict / invalid 时的原因（与宿主设置页红字同一文案）；disabled 在快捷键权限被关闭时也有原因；其余 null */
+  reason: string | null
+}
+
+/**
+ * @done 扩展快捷键（声明需 manifest `shortcut` 权限 + action 带 `shortcut` 字段）。
+ *
+ * 键由宿主持有：用户在任何应用里按键 → 宿主打开该 action 的 surface（已打开则不重载）
+ * → 投 `shortcut` 事件给页面（`xhub.events.on('shortcut', ({ action, surface }) => …)`）。
+ * `record` / `list` 无需权限；`set` / `reset` 需 `shortcut` 权限。
+ */
+interface XHubShortcut {
+  /**
+   * @done 录制助手：纯页面内监听 keydown、不碰宿主、无需权限。
+   * 回调收到归一化键串（"Ctrl+Shift+K"，mac 上 Meta → CommandOrControl，显示为 ⌘）；Esc 取消并回调 null。
+   * 返回停止函数。
+   */
+  record(cb: (key: string | null) => void): () => void
+  /** @done 本扩展全部带 shortcut 字段的 action 的当前状态 */
+  list(): Promise<XHubShortcutInfo[]>
+  /**
+   * @done 改键（需 shortcut 权限）。只能在 manifest 已声明 shortcut 字段的 action 内改——
+   * 动作不存在 / 未声明槽位 / 键值非法报 INVALID_ARGUMENT；撞宿主键或其它扩展生效键报 CONFLICT
+   * （message 点名是谁）且**不保存**。
+   */
+  set(actionId: string, key: string): Promise<XHubShortcutInfo>
+  /** @done 恢复 manifest 默认键（只删 key 覆盖，保留该动作的启用/禁用状态；需 shortcut 权限） */
+  reset(actionId: string): Promise<XHubShortcutInfo>
+}
+
+/** 订阅宿主事件（已实现 `theme-changed` + `xhub:variant-changed` + `titlebar.action` + `shortcut` + 扩展间事件总线 emit，其余 @planned） */
 interface XHubEvents {
   /**
    * 订阅事件，返回取消订阅函数。
@@ -688,7 +743,10 @@ interface XHubEvents {
    * - `xhub:variant-changed`：payload 为 string（工作台模块形态 id，声明 moduleVariants 时由宿主广播）
    * - `titlebar.action`：payload 为 `{ id }`（本扩展标题栏小部件上的按钮被点击；
    *   宿主**定向**发给占用扩展、不是广播。media 档固定三键 id：
-   *   `previous` / `play`|`pause`（按当前 playing 态二选一）/ `next`）
+    *   `previous` / `play`|`pause`（按当前 playing 态二选一）/ `next`）
+    * - `shortcut`：payload 为 `{ action, surface }`（本扩展的全局快捷键被按下；宿主先打开
+    *   该 action 的 surface、**已打开则不重载**，再定向投递。`action` 为 manifest.actions[].id。
+    *   `surface` 为 `background` 时不打开界面只投事件；扩展没有打开着的页面时事件丢弃并弹通知）
    */
   on(event: string, handler: (payload: unknown) => void): () => void
   off(event: string, handler: (payload: unknown) => void): void
@@ -716,6 +774,7 @@ interface XHub {
   theme: XHubThemeApi
   ui: XHubUi
   titlebar: XHubTitlebar
+  shortcut: XHubShortcut
   system: XHubSystem
   events: XHubEvents
   /**

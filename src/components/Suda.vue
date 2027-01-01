@@ -22,7 +22,7 @@ import {
   Wrench,
   X,
 } from '@lucide/vue'
-import { isTauri, tauriApi, type InstalledBrowser, type Resource, type ResourceZone } from '../api/tauri'
+import { isTauri, tauriApi, type Resource, type ResourceZone } from '../api/tauri'
 import { categorize } from '../utils/categories'
 import { useStore } from '../stores/workbench'
 import { reportClientError } from '../utils/error-report'
@@ -34,8 +34,8 @@ import { useSudaZoneDrag } from '../composables/useSudaZoneDrag'
 import { canPreviewFileThumb, useSudaFileThumbs } from '../composables/useSudaFileThumbs'
 import { isHttpWebTarget } from '../utils/web'
 import { autoSudaScale, effectiveSudaScale, normalizeSudaScale } from '../utils/sudaIconScale'
-import { isTargetMissingError } from '../utils/launchError'
 import { buildSubcategoryTree, categoryMatchesPath, subcatLeaf } from '../utils/subcategoryTree'
+import { useSudaContextMenu } from '../composables/useSudaContextMenu'
 import ContextMenu, { type ContextMenuItem } from './ContextMenu.vue'
 import ConfirmDialog from './ConfirmDialog.vue'
 import SubcatCascadeMenu from './SubcatCascadeMenu.vue'
@@ -99,7 +99,7 @@ function dropZoneIdAtPosition(p: { x: number; y: number }): number | null {
 }
 
 onMounted(async () => {
-  void installedBrowsers() // 预热浏览器列表，右键菜单即开即用
+  warmupBrowsers() // 预热浏览器列表，右键菜单即开即用
   if (!isTauri()) return
   const webview = getCurrentWebview()
   unlistenDrop = await webview.onDragDropEvent((event) => {
@@ -876,30 +876,6 @@ function onZoneMore(e: MouseEvent, zone: ResourceZone) {
   openMenu(e, zoneMenuItems(zone, e))
 }
 
-// ---- 右键「移动到分区」：点开二级列表（分区 + 未分区；当前归属不出现） ----
-function moveResourceToZone(r: Resource, zoneId: number | null) {
-  if (r.zone_id === zoneId) return
-  void store
-    .setResourcesZone([r.id], zoneId)
-    .then(() => {
-      const name = store.state.zones.find((z) => z.id === zoneId)?.name
-      showToast(zoneId == null ? '已移入未分区' : `已移入「${name}」`)
-    })
-    .catch((e) => showToast(String(e)))
-}
-
-/** 二级菜单沿用原右键坐标（ContextMenu 单实例换内容，视觉等同子菜单展开） */
-function openZoneMoveMenu(anchor: { clientX: number; clientY: number }, r: Resource) {
-  const items: ContextMenuItem[] = store.state.zones
-    .filter((z) => z.id !== r.zone_id)
-    .map((z) => ({ label: `移入「${z.name}」`, onClick: () => moveResourceToZone(r, z.id) }))
-  if (r.zone_id != null) {
-    items.push({ label: '移入「未分区」', onClick: () => moveResourceToZone(r, null) })
-  }
-  if (!items.length) return
-  openMenu({ clientX: anchor.clientX, clientY: anchor.clientY } as MouseEvent, items)
-}
-
 /** 被拖卡片跟手飞行的位移；非拖拽态不给 inline 样式，让位给 hover 位移。
  *  卡片拖拽时是 absolute（脱离流，见 .suda-card.is-dragging），所以要先平移到原位再叠加位移。
  *  这里刻意用独立的 `translate` 属性而不是 `transform`：位移必须即时跟手（不能进过渡列表），
@@ -931,40 +907,22 @@ function onCardClick(r: Resource) {
   void onOpen(r)
 }
 
-// ---- 右键菜单 ----
-const menu = ref({ visible: false, x: 0, y: 0, items: [] as ContextMenuItem[] })
+// ---- 右键菜单：资源菜单与分区菜单共用一个 ContextMenu 单实例。
+//      资源菜单的构造与动作（打开 / 提权 / 所在位置 / 网页多开 / 移动到分区 / 编辑 / 删除）
+//      在 useSudaContextMenu，与工作台「自定义速达」卡片是同一份实现；分区菜单仍在本组件内构造 ----
+const {
+  menu,
+  openMenu,
+  openResourceMenu,
+  openResource: onOpen,
+  deleteResource: onDeleteResource,
+  warmupBrowsers,
+} = useSudaContextMenu({ onEdit: startEditResource })
 
-function openMenu(e: MouseEvent, items: ContextMenuItem[]) {
-  // 必须延迟到当前事件派发结束后再置位：ContextMenu 在 window 上监听 contextmenu/click
-  // 用于点击别处关闭菜单，若在同一事件派发内同步置位，紧跟的全局关闭监听会在
-  // props 更新后立即把菜单关掉（表现为右键无反应）；已开时右键另一资源也无法重定位
-  setTimeout(() => {
-    menu.value = { visible: true, x: e.clientX, y: e.clientY, items }
-  }, 0)
-}
-
-async function onDeleteResource(r: Resource) {
-  await store.removeResource(r.id)
-  showToast(`已删除「${r.name}」`, {
-    label: '撤销',
-    onClick: async () => {
-      await store.addResource({
-        kind: r.kind,
-        name: r.name,
-        target: r.target,
-        category: r.category,
-        icon: r.icon,
-        args: r.args,
-        // 所属分区可能已被删除：按现存分区兜底，避免恢复时因分区不存在而失败
-        zoneId: store.state.zones.some((z) => z.id === r.zone_id) ? r.zone_id : null,
-        description: r.description,
-        remarkLabel: r.remark_label,
-        isCommand: r.is_command,
-        allowMulti: r.allow_multi,
-      })
-      showToast('已恢复')
-    },
-  })
+/** 右键「编辑」：打开资源表单弹窗（editing 非空 = 编辑态） */
+function startEditResource(r: Resource) {
+  editing.value = r
+  formVisible.value = true
 }
 
 // ---- 批量管理：勾选 + 批量删除（配合大类/小类筛选形成「筛出一类 → 全选 → 删」的清理流）----
@@ -1062,127 +1020,18 @@ function onCardPointer(r: Resource, e: PointerEvent) {
   else onCardPointerDown(r, e)
 }
 
-// ---- 指定浏览器打开（网页资源）：列表来自本机已安装浏览器（Rust 注册表枚举） ----
-let browserCache: InstalledBrowser[] | null = null
-
-async function installedBrowsers(): Promise<InstalledBrowser[]> {
-  if (browserCache === null) {
-    try {
-      browserCache = isTauri() ? await tauriApi.listInstalledBrowsers() : []
-    } catch {
-      browserCache = []
-    }
+function onResourceContext(e: MouseEvent, r: Resource) {
+  // 批量管理模式下不弹单条菜单（避免「打开/编辑」在勾选语境里误触），也不放行原生菜单
+  if (batchMode.value) {
+    e.preventDefault()
+    return
   }
-  return browserCache
-}
-
-async function onOpenWithBrowser(r: Resource, b: InstalledBrowser) {
-  try {
-    await store.openResourceInBrowser(r.id, b.exe)
-  } catch (e) {
-    showToast(`无法用「${b.name}」打开：${String(e)}`)
-  }
-}
-
-async function onOpenInWindow(r: Resource) {
-  try {
-    await store.openResourceInWindow(r.id)
-  } catch (e) {
-    showToast(String(e))
-  }
-}
-
-/** 以管理员身份运行（UAC 确认）：仅「程序」资源有提权语义 */
-async function onOpenAsAdmin(r: Resource) {
-  try {
-    await store.launchResourceAsAdmin(r.id)
-  } catch (e) {
-    showToast(`无法以管理员身份运行「${r.name}」：${String(e)}`)
-  }
-}
-
-/** 在资源管理器中打开该资源所在位置并选中它 */
-async function onRevealInExplorer(r: Resource) {
-  try {
-    await store.revealResourceInExplorer(r.id)
-  } catch (e) {
-    showToast(`无法打开「${r.name}」所在位置：${String(e)}`)
-  }
-}
-
-async function onResourceContext(e: MouseEvent, r: Resource) {
-  e.preventDefault()
-  // 批量管理模式下不弹单条菜单（避免「打开/编辑」在勾选语境里误触）
-  if (batchMode.value) return
-  const items: ContextMenuItem[] = [{ label: '打开', onClick: () => onOpen(r) }]
-  const isApp = r.kind === 'app'
-  // UAC 提权是 Windows 专属（PowerShell Start-Process -Verb RunAs）；macOS 无对应语义，不显示。
-  // 命令模式（issue #57）不走「程序 + shell 参数」的提权链路，不显示。
-  if (isApp && !r.is_command && !IS_MAC) {
-    items.push({ label: '以管理员身份运行', onClick: () => void onOpenAsAdmin(r) })
-  }
-  // 「打开文件所在位置」只对本地路径型资源有意义（程序/文件），网页与命令没有所在目录
-  if (r.kind !== 'web' && !r.is_command) {
-    // 平台用语：Windows 是资源管理器的「打开文件所在位置」，macOS 是访达的「在访达中显示」
-    items.push({ label: IS_MAC ? '在访达中显示' : '打开文件所在位置', onClick: () => void onRevealInExplorer(r) })
-  }
-  // smb/ftp 等远程协议只有系统能打开：内嵌面板/独立窗口/指定浏览器入口只对 http(s) 出
-  let isWeb = false
-  if (r.kind === 'web') {
-    isWeb = true
-    if (isHttpWebTarget(r.target)) {
-      // 显式覆盖默认打开方式（默认方式见 设置 → 功能 → 速达）
-      items.push({ label: '在内嵌面板打开', dividerBefore: true, onClick: () => store.openWebPanel(r.id) })
-      items.push({ label: '在独立窗口打开', onClick: () => void onOpenInWindow(r) })
-      const browsers = await installedBrowsers()
-      for (const b of browsers) {
-        items.push({ label: `用 ${b.name} 打开`, onClick: () => void onOpenWithBrowser(r, b) })
-      }
-    }
-  }
-  // 移动到分区：只在建了分区后出现（当前归属不进列表；点开二级菜单沿用本坐标）
-  if (store.state.zones.length > 0) {
-    items.push({
-      label: '移动到分区',
-      dividerBefore: isWeb,
-      onClick: () => openZoneMoveMenu(e, r),
-    })
-  }
-  items.push({
-    label: '编辑',
-    dividerBefore: isWeb && store.state.zones.length === 0,
-    onClick: () => {
-      editing.value = r
-      formVisible.value = true
-    },
-  })
-  items.push({
-    label: '删除',
-    danger: true,
-    onClick: () => void onDeleteResource(r),
-  })
-  openMenu(e, items)
+  void openResourceMenu(e, r)
 }
 
 // ---- 弹窗 ----
 const formVisible = ref(false)
 const editing = ref<Resource | null>(null)
-
-async function onOpen(r: Resource) {
-  try {
-    await store.launchResource(r.id)
-  } catch (e) {
-    // 应用已卸载/移动：给一条能直接清理的出口，而不是只留一句看不清的路径报错
-    if (isTargetMissingError(e)) {
-      showToast(`找不到「${r.name}」对应的应用（可能已卸载或移动），可以删除这个条目`, {
-        label: '删除',
-        onClick: () => void onDeleteResource(r),
-      })
-      return
-    }
-    showToast(`无法打开「${r.name}」：${String(e)}`)
-  }
-}
 
 /** 后台抓取网页图标（favicon）并回填资源：导入书签 / 新增网页后自动补齐站点图标。
  *  抓取不阻塞导入（可能几十个域名、每个最长 8s）；回填前先确认资源还在且仍无图标，

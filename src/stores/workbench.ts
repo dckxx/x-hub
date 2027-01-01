@@ -266,6 +266,8 @@ const state = reactive<StoreState>({
     agent_prompt_on_dangerous: false,
     agent_ext_tools_enabled: true,
     agent_ext_tool_grants: {},
+    agent_compact_threshold_chars: 80000,
+    agent_compact_keep_turns: 3,
   },
   systemInfo: null,
   online: false,
@@ -1921,6 +1923,8 @@ export function useStore() {
     agent_about_me?: string
     agent_prompt_on_dangerous?: boolean
     agent_ext_tools_enabled?: boolean
+    agent_compact_threshold_chars?: number
+    agent_compact_keep_turns?: number
   }) {
     if (patch.agent_permission_mode !== undefined) state.config.agent_permission_mode = patch.agent_permission_mode
     if (patch.agent_about_me !== undefined) state.config.agent_about_me = patch.agent_about_me
@@ -1928,6 +1932,10 @@ export function useStore() {
       state.config.agent_prompt_on_dangerous = patch.agent_prompt_on_dangerous
     if (patch.agent_ext_tools_enabled !== undefined)
       state.config.agent_ext_tools_enabled = patch.agent_ext_tools_enabled
+    if (patch.agent_compact_threshold_chars !== undefined)
+      state.config.agent_compact_threshold_chars = patch.agent_compact_threshold_chars
+    if (patch.agent_compact_keep_turns !== undefined)
+      state.config.agent_compact_keep_turns = patch.agent_compact_keep_turns
     if (!isTauri()) return
     await tauriApi.saveConfig(state.config)
   }

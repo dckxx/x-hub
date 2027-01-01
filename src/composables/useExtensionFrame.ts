@@ -3,9 +3,11 @@ import { isTauri, tauriApi } from '../api/tauri'
 import {
   broadcastExtensionEvent,
   collectThemeTokens,
+  extensionFrameSurface,
   registerExtensionFrame,
   routeExtensionCall,
   routeExtensionCallResult,
+  takeQueuedExtensionEvents,
   unregisterExtensionFrame,
 } from './themeTokens'
 
@@ -13,6 +15,7 @@ const ERROR_CODES = [
   'PERMISSION_DENIED',
   'NOT_FOUND',
   'INVALID_ARGUMENT',
+  'CONFLICT',
   'IO_ERROR',
   'NETWORK_ERROR',
   'INTERNAL',
@@ -138,6 +141,15 @@ export function useExtensionFrame(
     if (elapsed >= RESUME_RELOAD_AFTER_MS) void load()
   }
 
+  /** 把宿主排队给本扩展的事件投进 iframe（桥脚本按 type:'event' 派发到 xhub.events.on 的监听器） */
+  function flushQueuedEvents() {
+    const frame = frameRef.value
+    if (!frame?.contentWindow || !expectedOrigin) return
+    for (const q of takeQueuedExtensionEvents(getExtId(), extensionFrameSurface(frame))) {
+      frame.contentWindow.postMessage({ __xhub: true, type: 'event', event: q.event, payload: q.payload }, expectedOrigin)
+    }
+  }
+
   /** 处理扩展 iframe 发来的 xhub RPC：转发到宿主 xhub_call，回传结果 */
   function onMessage(e: MessageEvent) {
     const frame = frameRef.value
@@ -182,6 +194,9 @@ export function useExtensionFrame(
     // 首条桥消息时补发当前形态：iframe 加载完成前 postMessage 无监听者会被丢弃，
     // URL query 又固化为加载时的旧形态——不补发则扩展停留在旧形态直到下次重载
     if (firstAlive && getVariant) broadcastVariant()
+    // 首条桥消息时补投宿主在 iframe 加载前排队的事件（典型：快捷键触发时该形态刚被打开，
+    // 事件入队等桥脚本跑起来；与「首帧补发 variant」同一模式——加载完成前 postMessage 无监听者会被丢弃）
+    if (firstAlive) flushQueuedEvents()
 
     // 扩展 module 请求打开自身某个形态（view/window/drawer）：通用能力，任何扩展 module 均可使用
     if (m.type === 'open') {
@@ -329,7 +344,7 @@ export function useExtensionFrame(
         const url = variant
           ? `${entryUrl}?xhub-variant=${encodeURIComponent(variant)}`
           : entryUrl
-        registerExtensionFrame(frameRef.value, getExtId(), expectedOrigin)
+        registerExtensionFrame(frameRef.value, getExtId(), expectedOrigin, getSurface() ?? '')
         // 看门狗：入口 HTML 已返回但 iframe 在超时内没有任何桥消息（桥脚本未运行）
         // → 判定白屏，落日志并给出友好提示，而不是永远停在空白页
         watchdogTimer = window.setTimeout(() => {
@@ -407,7 +422,7 @@ export function useExtensionFrame(
     }
     window.addEventListener('message', onMessage)
     document.addEventListener('visibilitychange', onVisibilityChange)
-    registerExtensionFrame(frameRef.value, getExtId())
+    registerExtensionFrame(frameRef.value, getExtId(), '', getSurface() ?? '')
     if (frameRef.value) frameRef.value.addEventListener('error', onFrameError)
     void load()
     devPollTimer = window.setInterval(() => void devPollTick(), DEV_POLL_MS)
@@ -430,7 +445,7 @@ export function useExtensionFrame(
   // 否则 iframe 停留在上一个扩展或已丢失的旧内容，表现为“切换没反应”或空白
   watch([getExtId, getSurface, getReloadKey ?? (() => 0)], () => {
     unregisterExtensionFrame(frameRef.value)
-    registerExtensionFrame(frameRef.value, getExtId())
+    registerExtensionFrame(frameRef.value, getExtId(), '', getSurface() ?? '')
     void load()
   })
 

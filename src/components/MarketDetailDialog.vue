@@ -101,6 +101,7 @@ const PERMISSION_LABELS: Record<string, string> = {
   system: '获取系统信息',
   notify: '弹出通知',
   events: '与其它扩展互通消息',
+  shortcut: '注册全局快捷键（在任何应用中按下就会触发该扩展；装后可在设置 → 快捷键里改键或关闭）',
   'shared-storage': '与其它扩展共享数据',
   titlebar: '在应用标题栏展示小部件（仅常驻运行时生效）',
 }

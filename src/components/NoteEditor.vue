@@ -440,7 +440,8 @@ function attachCodePasteListener(root: HTMLElement, view: EditorView): () => voi
  *
  * ⚠️ **不要用硬换行（hardbreak）拼段内换行**：Crepe 的段落是
  * `.milkdown .ProseMirror p { line-height: 1.5; padding: 4px 0 }`（theme/common/reset.css），
- * 本文件样式把段落 padding 收紧为 2px 0（段落之间自带 2+2px 间距）；hardbreak 只是行内换行，同一段里堆多行会比手敲的紧一半
+ * 本文件样式把段落 padding 收紧为 2px 0（段落之间自带 2+2px 间距）、行高收紧为 --notes-line-height（1.4，
+ * 见样式区 .crepe-root .milkdown）；hardbreak 只是行内换行，同一段里堆多行会比手敲的紧一半
  * （2026-11-05 用户反馈「粘贴的行距和手输的不一致」）。顺带：硬换行节点在 Crepe 里叫
  * `hardbreak`（不是 prosemirror 基线的 `hard_break`），取错名字还会静默丢掉换行——
  * 复制方向同款坑见 utils/clipboardPlainText.ts。
@@ -3903,6 +3904,25 @@ function onEditorAreaMouseDown(e: MouseEvent) {
 <style>
 /* Crepe 主题变量对齐应用设计令牌（全局块：高优先级选择器压过 frame.css 的 .milkdown 定义）。
    亮色基线 + [data-theme="dark"] 暗色覆盖，替代 Crepe 缺失的动态主题切换（Milkdown #1839） */
+/* 列表序号槽高度跟随首行行盒：Crepe 默认 label-wrapper / label 都固定 32px 高、label 上下 padding 4px，
+   比正文行盒（行高 21px + 上下 2px）高出一截——列表项之间因此比段落之间多出约 6px 空白，序号也被
+   32px 槽的居中位带得偏离正文首行（2026-12-30 用户反馈「速记行间距太大」「序号比内容高一点」）。
+   这里让槽高随内容，行高与上下 padding 同段落 p 逐项一致：序号基线与正文首行基线精确重合，
+   勾选框 / 圆点按行盒居中 */
+.crepe-root .milkdown .milkdown-list-item-block li .label-wrapper {
+  height: auto;
+}
+.crepe-root .milkdown .milkdown-list-item-block li .label-wrapper .label {
+  height: auto;
+  line-height: var(--notes-line-height, 1.4);
+  padding: 2px 0;
+  /* 显式 flex 居中，不依赖 Crepe 的 .milkdown-icon：勾选框 / 序号按首行行盒居中 */
+  display: inline-flex;
+  align-items: center;
+  /* 槽高不低于「行高 + 上下 padding」（box-sizing: border-box，含 padding）：
+     只含勾选框的 label 才不会比正文行盒矮、把序号顶到行盒上方 */
+  min-height: calc(var(--notes-line-height, 1.4) * 1em + 4px);
+}
 /* 有序任务项：序号和勾选框并排。默认标签槽只有 24px，只够放下勾选框。 */
 .crepe-root .milkdown .milkdown-list-item-block li .label-wrapper:has(.ol-task-no) {
   width: auto;
@@ -3910,8 +3930,7 @@ function onEditorAreaMouseDown(e: MouseEvent) {
 }
 .crepe-root .milkdown .milkdown-list-item-block li .label-wrapper .label:has(.ol-task-no) {
   width: auto;
-  display: inline-flex;
-  align-items: center;
+  /* 序号 + 勾选框整体靠右贴正文（普通序号沿用居中） */
   justify-content: flex-end;
   gap: 2px;
 }
@@ -3923,7 +3942,9 @@ function onEditorAreaMouseDown(e: MouseEvent) {
   line-height: 1;
   font-size: 0.875em;
 }
-.crepe-root .milkdown .ol-task-no + svg {
+/* 勾选框统一 18px：Crepe 默认 24px，比 21px 行盒还高，任务项会被撑高 3px、勾选框中心比文字低 1.5px
+   （有序任务项此前已是 18px，这里两种任务项统一同一尺寸） */
+.crepe-root .milkdown .milkdown-list-item-block li .label-wrapper svg {
   width: 18px;
   height: 18px;
   flex: none;
@@ -3931,6 +3952,10 @@ function onEditorAreaMouseDown(e: MouseEvent) {
 
 .crepe-root .milkdown {
   --crepe-base-font-size: calc(15px * var(--fs-notes, 1));
+  /* 正文行高：段落 p 与列表序号槽共用同一变量（两处行盒必须一致，序号基线才与正文首行重合）。
+     Crepe 默认 1.5，15px 中文正文偏松（2026-12-30 用户反馈「速记行间距太大」），收紧为 1.4；
+     无单位值随 --fs-notes 字号缩放 */
+  --notes-line-height: 1.4;
   --crepe-color-background: transparent;
   --crepe-color-on-background: var(--text-1);
   --crepe-color-surface: var(--input-bg);
@@ -3982,9 +4007,11 @@ html[data-wallpaper-clear='1'] .crepe-root .milkdown {
 }
 
 /* 段落间距：Crepe 默认 padding 4px 0（相邻段合计 8px），收紧为上下 2px（合计 4px）。
-   段落行高仍沿用 Crepe 的 line-height: 1.5 */
+   段落行高走 --notes-line-height（Crepe 默认 1.5 → 1.4，定义在上方 .crepe-root .milkdown），
+   列表序号槽同引用——两处行盒一致，序号基线才与正文首行重合 */
 .crepe-root .milkdown .ProseMirror p {
   padding: 2px 0;
+  line-height: var(--notes-line-height, 1.4);
 }
 
 /* 长行在栏宽内折行，不再把整块编辑区撑出横向滚动。

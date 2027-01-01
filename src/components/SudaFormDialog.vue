@@ -27,28 +27,28 @@ const props = defineProps<{
   } | null
 }>()
 
+/** 提交载荷：编辑态带 id（更新），新增态无 id。宿主速达页 Suda.vue 与工作台卡片 SudaCustomCard 共用 */
+export interface ResourceFormPayload {
+  id?: number
+  kind: 'app' | 'web' | 'file'
+  name: string
+  target: string
+  category?: string | null
+  icon?: string | null
+  args?: string | null
+  zoneId?: number | null
+  description?: string | null
+  remark?: string | null
+  remarkLabel?: string | null
+  /** kind=app 时为 true：命令模式（target/args 走系统 Shell，issue #57） */
+  isCommand?: boolean
+  /** kind=app 且非命令模式：允许多开（issue #64） */
+  allowMulti?: boolean
+}
+
 const emit = defineEmits<{
   (e: 'close'): void
-  (
-    e: 'submit',
-    payload: {
-      id?: number
-      kind: 'app' | 'web' | 'file'
-      name: string
-      target: string
-      category?: string | null
-      icon?: string | null
-      args?: string | null
-      zoneId?: number | null
-      description?: string | null
-      remark?: string | null
-      remarkLabel?: string | null
-      /** kind=app 时为 true：命令模式（target/args 走系统 Shell，issue #57） */
-      isCommand?: boolean
-      /** kind=app 且非命令模式：允许多开（issue #64） */
-      allowMulti?: boolean
-    },
-  ): void
+  (e: 'submit', payload: ResourceFormPayload): void
 }>()
 
 const kind = ref<'app' | 'web' | 'file'>('app')

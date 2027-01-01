@@ -301,6 +301,47 @@ pub fn build_push_items(
     let mut batch = PushBatch::default();
     let mut bytes = 0usize;
     for mut e in entries {
+        // 「AI 记忆」文件夹里的笔记不参与云同步（2027-01-01）：
+        // - outbox 里残留的 upsert 若行现在落在 AI 记忆子树内：曾同步过（有行级 rev 或墓碑）→
+        //   转成 delete 清掉云端副本；从未同步过的直接跳过（清 outbox）。
+        // - 行从 AI 记忆移出后重新进入同步范围（存在墓碑）：清墓碑并把 sync_updated_at 提到
+        //   墓碑之后，保证 LWW 能覆盖云端墓碑（否则旧戳会被服务端 stale 拒掉、永远推不上去）。
+        if e.entity == "note" && e.op == "upsert" {
+            if let Some(n) = load_note(conn, e.rowid) {
+                if super::map::note_is_memory(conn, n.folder_id) {
+                    let row_uid = uid_of_row(conn, "note", e.rowid);
+                    let ever: bool = row_uid.as_deref().is_some_and(|u| {
+                        repo::tombstone_get(conn, "note", u).ok().flatten().is_some()
+                            || conn
+                                .query_row(
+                                    "SELECT 1 FROM sync_schema_rev WHERE entity = 'note' AND uid = ?1",
+                                    params![u],
+                                    |_| Ok(()),
+                                )
+                                .is_ok()
+                    });
+                    if let (true, Some(uid)) = (ever, row_uid) {
+                        let ts = repo::tombstone_get(conn, "note", &uid).ok().flatten().unwrap_or_else(now_ms);
+                        e.op = "delete".into();
+                        e.uid = Some(uid.clone());
+                        let _ = repo::tombstone_add(conn, "note", &uid, ts);
+                        let _ = conn.execute("DELETE FROM sync_schema_rev WHERE entity = 'note' AND uid = ?1", params![uid]);
+                    } else {
+                        batch.skipped.push(e);
+                        continue;
+                    }
+                } else if let Some(uid) = uid_of_row(conn, "note", e.rowid) {
+                    if let Some(ts) = repo::tombstone_get(conn, "note", &uid).ok().flatten() {
+                        let _ = conn.execute("DELETE FROM sync_tombstones WHERE entity = 'note' AND uid = ?1", params![uid]);
+                        let bumped = now_ms().max(ts + 1);
+                        let _ = conn.execute(
+                            "UPDATE notes SET sync_updated_at = MAX(COALESCE(sync_updated_at, 0), ?1) WHERE id = ?2",
+                            params![bumped, e.rowid],
+                        );
+                    }
+                }
+            }
+        }
         let uid = match (e.op.as_str(), e.uid.as_deref()) {
             ("delete", Some(uid)) => uid.to_string(),
             ("delete", None) => {
@@ -451,6 +492,8 @@ pub struct ApplyStats {
     pub applied: usize,
     pub local_newer: usize,
     pub tombstoned: usize,
+    /// 远端载荷落在「AI 记忆」子树 / 保护本地记忆笔记而被忽略的条数（不落库、不重试）
+    pub ignored: usize,
     pub deferred: usize,
     pub failed: usize,
     /// 其中「当前 key_version 的行解不开」的条数。只有这类失败值得让上层停住游标：
@@ -604,6 +647,11 @@ pub fn apply_remote_changes(
                 // 行已删，行级 rev 不再有用（本地缺失 → 远端永远优先应用，不靠 rev 裁决）；
                 // 清掉它，避免侧表随删除/墓碑无限增长。
                 clear_row_schema_rev(conn, &entity, &uid).map_err(|e| e.to_string())?;
+            }
+            Ok(super::map::ApplyOutcome::Ignored) => {
+                stats.ignored += 1;
+                // 记下已见 rev 让游标前进（不标脏、不落库）：AI 记忆笔记的远端载荷忽略
+                set_row_schema_rev(conn, &entity, &uid, remote_rev).map_err(|e| e.to_string())?;
             }
             Ok(super::map::ApplyOutcome::Deferred) => {
                 deferred.push(uid);
@@ -1497,5 +1545,67 @@ mod tests {
         // 重新开启（新空间）：必须重新全量标脏，否则新空间永远收不到存量数据
         let again = mark_all_dirty_if_first_push(&conn).unwrap();
         assert_eq!(again, 2, "重新开启必须重新全量标脏（否则云端永远空着）");
+    }
+
+    /// 「AI 记忆」文件夹里的笔记不参与云同步（2027-01-01）：
+    /// - 从未同步过的记忆笔记即使混进 outbox upsert 也被跳过（清 outbox）；
+    /// - 曾同步过的记忆笔记混进 upsert 时转成 delete（清云端副本，本地保留）；
+    /// - 从 AI 记忆移出的笔记重新同步：清墓碑并把戳提到墓碑之后，LWW 才能覆盖云端墓碑。
+    #[test]
+    fn build_push_items_handles_memory_notes() {
+        use crate::repo::note::{self, MEMORY_FOLDER};
+        let conn = db::init_in_memory().unwrap();
+        let mem = crate::repo::note_folder::builtin_id_by_name(&conn, MEMORY_FOLDER).unwrap().unwrap();
+        let key = keys();
+
+        // 1) 从未同步过的记忆笔记：outbox 里即便有 upsert 也跳过
+        let never = note::create_in(&conn, "记忆-从未同步", "x", Some(mem), "").unwrap();
+        conn.execute(
+            "INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('note', ?1, 'upsert', NULL)
+             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert'",
+            params![never.id],
+        )
+        .unwrap();
+        let batch = build_push_items(&conn, &key, 100, PUSH_BATCH_BYTES).unwrap();
+        assert!(batch.items.is_empty(), "从未同步过的记忆笔记不该被推");
+        assert_eq!(batch.skipped.len(), 1);
+        assert_eq!(batch.skipped[0].rowid, never.id);
+
+        // 2) 曾同步过的记忆笔记：upsert 转 delete
+        let synced = note::create(&conn, "普通-曾同步").unwrap();
+        repo::ensure_uids(&conn).unwrap();
+        let uid = uid_of_row(&conn, "note", synced.id).unwrap();
+        conn.execute(
+            "INSERT INTO sync_schema_rev(entity, uid, rev) VALUES ('note', ?1, 1)",
+            params![uid],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM sync_outbox", []).unwrap();
+        note::set_folder(&conn, synced.id, Some(mem)).unwrap(); // 触发器写 delete
+        // 模拟文件夹移动 / 标签触发把它的 outbox 条目变回 upsert
+        conn.execute(
+            "INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('note', ?1, 'upsert', NULL)
+             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert'",
+            params![synced.id],
+        )
+        .unwrap();
+        let batch = build_push_items(&conn, &key, 100, PUSH_BATCH_BYTES).unwrap();
+        assert_eq!(batch.items.len(), 1, "曾同步过的记忆笔记要发 delete 清云端");
+        assert_eq!(batch.consumed[0].op, "delete");
+        assert_eq!(batch.consumed[0].uid.as_deref(), Some(uid.as_str()));
+        assert!(repo::tombstone_get(&conn, "note", &uid).unwrap().is_some());
+        assert!(note::get(&conn, synced.id).is_ok(), "本地记忆笔记保留");
+
+        // 3) 从 AI 记忆移出：清墓碑、提戳、正常推 upsert
+        note::set_folder(&conn, synced.id, None).unwrap();
+        let ts = repo::tombstone_get(&conn, "note", &uid).unwrap().unwrap();
+        let batch = build_push_items(&conn, &key, 100, PUSH_BATCH_BYTES).unwrap();
+        assert_eq!(batch.items.len(), 1, "移出 AI 记忆后要重新上云");
+        assert_eq!(batch.consumed[0].op, "upsert");
+        assert!(repo::tombstone_get(&conn, "note", &uid).is_err(), "重新同步后墓碑应清掉");
+        let bumped: i64 = conn
+            .query_row("SELECT sync_updated_at FROM notes WHERE id = ?1", params![synced.id], |r| r.get(0))
+            .unwrap();
+        assert!(bumped > ts, "sync_updated_at 必须晚于墓碑，LWW 才能覆盖云端墓碑（bumped={bumped}, ts={ts}）");
     }
 }

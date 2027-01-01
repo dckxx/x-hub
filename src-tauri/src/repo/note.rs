@@ -1,6 +1,6 @@
 use crate::models::Note;
 use crate::repo::now;
-use rusqlite::{params, Connection, Result};
+use rusqlite::{params, Connection, OptionalExtension, Result};
 
 /// 笔记数据访问（速记改造，docs/speednote-plan.md）：
 /// - 速记视图口径「手动排序位升序在前，未排序按创建时间正序垫后」（NULL = 未手动排序，
@@ -82,6 +82,49 @@ pub fn get(conn: &Connection, id: i64) -> Result<Note> {
         params![id],
         row_to_note,
     )
+}
+
+/// 「AI 记忆」内置文件夹名（会话记忆 / 工作区记忆笔记都放这里；db.rs 种子保证存在）
+pub const MEMORY_FOLDER: &str = "AI 记忆";
+
+/// 记忆笔记 upsert（2027-01-01）：`note_id` 指向的笔记存在且未删 → 原地更新标题与正文（保留用户的
+/// 双链 / 标签，正文整体替换）；否则（首次 / 用户删了）在「AI 记忆」文件夹新建。返回笔记 id。
+/// 文件夹找不到（库未迁移）时返回 Err，调用方降级为只写 compacted_summary 副本
+pub fn upsert_memory_note(conn: &Connection, note_id: i64, title: &str, content: &str) -> Result<i64> {
+    if note_id > 0 {
+        if let Some(n) = get_optional(conn, note_id)? {
+            update(conn, n.id, title, content)?;
+            return Ok(n.id);
+        }
+    }
+    let folder = super::note_folder::builtin_id_by_name(conn, MEMORY_FOLDER)?
+        .ok_or_else(|| rusqlite::Error::QueryReturnedNoRows)?;
+    Ok(create_in(conn, title, content, Some(folder), "")?.id)
+}
+
+/// 读记忆笔记当前内容：笔记不存在 / 已进回收站 / 正文为空 → None（调用方降级到 compacted_summary 副本）
+pub fn memory_note_content(conn: &Connection, note_id: i64) -> Result<Option<String>> {
+    if note_id <= 0 {
+        return Ok(None);
+    }
+    let content: Option<String> = conn
+        .query_row(
+            "SELECT content FROM notes WHERE id = ?1 AND deleted_at IS NULL",
+            params![note_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(content.filter(|c| !c.trim().is_empty()))
+}
+
+/// 活笔记按 id 取（不含回收站）
+pub fn get_optional(conn: &Connection, id: i64) -> Result<Option<Note>> {
+    conn.query_row(
+        &format!("SELECT {NOTE_COLS} FROM notes WHERE id = ?1 AND deleted_at IS NULL"),
+        params![id],
+        row_to_note,
+    )
+    .optional()
 }
 
 /// 全量活笔记（不含回收站）。列表本身不规定展示顺序，排序口径由各消费方自定
@@ -353,6 +396,33 @@ pub fn row_to_note(row: &rusqlite::Row) -> Result<Note> {
 mod tests {
     use super::*;
     use crate::db::init_in_memory;
+
+    #[test]
+    fn upsert_memory_note_creates_updates_and_recreates() {
+        // 记忆笔记（2027-01-01）：首次在「AI 记忆」内置文件夹新建；同 id 再写 = 原地更新；
+        // 笔记被用户删进回收站后 → 不复活它，新建一篇（用户删笔记 = 不想要那篇）
+        let conn = init_in_memory().unwrap();
+        let folder = super::super::note_folder::builtin_id_by_name(&conn, MEMORY_FOLDER)
+            .unwrap()
+            .expect("db 种子应保证「AI 记忆」文件夹存在");
+        let id1 = upsert_memory_note(&conn, 0, "对话 · 登录 bug", "第一版").unwrap();
+        let n = get(&conn, id1).unwrap();
+        assert_eq!((n.folder_id, n.title.as_str(), n.content.as_str()), (Some(folder), "对话 · 登录 bug", "第一版"));
+        let id2 = upsert_memory_note(&conn, id1, "对话 · 登录 bug", "第二版").unwrap();
+        assert_eq!(id2, id1, "同一篇笔记原地更新");
+        assert_eq!(get(&conn, id1).unwrap().content, "第二版");
+        assert_eq!(memory_note_content(&conn, id1).unwrap().as_deref(), Some("第二版"));
+        // 进回收站：content 读不到；再 upsert 新建另一篇
+        delete(&conn, id1).unwrap();
+        assert_eq!(memory_note_content(&conn, id1).unwrap(), None);
+        let id3 = upsert_memory_note(&conn, id1, "对话 · 登录 bug", "第三版").unwrap();
+        assert_ne!(id3, id1, "已删的笔记不复活，新建一篇");
+        assert_eq!(get(&conn, id3).unwrap().content, "第三版");
+        // 清空正文 → 当作没有
+        update(&conn, id3, "对话 · 登录 bug", "").unwrap();
+        assert_eq!(memory_note_content(&conn, id3).unwrap(), None);
+        assert_eq!(memory_note_content(&conn, 0).unwrap(), None);
+    }
 
     #[test]
     fn create_and_get_note() {

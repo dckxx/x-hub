@@ -1,32 +1,106 @@
 use crate::models::ChatMessage;
-use crate::repo;
-use rusqlite::{Connection, Result};
 
-/// 上下文窗口保留的完整 turn 数（计划 §4①：8 起步，待实测调整）
-pub const CONTEXT_MAX_TURNS: usize = 8;
 /// 单次从库里读取的行数上限（0.9.0 审查优化：此前全量加载整个会话再分组，
-/// 长会话（数千行）每次发消息都全表读出；8 个 turn 的窗口语义不需要更早的行）
+/// 长会话（数千行）每次发消息都全表读出；追加式历史（ADR 0018）下它只是防炸闸，
+/// 超过 500 行的会话靠压缩控制体积，更早的行不进上下文）
 pub const CONTEXT_ROW_LIMIT: i64 = 500;
 
-/// 组装发送给模型的上下文：按 turn 截断 + 历史工具消息成对剪枝（计划 §4①②）。
+/// 组装发送给模型的上下文：去掉已被摘要覆盖的消息（id ≤ 边界）→ 全部历史**追加式**进上下文
+/// → 已有压缩摘要置顶注入（计划 §4③）。纯函数版（测试 / 压缩后复用）；
+/// 生产入口是 `commands::build_agent_history`（读库 + 按需压缩后调这里）。
 ///
-/// - **按 turn 截断**：只保留最近 N 个**完整** turn——同一 turn 的消息（user + 中间工具
-///   过程 + 最终回复）要么全留、要么全不留，绝不截半个 turn（按条数截断在 agent 场景下
-///   会把工具调用与其结果截散，模型直接失去关键上下文）。
-/// - **历史工具剪枝**：除最近一个 turn 外，更早 turn 里的「assistant(tool_calls) + 其
-///   tool 结果」整组剪掉，只留 user + 最终 assistant 正文——中间过程的信息已体现在该
-///   turn 的最终回复里，剪掉省 token。**整组剪**天然满足 §4② 铁律（tool_call_id 与调用
-///   成对出现/成对消失），不会被上游判 400。
-/// - `turn_id` 为 NULL 的消息（更老版本写入的）按「user 开新组、其余跟随前一组」兜底归组，
-///   同样保证整组去留。
-pub fn build_context(conn: &Connection, session_id: i64) -> Result<Vec<ChatMessage>> {
-    let all = repo::chat::list_recent_messages(conn, session_id, CONTEXT_ROW_LIMIT)?;
-    Ok(build_context_from(all))
+/// - **追加式，不改写历史（ADR 0018 缓存优化）**：此前「8 turn 滑动窗口 + 更早 turn 剪掉工具过程」
+///   每回合都改写历史——上一回合还是「最近 turn」保留工具过程、下一回合就被剪掉，最近一轮
+///   （通常最大、含工具结果）从那里起永远 miss；超 8 轮还要再丢最老一轮。现在全部 turn 原样进
+///   上下文，体积交给 `compact` 按阈值摘要（DSH：rewriting an earlier result ends the provider's
+///   prompt-cache reuse from that result onward）。
+/// - **tool 结果回填前过 cap**：库里存的是全文（界面可展开看完整内容），只有发给模型的副本过
+///   `cap_for_model`（老数据本就是截断版，不超上限原样不动）；user / assistant 正文从不截。
+/// - **长会话压缩（§4③）**：`chat_sessions.compacted_summary` 非空时作为一条 user 消息置顶注入
+///   （带 `compact::SUMMARY_PREFIX` 前缀），id ≤ `compacted_before_msg_id` 的消息不再进上下文
+///   （库里完整保留，界面照常显示）。
+/// - **头部残组丢弃**：500 行上限截在回合中间时，头部那组不带 user 起始（从 assistant/tool 行
+///   开始）——孤儿 tool 消息发出去会被上游 400，整组丢弃。
+pub fn build_context_with_summary(
+    all: Vec<ChatMessage>,
+    compacted_before_msg_id: i64,
+    summary: &str,
+) -> Vec<ChatMessage> {
+    let all = drop_compacted(all, compacted_before_msg_id);
+    let mut out = build_context_from(all);
+    if !summary.trim().is_empty() {
+        out.insert(0, summary_message(summary));
+    }
+    out
 }
 
-/// 纯函数版（测试与未来缓存复用）：分组 → 截断 → 剪枝。
-pub fn build_context_from(all: Vec<ChatMessage>) -> Vec<ChatMessage> {
-    // 1) 按 turn 分组（保序）：有 turn_id 用 turn_id；NULL 时 user 开新组、其余跟随当前组
+/// 工作区记忆笔记作为一条 user 消息（带 `compact::WORKSPACE_MEMORY_PREFIX` 前缀；跨会话共享）
+pub fn workspace_memory_message(content: &str) -> ChatMessage {
+    ChatMessage {
+        id: 0,
+        session_id: 0,
+        turn_id: None,
+        role: "user".into(),
+        content: format!("{}\n{}", super::compact::WORKSPACE_MEMORY_PREFIX, content.trim()),
+        tool_calls: None,
+        tool_call_id: None,
+        tool_name: None,
+        tool_status: None,
+        hidden: false,
+        attachments: String::new(),
+        meta: None,
+        reasoning: None,
+        created_at: String::new(),
+    }
+}
+
+/// 同 `build_context_with_summary`，并在最前面再放一条工作区记忆（它比会话记忆稳定：不随压缩变化，
+/// 放最前让会话摘要的变化只从它之后开始 miss）。工作区记忆为空 / 全空白时不放
+pub fn build_context_with_memories(
+    all: Vec<ChatMessage>,
+    compacted_before_msg_id: i64,
+    session_summary: &str,
+    workspace_memory: Option<&str>,
+) -> Vec<ChatMessage> {
+    let mut out = build_context_with_summary(all, compacted_before_msg_id, session_summary);
+    if let Some(ws) = workspace_memory.filter(|s| !s.trim().is_empty()) {
+        out.insert(0, workspace_memory_message(ws));
+    }
+    out
+}
+
+/// 去掉已被压缩摘要覆盖的消息：边界 ≤ 0 = 未压缩，原样返回
+pub fn drop_compacted(mut all: Vec<ChatMessage>, before_msg_id: i64) -> Vec<ChatMessage> {
+    if before_msg_id <= 0 {
+        return all;
+    }
+    all.retain(|m| m.id > before_msg_id);
+    all
+}
+
+/// 摘要消息：user 角色 + 固定前缀（只在请求载荷里，不落库；模型据此知道这是回忆而非新指令）
+pub fn summary_message(summary: &str) -> ChatMessage {
+    ChatMessage {
+        id: 0,
+        session_id: 0,
+        turn_id: None,
+        role: "user".into(),
+        content: format!("{}\n{}", super::compact::SUMMARY_PREFIX, summary.trim()),
+        tool_calls: None,
+        tool_call_id: None,
+        tool_name: None,
+        tool_status: None,
+        hidden: false,
+        attachments: String::new(),
+        meta: None,
+        reasoning: None,
+        created_at: String::new(),
+    }
+}
+
+/// 按 turn 分组（保序）：有 turn_id 用 turn_id；NULL 时 user 开新组、其余跟随当前组。
+/// 长会话压缩的决策（compact.rs）用同一份分组，保证「只压完整 turn」口径一致
+pub fn group_turns(all: Vec<ChatMessage>) -> Vec<Vec<ChatMessage>> {
     let mut groups: Vec<Vec<ChatMessage>> = Vec::new();
     let mut current_key = String::new();
     for m in all {
@@ -48,6 +122,12 @@ pub fn build_context_from(all: Vec<ChatMessage>) -> Vec<ChatMessage> {
             }
         }
     }
+    groups
+}
+
+/// 纯函数版：丢头部残组 → 全部 turn 追加式输出 → tool 结果过 cap（见 `build_context_with_summary` 文档）
+pub fn build_context_from(all: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut groups = group_turns(all);
 
     // 行数上限截在回合中间时，头部那组不带 user 起始（从 assistant/tool 行开始）——
     // 残组整组丢弃：它的孤儿 tool 消息发出去会被上游 400（完整回合必以 user 开头）
@@ -55,24 +135,17 @@ pub fn build_context_from(all: Vec<ChatMessage>) -> Vec<ChatMessage> {
         groups.remove(0);
     }
 
-    // 2) 截断：只留最近 N 个完整 turn
-    let keep_from = groups.len().saturating_sub(CONTEXT_MAX_TURNS);
-
-    // 3) 剪枝：除最后一组（最近的 turn）外，把中间工具过程整组剪掉
-    let mut out: Vec<ChatMessage> = Vec::new();
-    for (i, msgs) in groups.iter().enumerate().skip(keep_from) {
-        if i == groups.len() - 1 {
-            out.extend(msgs.iter().cloned());
-        } else {
-            // tool 消息与携带 tool_calls 的 assistant 一起消失——成对铁律
-            out.extend(
-                msgs.iter()
-                    .filter(|m| m.role != "tool" && m.tool_calls.is_none())
-                    .cloned(),
-            );
-        }
-    }
-    out
+    // 追加式：全部 turn 按原顺序进上下文，不改写任何消息；只有 tool 结果（库里是全文）回填前过 cap
+    groups
+        .into_iter()
+        .flatten()
+        .map(|mut m| {
+            if m.role == "tool" {
+                m.content = super::tools::cap_for_model(&m.content);
+            }
+            m
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -90,6 +163,10 @@ mod tests {
             tool_call_id: None,
             tool_name: None,
             tool_status: None,
+            hidden: false,
+            attachments: String::new(),
+            meta: None,
+            reasoning: None,
             created_at: String::new(),
         }
     }
@@ -110,10 +187,10 @@ mod tests {
         assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
     }
 
+    /// ADR 0018 缓存优化：历史**追加式**——更早 turn 的工具过程不再被剪（改写即缓存失效），
+    /// tool 消息与携带 tool_calls 的 assistant 始终成对保留
     #[test]
-    fn prunes_tool_pairs_in_older_turns_but_keeps_last_turn_intact() {
-        // 历史 turn：user + assistant(tool_calls) + tool + 最终 assistant → 剪掉中间两个；
-        // 最近 turn：工具过程全保留
+    fn keeps_tool_pairs_in_all_turns() {
         let all = vec![
             msg(1, Some("t1"), "user", "我的待办", None),
             msg(2, Some("t1"), "assistant", "", Some(r#"[{"id":"c1"}]"#)),
@@ -129,11 +206,13 @@ mod tests {
             .iter()
             .map(|m| format!("{}:{}", m.role, m.content))
             .collect();
-        // t1 被剪成 user + 最终 assistant；t2 原样保留
+        // 两个 turn 的工具过程都原样保留（追加式，不改写历史）
         assert_eq!(
             rendered,
             vec![
                 "user:我的待办".to_string(),
+                "assistant:".to_string(),
+                "tool:[...]".to_string(),
                 "assistant:你有 3 条待办".to_string(),
                 "user:再查一次".to_string(),
                 "assistant:".to_string(),
@@ -159,11 +238,11 @@ mod tests {
         assert_eq!(ctx[3].turn_id.as_deref(), Some("t_new"));
     }
 
+    /// ADR 0018 缓存优化：不再有 8 turn 滑动窗口——超长会话全部 turn 都进上下文，体积交给压缩
     #[test]
-    fn window_never_splits_a_turn() {
-        // turn 数超过窗口：留 FULL_TURN 个完整 turn，条数可以很多
+    fn appends_all_turns_without_window() {
         let mut all = Vec::new();
-        for t in 0..(CONTEXT_MAX_TURNS + 3) {
+        for t in 0..12 {
             let turn = format!("t{t}");
             all.push(msg((t * 4) as i64 + 1, Some(&turn), "user", "问", None));
             all.push(msg((t * 4) as i64 + 2, Some(&turn), "assistant", "", Some("[{}]")));
@@ -171,9 +250,9 @@ mod tests {
             all.push(msg((t * 4) as i64 + 4, Some(&turn), "assistant", "答", None));
         }
         let ctx = build_context_from(all);
-        // 窗口内 8 个 turn × 每组剪后 2 条（user + 最终答）+ 最后一组 4 条全留
-        assert_eq!(ctx.len(), (CONTEXT_MAX_TURNS - 1) * 2 + 4);
-        assert_eq!(ctx.first().unwrap().turn_id.as_deref(), Some("t3"));
+        // 12 个 turn × 4 条全留，首组就是最早的 t0
+        assert_eq!(ctx.len(), 48);
+        assert_eq!(ctx.first().unwrap().turn_id.as_deref(), Some("t0"));
     }
 
     /// 0.9.0 审查回归（LIMIT 截断防护）：行数上限截在回合中间时，头部残组（无 user
@@ -195,5 +274,57 @@ mod tests {
         // 头部就是完整组（user 开头）时不受影响
         let all2 = vec![msg(1, Some("t0"), "user", "问", None), msg(2, Some("t1"), "user", "问", None)];
         assert_eq!(build_context_from(all2).len(), 2);
+    }
+
+    /// 2026-12-30：落库改为全文后，最近 turn 的超长 tool 结果回填模型前必须过 cap，
+    /// 否则一篇几十万字的载荷会全文进上下文；阈值以内（界面/库里的全文）原样放行，
+    /// user / assistant 正文从不截（AI 回复与用户消息没有截断一说）
+    #[test]
+    fn last_turn_tool_results_are_capped_for_model() {
+        let max = super::super::tools::MODEL_RESULT_MAX_CHARS;
+        let long = "字".repeat(max + 5_000);
+        let all = vec![
+            msg(1, Some("t1"), "user", "读笔记", None),
+            msg(2, Some("t1"), "assistant", "", Some(r#"[{"id":"c1"}]"#)),
+            msg(3, Some("t1"), "tool", &long, None),
+            msg(4, Some("t1"), "assistant", "读完了", None),
+        ];
+        let ctx = build_context_from(all);
+        let tool = ctx.iter().find(|m| m.role == "tool").unwrap();
+        let n = tool.content.chars().count();
+        assert!(n > max && n < max + 100, "截断后长度 {n}");
+        assert!(tool.content.contains("已截断"));
+        assert_eq!(ctx.iter().find(|m| m.id == 4).unwrap().content, "读完了");
+        // 阈值以内的全文（库里就是全文）原样进上下文
+        let within = "字".repeat(max);
+        let all2 = vec![
+            msg(1, Some("t1"), "user", "读笔记", None),
+            msg(2, Some("t1"), "tool", &within, None),
+        ];
+        assert_eq!(build_context_from(all2)[1].content.chars().count(), max);
+    }
+
+    /// 2026-12-30 长会话压缩：摘要置顶注入（user 角色 + 前缀），id ≤ 边界的已摘要消息不再进窗口；
+    /// 未压缩（边界 0 / 空摘要）时既不丢消息也不注入
+    #[test]
+    fn summary_prepended_and_compacted_messages_dropped() {
+        let all = vec![
+            msg(1, Some("t1"), "user", "旧问题一", None),
+            msg(2, Some("t1"), "assistant", "旧答一", None),
+            msg(3, Some("t2"), "user", "旧问题二", None),
+            msg(4, Some("t2"), "assistant", "旧答二", None),
+            msg(5, Some("t3"), "user", "新问题", None),
+        ];
+        // 边界 4：t1/t2 已摘要，只剩 t3；摘要带前缀置顶
+        let ctx = build_context_with_summary(all.clone(), 4, "更早的要点");
+        assert_eq!(ctx.len(), 2);
+        assert_eq!(ctx[0].role, "user");
+        assert!(ctx[0].content.starts_with(super::super::compact::SUMMARY_PREFIX));
+        assert!(ctx[0].content.ends_with("更早的要点"));
+        assert_eq!(ctx[1].content, "新问题");
+        // 未压缩：原样、不注入
+        let plain = build_context_with_summary(all, 0, "");
+        assert_eq!(plain.len(), 5);
+        assert!(!plain.iter().any(|m| m.content.contains("摘要")));
     }
 }

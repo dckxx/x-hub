@@ -475,6 +475,25 @@ pub(crate) static CAPABILITIES: &[Capability] = &[
         permission: None,
         handler: CapabilityHandler::Async(service_request),
     },
+    // 扩展全局快捷键（实现在 ext_shortcut.rs；list 只读自己的，set / reset 需 shortcut 权限）
+    Capability {
+        namespace: "shortcut",
+        method: "list",
+        permission: None,
+        handler: CapabilityHandler::Sync(shortcut_list),
+    },
+    Capability {
+        namespace: "shortcut",
+        method: "set",
+        permission: Some("shortcut"),
+        handler: CapabilityHandler::Async(shortcut_set),
+    },
+    Capability {
+        namespace: "shortcut",
+        method: "reset",
+        permission: Some("shortcut"),
+        handler: CapabilityHandler::Async(shortcut_reset),
+    },
 ];
 
 /// 暴露全部能力表（供 extension.rs 在扫描时做 requires 能力校验）。
@@ -2460,6 +2479,48 @@ fn clipboard_read_text(
         .map(|(t, _)| t)
         .unwrap_or_default();
     Ok(json!(text))
+}
+
+// ---------- shortcut（扩展全局快捷键；裁定 / 注册 / 落盘都在 ext_shortcut.rs） ----------
+
+/// shortcut.list：本扩展全部带 `shortcut` 槽位的 action 的裁定后状态（无需权限，只读自己的）
+fn shortcut_list(
+    app: &tauri::AppHandle,
+    _state: &DbState,
+    ext_id: &str,
+    _args: Value,
+) -> Result<Value, String> {
+    to_json(Ok(crate::ext_shortcut::list_for(app, ext_id)))
+}
+
+fn shortcut_arg(args: &Value, name: &str) -> Result<String, String> {
+    args.get(name)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("INVALID_ARGUMENT: 缺少 {name}"))
+}
+
+fn to_json<T: serde::Serialize>(r: Result<T, String>) -> Result<Value, String> {
+    r.and_then(|v| serde_json::to_value(v).map_err(|e| format!("INTERNAL: {e}")))
+}
+
+/// shortcut.set：改键。只能在 manifest 已声明 `shortcut` 字段的 action 内改；
+/// 冲突 / 非法时 reject（CONFLICT / INVALID_ARGUMENT，文案与宿主设置页同一套）且不落盘。
+/// 必须是 async handler：内部要 sync 注册热键（红线：不能在同步上下文等热键线程）
+fn shortcut_set(app: tauri::AppHandle, ext_id: String, args: Value) -> BoxFuture<Result<Value, String>> {
+    Box::pin(async move {
+        let action_id = shortcut_arg(&args, "actionId")?;
+        let key = shortcut_arg(&args, "key")?;
+        to_json(crate::ext_shortcut::set_key(app, ext_id, action_id, Some(key)).await)
+    })
+}
+
+/// shortcut.reset：恢复 manifest 默认键
+fn shortcut_reset(app: tauri::AppHandle, ext_id: String, args: Value) -> BoxFuture<Result<Value, String>> {
+    Box::pin(async move {
+        let action_id = shortcut_arg(&args, "actionId")?;
+        to_json(crate::ext_shortcut::set_key(app, ext_id, action_id, None).await)
+    })
 }
 
 // ---------- events（扩展间事件总线；emit 权限校验在 dispatch，广播在前端） ----------

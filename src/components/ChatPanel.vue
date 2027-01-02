@@ -480,8 +480,14 @@ const permLabel = computed(() => permOptions.find((o) => o.value === permMode.va
 // ---- 平台积分（#t47）：头部剩余积分 + 429 积分不足分流 ----
 /** 账号完整状态（含积分账本）；loadModels 时随登录态一并刷新 */
 const account = ref<AccountStatus | null>(null)
+/** 当前选中的是不是 x-hub 平台（入口名或 platform:* 条目 id） */
+const onPlatformModel = computed(
+  () => selectedModel.value === PLATFORM_ENTRY_NAME || selectedModel.value.startsWith('platform:'),
+)
 const creditRemaining = computed(() =>
-  account.value?.loggedIn && !account.value.error && platformEnabled.value ? account.value.creditRemaining : null,
+  account.value?.loggedIn && !account.value.error && platformEnabled.value && onPlatformModel.value
+    ? account.value.creditRemaining
+    : null,
 )
 /** 平台 429 insufficient_credits 的稳定 token（chat.rs 生成，前端据此渲染分流卡片而非裸报错） */
 const INSUFFICIENT_TOKEN = 'insufficient_credits'

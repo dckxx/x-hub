@@ -918,8 +918,8 @@ watch(
   box-shadow: var(--shadow-dock);
   padding: 14px;
   animation: sp-pop-in 0.16s cubic-bezier(0.16, 1, 0.3, 1);
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
-  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: var(--popover-filter);
+  backdrop-filter: var(--popover-filter);
 }
 @keyframes sp-pop-in {
   from {

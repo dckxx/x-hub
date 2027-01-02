@@ -20,6 +20,9 @@ x-hub 是一个安静、可靠的本地桌面工作台：用户打开它是为�
 | Input field | `--input-bg` | `rgba(255,255,255,.86)` | `#1d1e29` | 输入框、下拉框背景（暗色下不透明，避免 color-scheme 退化透出原生白色层） |
 | Frost surface | `--frost-surface` | 靛蓝/粉/蓝三色径向渐变 + 半透明白基底 | 同构暗色版 | 常驻卡片伪毛玻璃底色（静态烘焙，见 §7） |
 | Frost edge | `--frost-edge` | `inset 0 1px 0 rgba(255,255,255,.55)` | `inset 0 1px 0 rgba(255,255,255,.10)` | 卡片顶部玻璃反光高光 |
+| Popover surface | `--popover-bg` | `var(--bg-card)`（`rgba(255,255,255,.74)`） | `var(--bg-card)`（`rgba(255,255,255,.12)`） | 下拉 / 菜单 / 浮层等瞬态弹层背景（可加 `--bg-card-solid` 作更不透明的大弹窗底） |
+| Popover filter | `--popover-filter` | `blur(18px) saturate(160%)` | 同值 | 所有弹窗 / 下拉 / 菜单 / tooltip 的统一毛玻璃（`--popover-blur: 18px`、`--popover-saturate: 160%` 可单独覆盖） |
+| Popover border / radius / shadow | `--popover-border` / `--popover-radius` / `--popover-shadow` | `var(--border-soft)` / `var(--radius-md)` / `var(--shadow-dock)` | 同构暗色版 | 瞬态弹层边框 / 圆角 / 阴影，与模型下拉口径一致 |
 | Text primary | `--text-1` | `#26231d` | `#f2efe8` | 标题、正文 |
 | Text secondary | `--text-2` | `#57524a` | `#ccc8bf` | 辅助信息 |
 | Text muted | `--text-3` | `#8d877d` | `#a8a39a` | 元数据、图标 |
@@ -189,6 +192,7 @@ x-hub 是一个安静、可靠的本地桌面工作台：用户打开它是为�
 ### 弹窗 / 浮层
 
 - 统一 `modal-card`：`--bg-card-solid` + 遮罩 `--scrim`（暗色下保证对比度）+ `--shadow-dock`。
+- **瞬态弹层（弹窗 / 下拉 / 菜单 / tooltip / 浮层）统一使用弹层表面令牌**：背景 `--popover-bg`（= `--bg-card`，大弹窗可用 `--bg-card-solid`）、边框 `--popover-border`、圆角 `--popover-radius`、阴影 `--popover-shadow`、毛玻璃 `--popover-filter`（`blur(18px) saturate(160%)`）。可直接在元素上加全局类 `.popover-surface` 一次拿到整套背景（背景/边框/圆角/阴影/毛玻璃）；新增弹层**不要再各自写 `blur(...)` 数值**，需要不同模糊程度时覆盖 `--popover-blur` / `--popover-saturate`。
 - 弹窗进入 200ms 缩放渐入；支持焦点陷阱与键盘方向键导航。
 
 ## 6. Motion & Interaction
@@ -208,7 +212,7 @@ x-hub 是一个安静、可靠的本地桌面工作台：用户打开它是为�
 为把 GPU 占用压到低位，毛玻璃效果按「常驻 / 瞬态」分两层实现：
 
 - **常驻表面（卡片 `.card`、用量卡 `.uv-card` / `.uv-section`）= 伪毛玻璃**：页面背景是静态渐变（`body` 的 radial/linear），因此把"背景被模糊后的柔和晕染"直接烘焙成卡片自身的多层静态渐变（`--frost-surface`，靛蓝/粉/蓝三色低透明径向斑 + 半透明基底），加 `--frost-edge` 顶部内高光模拟玻璃反光。这些层只绘制一次、之后零计算。
-- **瞬态表面（`.modal-card` / `.ctx-menu` / 下拉 / tooltip / 关闭确认遮罩）= 真 `backdrop-filter`**：弹窗、菜单、下拉这类"打开一下就消失"的层保留真实背景模糊，一次性打开成本，不影响常驻开销。
+- **瞬态表面（`.modal-card` / `.ctx-menu` / 下拉 / tooltip / 关闭确认遮罩）= 真 `backdrop-filter`**：弹窗、菜单、下拉这类"打开一下就消失"的层保留真实背景模糊，一次性打开成本，不影响常驻开销。**统一走 `--popover-filter`（`blur(18px) saturate(160%)`）或全局 `.popover-surface` 类**，与模型下拉（`ModelSelector.vue` 的 `.ms-pop`）口径一致；不要在各组件里另写 blur 数值。
 - **不动画布局属性**：进度条等周期性刷新一律用 `transform`（走合成器），禁用 `width/height` 这类触发布局重排的属性。
 - 收益：磨砂观感保留（透出背景色 + 玻璃边缘反光），但常驻卡片的 GPU 重采样成本归零，整体占用从 ~26% 明显回落。
 

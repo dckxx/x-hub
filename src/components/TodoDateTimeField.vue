@@ -353,8 +353,8 @@ function applyPreset(ms: number) {
   padding: 12px;
   z-index: 130;
   min-width: 260px;
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
-  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: var(--popover-filter);
+  backdrop-filter: var(--popover-filter);
 }
 .tdt-calendar {
   display: flex;

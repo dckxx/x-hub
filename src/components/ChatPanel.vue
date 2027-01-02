@@ -2939,8 +2939,8 @@ defineExpose({
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-dock);
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
-  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: var(--popover-filter);
+  backdrop-filter: var(--popover-filter);
 }
 .cp-menu-new {
   display: flex;
@@ -3562,8 +3562,8 @@ defineExpose({
   background: var(--bg-card);
   box-shadow: var(--shadow-dock);
   /* 背景口径与模型下拉（ModelSelector .ms-pop）一致：半透明底 + 毛玻璃模糊 */
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
-  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: var(--popover-filter);
+  backdrop-filter: var(--popover-filter);
 }
 .ctx-pop-head {
   display: flex;

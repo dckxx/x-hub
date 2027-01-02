@@ -94,6 +94,17 @@
   --shadow-hover: 0 8px 20px rgba(72, 62, 46, 0.09), 0 20px 44px rgba(72, 62, 46, 0.09);
   --shadow-dock: 0 12px 32px rgba(72, 62, 46, 0.13), 0 28px 64px rgba(72, 62, 46, 0.1);
   --shadow-focus: 0 0 0 3px var(--brand-glow);
+  /* ===== 瞬态弹层表面（弹窗 / 下拉 / 菜单 / 浮层）：统一毛玻璃 =====
+     半透明底 + 真 backdrop-filter 模糊（blur 18px + 饱和度 160%）。
+     所有新弹窗、下拉框一律引用这组令牌（或直接加全局 .popover-surface 类），
+     不要再各自写 blur(...) 数值；规范见 DESIGN.md §2 / §5 / §7 */
+  --popover-bg: var(--bg-card);
+  --popover-border: var(--border-soft);
+  --popover-radius: var(--radius-md);
+  --popover-shadow: var(--shadow-dock);
+  --popover-blur: 18px;
+  --popover-saturate: 160%;
+  --popover-filter: blur(var(--popover-blur)) saturate(var(--popover-saturate));
   --scrim: rgba(38, 35, 29, 0.48);
   --titlebar-h: 48px;
   --window-close: #e81123;
@@ -1259,8 +1270,17 @@ html[data-wallpaper-clear='1'] .suda-kind.file {
 /* 玻璃拟态：常驻表面用烘焙渐变（--frost-surface）实现伪毛玻璃；仅弹层/下拉/菜单等瞬态表面保留真 blur */
 .modal-card,
 .ctx-menu {
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
-  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: var(--popover-filter);
+  backdrop-filter: var(--popover-filter);
+}
+/* 瞬态弹层统一表面类（与 --popover-* 令牌配套）：弹窗 / 下拉 / 菜单 / 浮层直接加这个类 */
+.popover-surface {
+  background: var(--popover-bg);
+  border: 1px solid var(--popover-border);
+  border-radius: var(--popover-radius);
+  box-shadow: var(--popover-shadow);
+  -webkit-backdrop-filter: var(--popover-filter);
+  backdrop-filter: var(--popover-filter);
 }
 .field-input,
 .todo-input,

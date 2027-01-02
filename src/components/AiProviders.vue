@@ -495,6 +495,8 @@ async function saveAll() {
     showToast('供应商配置已保存')
     // 同样走静默回读：保存后把卡片列表换成「加载中…」再换回来，是一次没必要的整块闪烁
     await loadProviders({ silent: true })
+    // 保存成功后收起新增 / 修改过的供应商面板
+    providers.value = providers.value.map((p) => ({ ...p, expanded: false }))
   } catch (e) {
     showToast(`保存失败：${String(e)}`)
   } finally {

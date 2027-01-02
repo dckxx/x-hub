@@ -65,6 +65,7 @@ const parentChildEnabled = ref(false)
 const busyAction = ref('')
 
 let unlistenKb: UnlistenFn | null = null
+let unlistenModels: UnlistenFn | null = null
 let refreshTimer: number | undefined
 
 function applyEmbeddingView(v: EmbeddingSettingsView) {
@@ -138,6 +139,18 @@ async function loadAll() {
   await loadStatuses()
 }
 
+/** 供应商模型列表变化（新增 / 修改向量 / 重排模型）后，刷新可选模型下拉并重新匹配当前选中项 */
+async function refreshChatModels() {
+  if (!isTauri()) return
+  try {
+    chatModels.value = await tauriApi.getChatModels()
+    if (embeddingView.value) applyEmbeddingView(embeddingView.value)
+    if (rerankView.value) applyRerankView(rerankView.value)
+  } catch {
+    // 忽略：下次打开设置会重新加载
+  }
+}
+
 onMounted(async () => {
   await loadAll()
   if (!isTauri()) return
@@ -146,11 +159,13 @@ onMounted(async () => {
     if (refreshTimer) window.clearTimeout(refreshTimer)
     refreshTimer = window.setTimeout(() => void loadStatuses(), 400)
   })
+  unlistenModels = await listen('chat-models-changed', () => void refreshChatModels())
 })
 
 onBeforeUnmount(() => {
   if (refreshTimer) window.clearTimeout(refreshTimer)
   unlistenKb?.()
+  unlistenModels?.()
 })
 
 // ---- Embedding 操作 ----
@@ -538,23 +553,21 @@ function formatCount(n: number): string {
     <p class="kbr-desc">
       用于检索召回，不负责生成回答。模型来自供应商设置（OpenAI 兼容的 <code>/embeddings</code> 服务）；Key 复用供应商条目的钥匙串。
     </p>
-    <div class="kbr-form">
-      <div class="kbr-field">
-        <span>向量模型（来自供应商设置）</span>
-        <AppSelect
-          class="kbr-model-select"
-          :model-value="eModelId"
-          :options="embeddingModelOptions"
-          :menu-min-width="320"
-          :disabled="eBusy"
-          aria-label="向量模型"
-          @update:model-value="selectEmbeddingModel"
-        />
-        <span class="kbr-inline-tip">
-          在「供应商」设置里获取 / 添加向量模型后在这里选择，复用供应商的 Base URL 与 API Key。
-          当前：{{ embeddingView?.configured ? `${embeddingView.providerName || '供应商'} · ${embeddingView.model}` : '未配置' }}；向量维度：{{ eDim ?? '未测试' }}
-        </span>
-      </div>
+    <div class="kbr-inline-form">
+      <span class="kbr-inline-label">向量模型</span>
+      <AppSelect
+        class="kbr-model-select"
+        :model-value="eModelId"
+        :options="embeddingModelOptions"
+        :menu-min-width="320"
+        :disabled="eBusy"
+        aria-label="向量模型"
+        @update:model-value="selectEmbeddingModel"
+      />
+      <span class="kbr-inline-tip">
+        来自供应商设置，复用其 Base URL 与 API Key。
+        当前：{{ embeddingView?.configured ? `${embeddingView.providerName || '供应商'} · ${embeddingView.model}` : '未配置' }}；向量维度：{{ eDim ?? '未测试' }}
+      </span>
     </div>
     <div class="kbr-actions">
       <button type="button" class="kbr-btn" :disabled="eBusy" @click="testEmbedding">测试连通</button>
@@ -602,23 +615,21 @@ function formatCount(n: number): string {
       先做关键词 / 向量融合召回，再让 Rerank 模型对候选重新打分（catch 候选最多 30 条 → top-k）。
       未配置时只按融合排序；失败会自动回退融合排序，不阻塞回答。
     </p>
-    <div class="kbr-form">
-      <div class="kbr-field">
-        <span>重排模型（来自供应商设置）</span>
-        <AppSelect
-          class="kbr-model-select"
-          :model-value="rModelId"
-          :options="rerankModelOptions"
-          :menu-min-width="320"
-          :disabled="rBusy"
-          aria-label="重排模型"
-          @update:model-value="selectRerankModel"
-        />
-        <span class="kbr-inline-tip">
-          在「供应商」设置里获取 / 添加重排模型后在这里选择，复用供应商的 Base URL 与 API Key。
-          当前：{{ rerankView?.configured ? `${rerankView.providerName || '供应商'} · ${rerankView.model}` : '未配置' }}
-        </span>
-      </div>
+    <div class="kbr-inline-form">
+      <span class="kbr-inline-label">重排模型</span>
+      <AppSelect
+        class="kbr-model-select"
+        :model-value="rModelId"
+        :options="rerankModelOptions"
+        :menu-min-width="320"
+        :disabled="rBusy"
+        aria-label="重排模型"
+        @update:model-value="selectRerankModel"
+      />
+      <span class="kbr-inline-tip">
+        来自供应商设置，复用其 Base URL 与 API Key。
+        当前：{{ rerankView?.configured ? `${rerankView.providerName || '供应商'} · ${rerankView.model}` : '未配置' }}
+      </span>
     </div>
     <div class="kbr-actions">
       <button type="button" class="kbr-btn" :disabled="rBusy" @click="testRerank">测试连通</button>

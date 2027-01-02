@@ -841,6 +841,22 @@ const cacheRate = computed(() => {
 
 // ---- 当前上下文比例（最近一次模型调用的输入 tokens / 模型上下文窗口）----
 const ctxPop = ref(false)
+const ctxBtnRef = ref<HTMLButtonElement | null>(null)
+/** 弹窗定位（fixed，视口坐标）：left + bottom（弹窗底边在按钮顶边上方 6px） */
+const ctxPos = ref({ x: 0, y: 0 })
+function toggleCtxPop() {
+  if (ctxPop.value) {
+    ctxPop.value = false
+    return
+  }
+  const b = ctxBtnRef.value?.getBoundingClientRect()
+  if (!b) return
+  // 估算弹窗宽度（min 200 / max 280）做视口钳制：默认与按钮左边对齐，靠右放不下时左移
+  const estW = 240
+  const x = Math.max(8, Math.min(b.left, window.innerWidth - estW - 8))
+  ctxPos.value = { x, y: window.innerHeight - b.top + 6 }
+  ctxPop.value = true
+}
 /** 当前选中模型的上下文窗口（tokens；0 = 未在模型设置里填写 → 不显示比例） */
 const ctxWindow = computed(() => {
   const key = selectedModel.value
@@ -1048,6 +1064,10 @@ function onWindowClick(e: MouseEvent) {
 function onWindowKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape' && fullView.value) {
     fullView.value = null
+    return
+  }
+  if (e.key === 'Escape' && ctxPop.value) {
+    ctxPop.value = false
     return
   }
   if (e.key === 'Escape' && menuOpen.value) menuOpen.value = false
@@ -2455,12 +2475,13 @@ defineExpose({
         <span class="stat"><span class="stat-label">缓存率</span><b>{{ cacheRate }}%</b></span>
         <span class="stat"><span class="stat-label">速度</span><b>{{ trimZero(tps.toFixed(1)) }} tok/s</b></span>
         <button
+          ref="ctxBtnRef"
           v-if="ctxWindow > 0 && ctxUsed > 0"
           class="stat stat-ctx"
           type="button"
           :title="`上下文已用 ${ctxPct}%（~${fmtTokens(ctxUsed)} / ${fmtTokens(ctxWindow)}）`"
           :aria-expanded="ctxPop"
-          @click.stop="ctxPop = !ctxPop"
+          @click.stop="toggleCtxPop"
         >
           <svg class="ctx-ring" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
             <circle cx="6" cy="6" r="4.5" class="ctx-ring-bg" />
@@ -2469,16 +2490,25 @@ defineExpose({
           <b>{{ ctxPct }}%</b>
         </button>
       </div>
-      <!-- 上下文详情浮层（点开统计行的上下文比例）：已用百分比 + 已用 / 窗口 + 进度条 -->
-      <div v-if="ctxPop && ctxWindow > 0 && ctxUsed > 0" class="ctx-pop" role="dialog" aria-label="上下文使用情况" @click.stop>
-        <div class="ctx-pop-head">
-          <span class="ctx-pop-title">上下文已用 <b>{{ ctxPct }}%</b></span>
-          <span class="ctx-pop-num">~{{ fmtTokens(ctxUsed) }} / {{ fmtTokens(ctxWindow) }}</span>
+      <!-- 上下文详情浮层（点开统计行的上下文比例）：定位在上下文按钮上方 -->
+      <Teleport to="body">
+        <div
+          v-if="ctxPop && ctxWindow > 0 && ctxUsed > 0"
+          class="ctx-pop"
+          :style="{ left: ctxPos.x + 'px', bottom: ctxPos.y + 'px' }"
+          role="dialog"
+          aria-label="上下文使用情况"
+          @click.stop
+        >
+          <div class="ctx-pop-head">
+            <span class="ctx-pop-title">上下文已用 <b>{{ ctxPct }}%</b></span>
+            <span class="ctx-pop-num">~{{ fmtTokens(ctxUsed) }} / {{ fmtTokens(ctxWindow) }}</span>
+          </div>
+          <div class="ctx-bar">
+            <div class="ctx-bar-fill" :style="{ width: ctxPct + '%' }"></div>
+          </div>
         </div>
-        <div class="ctx-bar">
-          <div class="ctx-bar-fill" :style="{ width: ctxPct + '%' }"></div>
-        </div>
-      </div>
+      </Teleport>
       <!-- 知识库开启时的明确状态行：检索范围 + 当前降级/增强模式（不反复弹窗警告） -->
       <div v-if="kbOn && activeSessionId" class="cp-kb-status">
         <BookOpen :size="12" aria-hidden="true" />
@@ -3498,11 +3528,8 @@ defineExpose({
   stroke-linecap: round;
 }
 .ctx-pop {
-  position: absolute;
-  left: 12px;
-  bottom: 100%;
-  margin-bottom: 6px;
-  z-index: 20;
+  position: fixed;
+  z-index: 330;
   width: max-content;
   min-width: 200px;
   max-width: 280px;

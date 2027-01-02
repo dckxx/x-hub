@@ -3500,10 +3500,12 @@ defineExpose({
 .ctx-pop {
   position: absolute;
   left: 12px;
-  right: 12px;
   bottom: 100%;
   margin-bottom: 6px;
   z-index: 20;
+  width: max-content;
+  min-width: 200px;
+  max-width: 280px;
   padding: 10px 12px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-md);

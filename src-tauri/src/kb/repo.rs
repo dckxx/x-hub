@@ -302,6 +302,49 @@ pub fn delete_document(conn: &Connection, id: i64) -> Result<Option<String>> {
     Ok(Some(file_path.unwrap_or_default()))
 }
 
+/// 批量移出知识库：返回 (删除的文档数, 被删文档的 file_path 列表)。
+/// 与单删同一口径：外键级联删 kb_chunks / kb_vectors，触发器清 FTS。
+pub fn delete_documents(conn: &Connection, ids: &[i64]) -> Result<(usize, Vec<String>)> {
+    let mut files = Vec::new();
+    let mut deleted = 0usize;
+    for &id in ids {
+        if let Some(rel) = delete_document(conn, id)? {
+            deleted += 1;
+            if !rel.trim().is_empty() {
+                files.push(rel);
+            }
+        }
+    }
+    Ok((deleted, files))
+}
+
+/// 批量移动资料到集合（collection_id = None → 未归类）。返回更新行数。
+pub fn move_documents(conn: &Connection, ids: &[i64], collection_id: Option<i64>) -> Result<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut sql = String::from("UPDATE kb_documents SET collection_id = ?1, updated_at = ?2 WHERE id IN (");
+    for i in 0..ids.len() {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push_str(&format!("?{}", i + 3));
+    }
+    sql.push(')');
+    let mut params: Vec<rusqlite::types::Value> = vec![
+        match collection_id {
+            Some(c) => rusqlite::types::Value::Integer(c),
+            None => rusqlite::types::Value::Null,
+        },
+        rusqlite::types::Value::Text(now()),
+    ];
+    for &id in ids {
+        params.push(rusqlite::types::Value::Integer(id));
+    }
+    let n = conn.execute(&sql, rusqlite::params_from_iter(params.iter()))?;
+    Ok(n)
+}
+
 /// 同一物理文件（相对路径）是否仍被其它资料引用（删除/重建时按引用计数清理）。
 pub fn file_path_referenced(conn: &Connection, file_path: &str) -> Result<bool> {
     if file_path.trim().is_empty() {

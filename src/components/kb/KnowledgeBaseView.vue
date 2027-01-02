@@ -13,6 +13,7 @@ import {
   ChevronLeft,
   Clock,
   FileText,
+  FolderInput,
   Globe,
   Library,
   Link2,
@@ -68,6 +69,20 @@ const loadingDocs = ref(false)
 
 const activeFilter = ref<LibFilter>('all')
 const activeCollectionId = ref<number | null>(null)
+/** 资料列表多选（批量移动 / 批量删除） */
+const selectedDocIds = ref<number[]>([])
+const moveMenuOpen = ref(false)
+function toggleDocSel(id: number) {
+  selectedDocIds.value = selectedDocIds.value.includes(id)
+    ? selectedDocIds.value.filter((x) => x !== id)
+    : [...selectedDocIds.value, id]
+}
+const allVisibleSelected = computed(
+  () => documents.value.length > 0 && documents.value.every((d) => selectedDocIds.value.includes(d.id)),
+)
+function toggleSelectAll() {
+  selectedDocIds.value = allVisibleSelected.value ? [] : documents.value.map((d) => d.id)
+}
 const query = ref('')
 const kind = ref<'all' | 'file' | 'url' | 'note'>('all')
 const statusFilter = ref<string | null>(null)
@@ -257,7 +272,12 @@ async function refreshDocs() {
       query: query.value.trim() || null,
       limit: 500,
     })
-    if (seq === docsSeq) documents.value = list
+    if (seq === docsSeq) {
+      documents.value = list
+      // 列表变化（筛选 / 搜索 / 删除）后，清掉已不在列表里的选择
+      selectedDocIds.value = selectedDocIds.value.filter((id) => list.some((d) => d.id === id))
+      moveMenuOpen.value = false
+    }
   } catch (e) {
     if (seq === docsSeq) showToast(`读取资料列表失败：${String(e)}`)
   } finally {
@@ -531,6 +551,47 @@ function confirmDeleteCollection(c: KbCollection) {
       }
     },
   })
+}
+
+/** 批量移出知识库（确认弹窗；会级联删除分块 / 向量 / 索引） */
+function confirmBatchDelete() {
+  const ids = selectedDocIds.value.slice()
+  if (!ids.length) return
+  askConfirm({
+    title: '移出知识库',
+    message: `确定把选中的 ${ids.length} 份资料移出知识库吗？`,
+    hint: '会删除它们的分块、向量与索引；原文件副本仅在没有任何资料引用时清理。原导入路径的文件不受影响。',
+    confirmText: '移出',
+    tone: 'danger',
+    action: async () => {
+      try {
+        const n = await tauriApi.kbDeleteDocuments(ids)
+        selectedDocIds.value = []
+        showToast(`已移出 ${n} 份资料`)
+        await refreshAll(true)
+      } catch (e) {
+        showToast(String(e))
+      }
+    },
+  })
+}
+
+const moveOptions = computed(() => [
+  { value: '', label: '未归类' },
+  ...collections.value.map((c) => ({ value: String(c.id), label: c.name })),
+])
+async function batchMove(v: string) {
+  const ids = selectedDocIds.value.slice()
+  if (!ids.length) return
+  try {
+    const n = await tauriApi.kbMoveDocuments(ids, v ? Number(v) : null)
+    moveMenuOpen.value = false
+    selectedDocIds.value = []
+    showToast(`已移动 ${n} 份资料`)
+    await refreshAll(true)
+  } catch (e) {
+    showToast(String(e))
+  }
 }
 
 // ---------------- 集合编辑弹窗 ----------------
@@ -919,6 +980,23 @@ defineExpose({
             <button v-if="query || kind !== 'all' || statusFilter || activeFilter !== 'all'" type="button" class="kb-clear-btn" @click="clearLibraryFilters">清除筛选</button>
           </div>
 
+          <div v-if="selectedDocIds.length" class="kb-batch-bar">
+            <label class="kb-batch-all">
+              <input type="checkbox" :checked="allVisibleSelected" @change="toggleSelectAll" /> 全选
+            </label>
+            <span class="kb-batch-count">已选 {{ selectedDocIds.length }} 份</span>
+            <span class="kb-toolbar-spacer"></span>
+            <div class="kb-batch-move">
+              <button type="button" class="kb-btn ghost" @click="moveMenuOpen = !moveMenuOpen">
+                <FolderInput :size="13" /> 移动到集合
+              </button>
+              <div v-if="moveMenuOpen" class="kb-move-menu" role="menu">
+                <button v-for="o in moveOptions" :key="o.value" type="button" class="kb-move-item" @click="batchMove(o.value)">{{ o.label }}</button>
+              </div>
+            </div>
+            <button type="button" class="kb-btn ghost danger" @click="confirmBatchDelete"><Trash2 :size="13" /> 删除</button>
+          </div>
+
           <div class="kb-doc-list" :aria-busy="loadingDocs">
             <div v-if="loadingInitial" class="kb-empty">
               <Loader2 :size="22" class="kb-spin" />
@@ -945,6 +1023,7 @@ defineExpose({
                 @click="openDocument(d.id)"
                 @keydown.enter="openDocument(d.id)"
               >
+                <input type="checkbox" class="kb-row-check" :checked="selectedDocIds.includes(d.id)" :aria-label="`选择 ${d.title}`" @click.stop @change="toggleDocSel(d.id)" />
                 <span class="kb-tile" :class="'t-' + docTypeClass(d)">{{ docTileShort(d) }}</span>
                 <span class="kb-doc-info">
                   <span class="kb-doc-name">{{ d.title }}</span>
@@ -1305,6 +1384,7 @@ defineExpose({
 .kb-coll-row:hover .kb-coll-ops, .kb-coll-row:focus-within .kb-coll-ops { opacity: 1; }
 .kb-coll-ops button { display: inline-flex; align-items: center; justify-content: center; width: 21px; height: 23px; border: none; border-radius: 5px; background: transparent; color: var(--text-3); cursor: pointer; }
 .kb-coll-ops button:hover { background: var(--bg-card-soft); color: var(--text-1); }
+.kb-coll-row:hover .kb-coll-main em, .kb-coll-row:focus-within .kb-coll-main em { visibility: hidden; }
 .kb-uncat { margin-top: 1px; }
 .kb-index-card { margin-top: auto; padding: 10px 8px 6px; border-top: 1px solid var(--border-soft); display: flex; flex-direction: column; gap: 6px; }
 .kb-index-title { display: flex; justify-content: space-between; gap: 6px; font-size: 11.5px; color: var(--text-2); font-weight: 600; }
@@ -1366,6 +1446,14 @@ defineExpose({
 .kb-row-star.on { color: var(--c-yellow-ink); }
 .kb-row-ask { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border: none; border-radius: 6px; background: transparent; color: var(--text-3); cursor: pointer; }
 .kb-row-ask:hover { background: var(--brand-50); color: var(--brand-500); }
+.kb-row-check { flex: none; width: 14px; height: 14px; accent-color: var(--brand-500); cursor: pointer; margin-right: 2px; }
+.kb-batch-bar { display: flex; align-items: center; gap: 8px; padding: 4px 2px; font-size: 12px; color: var(--text-2); }
+.kb-batch-all { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.kb-batch-count { color: var(--text-3); }
+.kb-batch-move { position: relative; }
+.kb-move-menu { position: absolute; right: 0; top: 100%; margin-top: 4px; z-index: 20; min-width: 160px; max-height: 240px; overflow-y: auto; padding: 4px; background: var(--bg-card-solid); border: 1px solid var(--border-soft); border-radius: 8px; box-shadow: var(--shadow-dock); }
+.kb-move-item { display: block; width: 100%; text-align: left; padding: 6px 8px; border: none; border-radius: 6px; background: transparent; color: var(--text-2); font-size: 12px; cursor: pointer; }
+.kb-move-item:hover { background: var(--bg-card-soft); color: var(--text-1); }
 .kb-row-retry { border: none; background: transparent; color: var(--brand-500); font-size: 11px; cursor: pointer; padding: 2px 3px; }
 .kb-row-retry:hover { text-decoration: underline; }
 .kb-drop-hint { display: flex; align-items: center; justify-content: center; gap: 7px; padding: 9px 16px; border-top: 1px solid var(--border-soft); font-size: 11.5px; color: var(--text-3); text-align: center; }

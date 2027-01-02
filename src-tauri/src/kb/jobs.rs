@@ -508,6 +508,7 @@ mod tests {
             model: "a-model".into(), api_key: String::new(), is_default: true, has_api_key: false,
             provider_name: "A".into(), supports_vision: false,
             thinking_mode: String::new(), extra_body: String::new(), context_window_tokens: 0,
+            model_type: "chat".into(),
         }];
         assert_eq!(pick_context_model(&c).unwrap().id, "a");
         c.knowledge_context_model = "nope".into();
@@ -524,12 +525,14 @@ mod tests {
                 model: "bad".into(), api_key: String::new(), is_default: true, has_api_key: true,
                 provider_name: "A".into(), supports_vision: false,
                 thinking_mode: String::new(), extra_body: String::new(), context_window_tokens: 0,
+                model_type: "chat".into(),
             },
             crate::models::ChatModelConfig {
                 id: "selected-ok".into(), name: "ok".into(), base_url: "https://a.invalid/v1".into(),
                 model: "ok".into(), api_key: String::new(), is_default: false, has_api_key: true,
                 provider_name: "A".into(), supports_vision: false,
                 thinking_mode: String::new(), extra_body: String::new(), context_window_tokens: 0,
+                model_type: "chat".into(),
             },
         ];
         c.chat_selected_model = "selected-ok".into();

@@ -644,6 +644,10 @@ fn default_chat_kind() -> String {
     "chat".into()
 }
 
+fn default_model_type() -> String {
+    "chat".into()
+}
+
 /// AI 对话会话
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSession {
@@ -775,4 +779,7 @@ pub struct ChatModelConfig {
     /// 模型上下文窗口（tokens）：0 = 未填（压缩阈值用全局字符阈值）；>0 时按窗口自动换算压缩阈值
     #[serde(default)]
     pub context_window_tokens: u32,
+    /// 模型类型：chat（默认，聊天用）/ embedding（向量模型）/ rerank（重排模型）
+    #[serde(default = "default_model_type")]
+    pub model_type: String,
 }

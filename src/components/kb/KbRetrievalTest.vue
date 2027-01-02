@@ -261,7 +261,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown, true))
 
 <style scoped>
 .kbt-mask { position: fixed; inset: 0; z-index: 180; background: var(--scrim); display: flex; align-items: flex-start; justify-content: center; padding: 6vh 20px 24px; overflow-y: auto; }
-.kbt-modal { width: min(860px, 100%); background: var(--bg-card-solid, var(--bg-card)); border: 1px solid var(--border-soft); border-radius: 16px; box-shadow: var(--shadow-card), 0 20px 60px rgba(0,0,0,.18); display: flex; flex-direction: column; overflow: hidden; }
+.kbt-modal { width: min(860px, 100%); background: var(--bg-card-solid, var(--bg-card)); -webkit-backdrop-filter: blur(24px) saturate(160%); backdrop-filter: blur(24px) saturate(160%); border: 1px solid var(--border-soft); border-radius: 16px; box-shadow: var(--shadow-card), 0 20px 60px rgba(0,0,0,.18); display: flex; flex-direction: column; overflow: hidden; }
 .kbt-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 18px 20px 12px; border-bottom: 1px solid var(--border-soft); }
 .kbt-head h2 { margin: 0; font-size: 16px; font-weight: 650; color: var(--text-1); }
 .kbt-head p { margin: 4px 0 0; font-size: 12px; line-height: 1.55; color: var(--text-3); }

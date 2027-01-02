@@ -763,6 +763,8 @@ const modelOptions = computed(() => {
   }
   for (const m of models.value) {
     if (isPlatformModel(m)) continue
+    // 向量 / 重排模型不进 AI 对话模型下拉
+    if ((m.model_type ?? 'chat') !== 'chat') continue
     // value 用模型**条目 id**而不是模型名：两个供应商可以提供同名模型（两个中转站都有
     // gpt-4o），用名字做 value 下拉里两项会同时高亮、后端 pick_chat_model 也只能命中
     // 第一条（2026-12-16 修）。会话/全局记忆随之存 id；老数据存的模型名按名字兼容解析

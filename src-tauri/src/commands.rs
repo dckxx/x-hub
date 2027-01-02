@@ -5767,11 +5767,17 @@ fn pick_chat_model(
         let i = PLATFORM_RR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % platform.len();
         return Ok(platform[i].clone());
     }
+    // 聊天模型只从 chat 类型里选（向量 / 重排模型不进 AI 对话模型下拉与回退）
+    let is_chat = |m: &ChatModelConfig| {
+        let t = m.model_type.trim();
+        t.is_empty() || t == "chat"
+    };
     models
         .iter()
+        .filter(|m| is_chat(m))
         .find(|m| m.id == session_model_name)
-        .or_else(|| models.iter().find(|m| m.name == session_model_name))
-        .or_else(|| models.iter().find(|m| m.is_default))
+        .or_else(|| models.iter().filter(|m| is_chat(m)).find(|m| m.name == session_model_name))
+        .or_else(|| models.iter().filter(|m| is_chat(m)).find(|m| m.is_default))
         .cloned()
         .ok_or_else(|| "未配置任何对话模型，请先在对话设置中添加".to_string())
 }
@@ -5807,7 +5813,11 @@ fn pick_chat_model_for_session(
 /// 而不是某一个具体的平台模型——这样会话不会把「当时那一个模型」固化下来；
 /// 自备模型存条目 id（见 `pick_chat_model`）。
 fn default_session_model_name(models: &[ChatModelConfig]) -> String {
-    if let Some(d) = models.iter().find(|m| m.is_default) {
+    let is_chat = |m: &ChatModelConfig| {
+        let t = m.model_type.trim();
+        t.is_empty() || t == "chat"
+    };
+    if let Some(d) = models.iter().filter(|m| is_chat(m)).find(|m| m.is_default) {
         if crate::chat::is_platform_model(d) {
             return crate::chat::PLATFORM_ENTRY_NAME.to_string();
         }
@@ -5816,7 +5826,7 @@ fn default_session_model_name(models: &[ChatModelConfig]) -> String {
     if models.iter().any(|m| crate::chat::is_platform_model(m)) {
         return crate::chat::PLATFORM_ENTRY_NAME.to_string();
     }
-    models.first().map(|m| m.id.clone()).unwrap_or_default()
+    models.iter().filter(|m| is_chat(m)).next().map(|m| m.id.clone()).unwrap_or_default()
 }
 
 /// 模型配置列表：返回时清空 api_key，填充 has_api_key（真实 Key 存系统钥匙串）
@@ -5955,6 +5965,7 @@ fn platform_model_entry(name: &str, base_url: &str) -> ChatModelConfig {
         thinking_mode: String::new(),
         extra_body: String::new(),
         context_window_tokens: 0,
+        model_type: "chat".into(),
         provider_name: crate::chat::PLATFORM_ENTRY_NAME.to_string(),
     }
 }
@@ -8203,6 +8214,7 @@ mod tests {
             thinking_mode: String::new(),
             extra_body: String::new(),
             context_window_tokens: 0,
+            model_type: "chat".into(),
             provider_name: "自备供应商".to_string(),
         }
     }
@@ -8220,6 +8232,7 @@ mod tests {
             thinking_mode: String::new(),
             extra_body: String::new(),
             context_window_tokens: 0,
+            model_type: "chat".into(),
             provider_name: crate::chat::PLATFORM_ENTRY_NAME.to_string(),
         }
     }

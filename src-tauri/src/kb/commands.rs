@@ -644,6 +644,42 @@ pub fn kb_delete_document(app: tauri::AppHandle, state: State<'_, DbState>, id: 
     Ok(())
 }
 
+/// 批量移出知识库（每份同样级联删分块 / 向量 / FTS 索引；原文件副本仅在无引用时清理）
+#[tauri::command]
+pub fn kb_delete_documents(app: tauri::AppHandle, state: State<'_, DbState>, ids: Vec<i64>) -> Result<usize, String> {
+    let conn = state.0.lock().map_err(err_str)?;
+    let (deleted, files) = repo::delete_documents(&conn, &ids).map_err(err_str)?;
+    for rel in &files {
+        remove_kb_file_if_unused(&conn, rel);
+    }
+    drop(conn);
+    kb_changed(&app);
+    Ok(deleted)
+}
+
+/// 批量移动资料到集合（collection_id = None → 未归类）
+#[tauri::command]
+pub fn kb_move_documents(
+    app: tauri::AppHandle,
+    state: State<'_, DbState>,
+    ids: Vec<i64>,
+    collection_id: Option<i64>,
+) -> Result<usize, String> {
+    let conn = state.0.lock().map_err(err_str)?;
+    if let Some(cid) = collection_id {
+        let exists: i64 = conn
+            .query_row("SELECT COUNT(*) FROM kb_collections WHERE id = ?1", rusqlite::params![cid], |r| r.get(0))
+            .map_err(err_str)?;
+        if exists == 0 {
+            return Err("集合不存在".into());
+        }
+    }
+    let n = repo::move_documents(&conn, &ids, collection_id).map_err(err_str)?;
+    drop(conn);
+    kb_changed(&app);
+    Ok(n)
+}
+
 /// 「在文件夹中显示」：打开数据根 kb/files 下这份资料的原文副本（file / url / note 都有副本）。
 #[tauri::command]
 pub fn kb_reveal_document(state: State<'_, DbState>, id: i64) -> Result<(), String> {
@@ -783,6 +819,56 @@ pub fn embedding_settings_clear(app: tauri::AppHandle, state: State<'_, DbState>
     Ok(embedding::view(&config::load()))
 }
 
+/// 选择向量模型（来自供应商已配置的模型条目）：把该条目的 base_url / model / 供应商名写入
+/// embedding_* 配置，并把该条目的 API Key 复制到 embedding 独立钥匙串（embedding.rs 保持原样）。
+/// model_id 为空 = 清空（等同 embedding_settings_clear）。
+#[tauri::command]
+pub fn kb_set_embedding_model(
+    app: tauri::AppHandle,
+    state: State<'_, DbState>,
+    model_id: String,
+) -> Result<EmbeddingSettingsView, String> {
+    let model_id = model_id.trim().to_string();
+    if model_id.is_empty() {
+        return embedding_settings_clear(app, state);
+    }
+    let cfg = {
+        let _g = config::lock();
+        let mut cfg = config::load();
+        let entry = cfg
+            .chat_models
+            .iter()
+            .find(|m| m.id == model_id)
+            .cloned()
+            .ok_or_else(|| "所选模型条目不存在（可能已被删除）".to_string())?;
+        let base = entry.base_url.trim().trim_end_matches('/').to_string();
+        let model = entry.model.trim().to_string();
+        let same_target =
+            cfg.embedding_base_url.trim().trim_end_matches('/') == base && cfg.embedding_model.trim() == model;
+        if !same_target {
+            cfg.embedding_dim = None;
+        }
+        cfg.embedding_provider_name = entry.provider_name.clone();
+        cfg.embedding_base_url = base;
+        cfg.embedding_model = model;
+        if let Some(k) = crate::chat::get_api_key(&entry.id) {
+            embedding::save_api_key(&k)?;
+        } else {
+            embedding::clear_api_key();
+        }
+        config::save(&cfg)?;
+        cfg
+    };
+    {
+        let conn = state.0.lock().map_err(err_str)?;
+        let key = embedding::current_model_key(&cfg);
+        repo::reclassify_vector_states(&conn, key.as_deref()).map_err(err_str)?;
+    }
+    super::jobs::kick(app.clone());
+    kb_changed(&app);
+    Ok(embedding::view(&cfg))
+}
+
 #[tauri::command]
 pub fn kb_vector_status(state: State<'_, DbState>) -> Result<KbVectorStatus, String> {
     let cfg = config::load();
@@ -872,6 +958,39 @@ pub fn rerank_settings_clear(app: tauri::AppHandle) -> Result<RerankSettingsView
     rerank::clear_api_key();
     let _ = app.emit("kb-changed", ());
     Ok(rerank::view(&config::load()))
+}
+
+/// 选择重排模型（来自供应商已配置的模型条目）：写入 rerank_* 配置并复制该条目的 API Key。
+/// model_id 为空 = 清空（等同 rerank_settings_clear）。
+#[tauri::command]
+pub fn kb_set_rerank_model(app: tauri::AppHandle, model_id: String) -> Result<RerankSettingsView, String> {
+    let model_id = model_id.trim().to_string();
+    if model_id.is_empty() {
+        return rerank_settings_clear(app);
+    }
+    let cfg = {
+        let _g = config::lock();
+        let mut cfg = config::load();
+        let entry = cfg
+            .chat_models
+            .iter()
+            .find(|m| m.id == model_id)
+            .cloned()
+            .ok_or_else(|| "所选模型条目不存在（可能已被删除）".to_string())?;
+        cfg.rerank_provider_name = entry.provider_name.clone();
+        cfg.rerank_base_url = entry.base_url.trim().trim_end_matches('/').to_string();
+        cfg.rerank_model = entry.model.trim().to_string();
+        if let Some(k) = crate::chat::get_api_key(&entry.id) {
+            rerank::save_api_key(&k)?;
+        } else {
+            rerank::clear_api_key();
+        }
+        config::save(&cfg)?;
+        cfg
+    };
+    let _ = &cfg;
+    let _ = app.emit("kb-changed", ());
+    Ok(rerank::view(&cfg))
 }
 
 // ---------------- 上下文前缀 / 父子分块设置 ----------------

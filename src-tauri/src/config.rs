@@ -826,6 +826,7 @@ pub fn default_chat_models() -> Vec<ChatModelConfig> {
         thinking_mode: String::new(),
         extra_body: String::new(),
         context_window_tokens: 0,
+        model_type: "chat".into(),
     }]
 }
 
@@ -1247,6 +1248,7 @@ mod tests {
                 thinking_mode: String::new(),
                 extra_body: String::new(),
                 context_window_tokens: 0,
+                model_type: "chat".into(),
                 provider_name: "Disk".to_string(),
             }],
             chat_window_mode: true,

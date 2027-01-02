@@ -1651,6 +1651,8 @@ export interface ChatModelConfig {
   extra_body?: string
   /** 模型上下文窗口（tokens）：0 = 未填（用全局压缩阈值）；>0 时按窗口自动换算压缩阈值 */
   context_window_tokens?: number
+  /** 模型类型：chat（默认，聊天用）/ embedding（向量模型）/ rerank（重排模型） */
+  model_type?: string
 }
 
 /** 平台免费额度在界面上的单一入口名（与后端 `chat.rs::PLATFORM_ENTRY_NAME` 是同一个值，改动需两端同步） */
@@ -2728,6 +2730,11 @@ export const tauriApi = {
   kbRetryDocument: (id: number) => invoke<void>('kb_retry_document', { id }),
   kbReindexDocument: (id: number) => invoke<void>('kb_reindex_document', { id }),
   kbDeleteDocument: (id: number) => invoke<void>('kb_delete_document', { id }),
+  /** 批量移出知识库（同样级联删分块 / 向量 / FTS 索引） */
+  kbDeleteDocuments: (ids: number[]) => invoke<number>('kb_delete_documents', { ids }),
+  /** 批量移动资料到集合（collectionId = null → 未归类） */
+  kbMoveDocuments: (ids: number[], collectionId: number | null) =>
+    invoke<number>('kb_move_documents', { ids, collectionId }),
   /** 在系统文件管理器中显示这份资料的原文件副本（kb/files 下） */
   kbRevealDocument: (id: number) => invoke<void>('kb_reveal_document', { id }),
   kbResolveChunks: (ids: number[]) => invoke<KbResolvedChunk[]>('kb_resolve_chunks', { ids }),
@@ -2737,6 +2744,12 @@ export const tauriApi = {
   embeddingSettingsSave: (input: EmbeddingInput) =>
     invoke<EmbeddingSettingsView>('embedding_settings_save', { input }),
   embeddingSettingsClear: () => invoke<EmbeddingSettingsView>('embedding_settings_clear'),
+  /** 选择向量模型（来自供应商已配置的模型条目；自动复制该条目的 Key 到 embedding 钥匙串） */
+  kbSetEmbeddingModel: (modelId: string) =>
+    invoke<EmbeddingSettingsView>('kb_set_embedding_model', { modelId }),
+  /** 选择重排模型（来自供应商已配置的模型条目；自动复制该条目的 Key） */
+  kbSetRerankModel: (modelId: string) =>
+    invoke<RerankSettingsView>('kb_set_rerank_model', { modelId }),
   kbVectorStatus: () => invoke<KbVectorStatus>('kb_vector_status'),
   kbRevectorizeAll: () => invoke<number>('kb_revectorize_all'),
   rerankSettingsGet: () => invoke<RerankSettingsView>('rerank_settings_get'),

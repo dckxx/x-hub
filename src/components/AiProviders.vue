@@ -48,6 +48,18 @@ const advThinking = ref('')
 const advExtra = ref('')
 const advContextWindow = ref('')
 
+/** 按模型名自动分类：rerank / embedding（bge、gte、m3e、jina、e5、embed…）/ 其余聊天 */
+function classifyModelType(id: string): 'chat' | 'embedding' | 'rerank' {
+  const s = id.toLowerCase()
+  if (s.includes('rerank')) return 'rerank'
+  if (/(embed|bge|gte|m3e|jina|e5|text-embedding)/.test(s)) return 'embedding'
+  return 'chat'
+}
+function modelTypeLabel(m: ChatModelConfig): string {
+  const t = (m.model_type ?? 'chat').trim()
+  return t === 'embedding' ? '向量' : t === 'rerank' ? '重排' : '聊天'
+}
+
 function thinkingTitle(m: ChatModelConfig): string {
   const map: Record<string, string> = { '': '默认', off: '关闭', low: '低', medium: '中', high: '高' }
   const t = (m.thinking_mode ?? '').trim()
@@ -364,6 +376,7 @@ function addSelected(p: ProviderEdit) {
       is_default: false,
       has_api_key: p.hasApiKey,
       supports_vision: false,
+      model_type: classifyModelType(id),
     })
   }
   if (p.models.length === 1) p.models[0].is_default = true
@@ -401,6 +414,7 @@ function addManualModel(p: ProviderEdit) {
     is_default: false,
     has_api_key: p.hasApiKey,
     supports_vision: false,
+    model_type: classifyModelType(id),
   })
   if (p.models.length === 1) p.models[0].is_default = true
   p.manualModel = ''
@@ -655,6 +669,7 @@ function openGuide(url: string) {
                 :title="`${m.name}${m.is_default ? '（默认）' : ''}`"
               >
                 <span class="model-tag-name" :title="m.name">{{ m.name }}</span>
+                <span v-if="(m.model_type ?? 'chat') !== 'chat'" class="model-tag-type">{{ modelTypeLabel(m) }}</span>
                 <button
                   class="model-tag-btn eye"
                   :class="{ on: !!m.supports_vision }"
@@ -665,6 +680,7 @@ function openGuide(url: string) {
                   <Eye :size="11" />
                 </button>
                 <button
+                  v-if="(m.model_type ?? 'chat') === 'chat'"
                   class="model-tag-btn"
                   :class="{ on: !!(m.thinking_mode || m.extra_body) }"
                   :title="thinkingTitle(m)"
@@ -1095,6 +1111,15 @@ function openGuide(url: string) {
 }
 .model-tag-btn.on:hover {
   background: var(--brand-50);
+}
+.model-tag-type {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--bg-card-soft);
+  color: var(--text-3);
+  font-size: 10px;
+  line-height: 1.5;
 }
 
 /* ---- 模型高级设置弹层（思考模式 / 附加请求体 JSON） ---- */

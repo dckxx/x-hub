@@ -39,6 +39,8 @@ const eDim = ref<number | null>(null)
 const eBusy = ref(false)
 const eTestState = ref<'idle' | 'ok' | 'error'>('idle')
 const eTestMsg = ref('')
+/** 当前选中的向量模型条目 id（来自供应商模型） */
+const eModelId = ref('')
 
 // ---- Rerank 表单 ----
 const rerankView = ref<RerankSettingsView | null>(null)
@@ -50,6 +52,8 @@ const rHasKey = ref(false)
 const rBusy = ref(false)
 const rTestState = ref<'idle' | 'ok' | 'error'>('idle')
 const rTestMsg = ref('')
+/** 当前选中的重排模型条目 id（来自供应商模型） */
+const rModelId = ref('')
 
 // ---- 状态 / 其它设置 ----
 const vectorStatus = ref<KbVectorStatus | null>(null)
@@ -71,6 +75,14 @@ function applyEmbeddingView(v: EmbeddingSettingsView) {
   eHasKey.value = v.hasApiKey
   eDim.value = v.dim
   eApiKey.value = ''
+  const norm = (s: string) => s.trim().replace(/\/+$/, '')
+  const match = chatModels.value.find(
+    (m) =>
+      (m.model_type ?? 'chat') === 'embedding' &&
+      norm(m.base_url) === norm(v.baseUrl) &&
+      (m.model || m.name).trim() === v.model.trim(),
+  )
+  eModelId.value = match?.id ?? ''
 }
 
 function applyRerankView(v: RerankSettingsView) {
@@ -80,6 +92,14 @@ function applyRerankView(v: RerankSettingsView) {
   rModel.value = v.model
   rHasKey.value = v.hasApiKey
   rApiKey.value = ''
+  const norm = (s: string) => s.trim().replace(/\/+$/, '')
+  const match = chatModels.value.find(
+    (m) =>
+      (m.model_type ?? 'chat') === 'rerank' &&
+      norm(m.base_url) === norm(v.baseUrl) &&
+      (m.model || m.name).trim() === v.model.trim(),
+  )
+  rModelId.value = match?.id ?? ''
 }
 
 function applyEnhancement(v: KbEnhancementStatus) {
@@ -109,9 +129,9 @@ async function loadAll() {
       tauriApi.rerankSettingsGet(),
       tauriApi.getChatModels(),
     ])
+    chatModels.value = models
     applyEmbeddingView(emb)
     applyRerankView(rr)
-    chatModels.value = models
   } catch (e) {
     showToast(`读取知识库检索设置失败：${String(e)}`)
   }
@@ -134,13 +154,6 @@ onBeforeUnmount(() => {
 })
 
 // ---- Embedding 操作 ----
-function onEmbTargetChanged() {
-  // 换 Base URL 或模型后旧维度不可信：重新测试前不能在保存时沿用旧向量模型 key
-  eDim.value = null
-  eTestState.value = 'idle'
-  eTestMsg.value = ''
-}
-
 async function testEmbedding() {
   if (eBusy.value) return
   const base = eBase.value.trim()
@@ -240,6 +253,71 @@ async function doClearEmbedding() {
     showToast(`清空失败：${String(e)}`)
   } finally {
     eBusy.value = false
+  }
+}
+
+const embeddingModelOptions = computed(() => [
+  { value: '', label: '未选择', group: '' },
+  ...chatModels.value
+    .filter((m) => (m.model_type ?? 'chat') === 'embedding')
+    .map((m) => ({
+      value: m.id,
+      label: `${m.provider_name || '供应商'} · ${m.model || m.name}`,
+      group: '向量模型',
+    })),
+])
+const rerankModelOptions = computed(() => [
+  { value: '', label: '未选择', group: '' },
+  ...chatModels.value
+    .filter((m) => (m.model_type ?? 'chat') === 'rerank')
+    .map((m) => ({
+      value: m.id,
+      label: `${m.provider_name || '供应商'} · ${m.model || m.name}`,
+      group: '重排模型',
+    })),
+])
+
+/** 选择向量模型（供应商模型条目）：复用其 base_url 与 API Key；切换后需测试连通取维度 */
+async function selectEmbeddingModel(modelId: string) {
+  if (eBusy.value) return
+  if (!modelId) {
+    await doClearEmbedding()
+    return
+  }
+  eBusy.value = true
+  try {
+    const view = await tauriApi.kbSetEmbeddingModel(modelId)
+    applyEmbeddingView(view)
+    eTestState.value = 'idle'
+    eTestMsg.value = view.ready ? '' : '已选择向量模型；请点「测试连通」获取向量维度'
+    await loadStatuses()
+    showToast(view.ready ? '向量模型已保存' : '已选择向量模型；请测试连通获取向量维度')
+  } catch (e) {
+    showToast(`选择向量模型失败：${String(e)}`)
+  } finally {
+    eBusy.value = false
+  }
+}
+
+/** 选择重排模型（供应商模型条目）：复用其 base_url 与 API Key */
+async function selectRerankModel(modelId: string) {
+  if (rBusy.value) return
+  if (!modelId) {
+    await doClearRerank()
+    return
+  }
+  rBusy.value = true
+  try {
+    const view = await tauriApi.kbSetRerankModel(modelId)
+    applyRerankView(view)
+    rTestState.value = 'idle'
+    rTestMsg.value = ''
+    await loadStatuses()
+    showToast('重排模型已保存')
+  } catch (e) {
+    showToast(`选择重排模型失败：${String(e)}`)
+  } finally {
+    rBusy.value = false
   }
 }
 
@@ -452,40 +530,30 @@ function formatCount(n: number): string {
     <div class="kbr">
     <p class="kbr-lead">
       检索增强是<strong>可选</strong>的：不配置 Embedding 也能用关键词检索；所有增强未配置或调用失败都会自动回退。
-      这里的 Embedding / Rerank 与回答用的聊天模型是两套配置，不会出现在 AI 对话的模型下拉里。
+      这里的 Embedding / Rerank 复用「供应商」设置里的模型与 API Key，只在下面选择模型；它们不会出现在 AI 对话的模型下拉里。
     </p>
 
     <!-- ============ Embedding ============ -->
     <h4 class="kbr-title">Embedding 模型（可选）</h4>
     <p class="kbr-desc">
-      用于检索召回，不负责生成回答。填写 OpenAI 兼容的 <code>/embeddings</code> 服务；Key 存系统钥匙串，不写进配置文件。
+      用于检索召回，不负责生成回答。模型来自供应商设置（OpenAI 兼容的 <code>/embeddings</code> 服务）；Key 复用供应商条目的钥匙串。
     </p>
     <div class="kbr-form">
-      <label class="kbr-field">
-        <span>供应商名（可选）</span>
-        <input v-model="eProvider" class="field-input" placeholder="如：硅基流动 / 本地 Ollama" />
-      </label>
-      <label class="kbr-field">
-        <span>Base URL</span>
-        <input v-model="eBase" class="field-input" placeholder="https://api.siliconflow.cn/v1" @input="onEmbTargetChanged" />
-      </label>
-      <label class="kbr-field">
-        <span>模型名</span>
-        <input v-model="eModel" class="field-input" placeholder="如 BAAI/bge-m3" @input="onEmbTargetChanged" />
-      </label>
-      <label class="kbr-field">
-        <span>API Key（本地免 Key 可留空）</span>
-        <input
-          v-model="eApiKey"
-          class="field-input"
-          type="password"
-          autocomplete="off"
-          :placeholder="eHasKey ? '已保存 Key（留空不修改）' : 'sk-…（仅存系统钥匙串）'"
+      <div class="kbr-field">
+        <span>向量模型（来自供应商设置）</span>
+        <AppSelect
+          class="kbr-model-select"
+          :model-value="eModelId"
+          :options="embeddingModelOptions"
+          :menu-min-width="320"
+          :disabled="eBusy"
+          aria-label="向量模型"
+          @update:model-value="selectEmbeddingModel"
         />
-      </label>
-      <div class="kbr-field kbr-field-dim">
-        <span>向量维度（测试连通后自动获取）</span>
-        <span class="kbr-dim">{{ eDim ?? '未测试' }}</span>
+        <span class="kbr-inline-tip">
+          在「供应商」设置里获取 / 添加向量模型后在这里选择，复用供应商的 Base URL 与 API Key。
+          当前：{{ embeddingView?.configured ? `${embeddingView.providerName || '供应商'} · ${embeddingView.model}` : '未配置' }}；向量维度：{{ eDim ?? '未测试' }}
+        </span>
       </div>
     </div>
     <div class="kbr-actions">
@@ -535,28 +603,22 @@ function formatCount(n: number): string {
       未配置时只按融合排序；失败会自动回退融合排序，不阻塞回答。
     </p>
     <div class="kbr-form">
-      <label class="kbr-field">
-        <span>供应商名（可选）</span>
-        <input v-model="rProvider" class="field-input" placeholder="如：Jina / 硅基流动" />
-      </label>
-      <label class="kbr-field">
-        <span>Base URL</span>
-        <input v-model="rBase" class="field-input" placeholder="https://api.siliconflow.cn/v1" />
-      </label>
-      <label class="kbr-field">
-        <span>模型名</span>
-        <input v-model="rModel" class="field-input" placeholder="如 BAAI/bge-reranker-v2-m3" />
-      </label>
-      <label class="kbr-field">
-        <span>API Key（本地免 Key 可留空）</span>
-        <input
-          v-model="rApiKey"
-          class="field-input"
-          type="password"
-          autocomplete="off"
-          :placeholder="rHasKey ? '已保存 Key（留空不修改）' : 'sk-…（仅存系统钥匙串）'"
+      <div class="kbr-field">
+        <span>重排模型（来自供应商设置）</span>
+        <AppSelect
+          class="kbr-model-select"
+          :model-value="rModelId"
+          :options="rerankModelOptions"
+          :menu-min-width="320"
+          :disabled="rBusy"
+          aria-label="重排模型"
+          @update:model-value="selectRerankModel"
         />
-      </label>
+        <span class="kbr-inline-tip">
+          在「供应商」设置里获取 / 添加重排模型后在这里选择，复用供应商的 Base URL 与 API Key。
+          当前：{{ rerankView?.configured ? `${rerankView.providerName || '供应商'} · ${rerankView.model}` : '未配置' }}
+        </span>
+      </div>
     </div>
     <div class="kbr-actions">
       <button type="button" class="kbr-btn" :disabled="rBusy" @click="testRerank">测试连通</button>

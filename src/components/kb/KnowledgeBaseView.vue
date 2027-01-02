@@ -624,7 +624,9 @@ function openAddDialog(tab: AddTab = 'file') {
   addTab.value = tab
   addPaths.value = []
   addUrl.value = ''
-  addCollection.value = ''
+  // 默认归属左侧当前选中的集合；没选集合（全部 / 未归类 / 最近 / 收藏）时默认未归类
+  addCollection.value =
+    activeFilter.value === 'collection' && activeCollectionId.value != null ? String(activeCollectionId.value) : ''
   addErrors.value = []
   addDuplicates.value = []
   noteSel.value = []
@@ -964,6 +966,9 @@ defineExpose({
                   </span>
                   <span v-if="vectorBadge(d)" class="kb-vector-badge" :class="d.vectorState === 'ready' ? 'semantic' : ''">{{ vectorBadge(d) }}</span>
                   <span class="kb-doc-when">{{ relTime(d.status === 'ready' ? d.updatedAt : d.createdAt) }}</span>
+                  <button type="button" class="kb-row-ask" title="问这份资料" aria-label="问这份资料" @click.stop="emit('ask', { kind: 'document', id: d.id })">
+                    <Sparkles :size="13" />
+                  </button>
                   <button type="button" class="kb-row-star" :class="{ on: d.isFavorite }" :title="d.isFavorite ? '取消收藏' : '收藏'" :aria-label="d.isFavorite ? '取消收藏' : '收藏'" @click="toggleFavoriteRow(d, $event)">
                     <Star :size="13" :fill="d.isFavorite ? 'currentColor' : 'none'" />
                   </button>
@@ -1293,10 +1298,10 @@ defineExpose({
 .kb-side-label { display: flex; align-items: center; justify-content: space-between; margin: 13px 6px 3px; font-size: 11px; font-weight: 600; letter-spacing: .03em; color: var(--text-3); }
 .kb-side-new { display: inline-flex; align-items: center; gap: 3px; border: none; background: transparent; color: var(--brand-500); font-size: 11px; cursor: pointer; padding: 2px 3px; border-radius: 5px; }
 .kb-side-new:hover { background: var(--brand-50); }
-.kb-coll-row { display: flex; align-items: center; gap: 2px; }
+.kb-coll-row { position: relative; display: flex; align-items: center; gap: 2px; }
 .kb-coll-main { flex: 1; min-width: 0; }
 .kb-coll-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; margin: 0 3px; box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 10%, transparent); }
-.kb-coll-ops { display: inline-flex; align-items: center; gap: 1px; opacity: 0; transition: opacity .15s; flex: none; }
+.kb-coll-ops { position: absolute; right: 2px; top: 50%; transform: translateY(-50%); display: inline-flex; align-items: center; gap: 1px; opacity: 0; transition: opacity .15s; background: var(--bg-card-soft); border-radius: 6px; padding: 0 2px; }
 .kb-coll-row:hover .kb-coll-ops, .kb-coll-row:focus-within .kb-coll-ops { opacity: 1; }
 .kb-coll-ops button { display: inline-flex; align-items: center; justify-content: center; width: 21px; height: 23px; border: none; border-radius: 5px; background: transparent; color: var(--text-3); cursor: pointer; }
 .kb-coll-ops button:hover { background: var(--bg-card-soft); color: var(--text-1); }
@@ -1359,6 +1364,8 @@ defineExpose({
 .kb-row-star { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border: none; border-radius: 6px; background: transparent; color: var(--text-3); cursor: pointer; }
 .kb-row-star:hover { background: var(--bg-card-soft); color: var(--c-yellow-ink); }
 .kb-row-star.on { color: var(--c-yellow-ink); }
+.kb-row-ask { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border: none; border-radius: 6px; background: transparent; color: var(--text-3); cursor: pointer; }
+.kb-row-ask:hover { background: var(--brand-50); color: var(--brand-500); }
 .kb-row-retry { border: none; background: transparent; color: var(--brand-500); font-size: 11px; cursor: pointer; padding: 2px 3px; }
 .kb-row-retry:hover { text-decoration: underline; }
 .kb-drop-hint { display: flex; align-items: center; justify-content: center; gap: 7px; padding: 9px 16px; border-top: 1px solid var(--border-soft); font-size: 11.5px; color: var(--text-3); text-align: center; }

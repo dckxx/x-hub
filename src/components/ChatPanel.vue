@@ -54,9 +54,9 @@ const activeWorkspaceId = ref<number | null>(null)
 const currentWorkspace = computed<Workspace | null>(
   () => workspaces.value.find((w) => w.id === activeWorkspaceId.value) ?? null,
 )
-/** 当前工作区的会话：会话菜单 / 侧栏列表 / 空态都用它，其它工作区的会话不混显示 */
+/** 当前工作区的普通会话：会话菜单 / 侧栏列表 / 空态都用它；其它工作区的会话与知识库专用会话不混显示 */
 const visibleSessions = computed<ChatSession[]>(() =>
-  sessions.value.filter((s) => s.workspace_id === activeWorkspaceId.value),
+  sessions.value.filter((s) => s.workspace_id === activeWorkspaceId.value && s.kind !== 'kb'),
 )
 
 async function loadWorkspaces() {

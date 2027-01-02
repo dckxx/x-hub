@@ -605,7 +605,7 @@ function formatCount(n: number): string {
         aria-label="上下文前缀生成模型"
         @update:model-value="(v: string) => saveEnhancement({ contextModel: v })"
       />
-      <span class="kbr-inline-tip">默认使用当前默认聊天模型；也可选一个更便宜的聊天模型。</span>
+      <span class="kbr-inline-tip">默认跟随当前对话选中的模型（上次对话用的模型）；也可选一个更便宜的聊天模型。</span>
     </div>
     <div v-if="contextEnabled" class="kbr-hint small" :class="contextMissing > 0 ? 'warn-missing' : 'ok'">
       <template v-if="contextMissing > 0">
@@ -614,7 +614,9 @@ function formatCount(n: number): string {
           {{ contextFailed > 0 || contextPending > 0 ? '继续 / 重试生成' : '开始生成' }}
         </button>
         <span v-if="contextPending > 0" class="kbr-hint-sub">队列中 {{ contextPending }} 份…</span>
-        <span v-if="contextFailed > 0" class="kbr-hint-sub">有 {{ contextFailed }} 份生成失败，可重试；失败不影响关键词检索。</span>
+        <span v-if="contextFailed > 0" class="kbr-hint-sub">
+          有 {{ contextFailed }} 份生成失败{{ enhancement?.contextError ? `：${enhancement.contextError}` : '' }}，可重试；失败不影响关键词检索。
+        </span>
       </template>
       <template v-else>
         上下文前缀已就绪（{{ formatCount(enhancement?.contextReadyDocs ?? 0) }} 份）；检索用「前缀 + 原文」，引用只展示原文。

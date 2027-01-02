@@ -79,6 +79,8 @@ pub struct KbEnhancementStatus {
     pub context_failed_docs: i64,
     pub context_ready_docs: i64,
     pub context_missing_docs: i64,
+    /// 最近一条上下文前缀生成失败原因（空 = 无）
+    pub context_error: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -892,6 +894,7 @@ fn enhancement_status(conn: &rusqlite::Connection, cfg: &AppConfig) -> Result<Kb
         context_failed_docs: stats.failed_docs,
         context_ready_docs: stats.ready_docs,
         context_missing_docs: stats.missing_docs,
+        context_error: stats.context_error,
     })
 }
 

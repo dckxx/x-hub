@@ -215,21 +215,24 @@ fn finish_failed(app: &tauri::AppHandle, doc_id: i64, error: &str) {
 
 /// 用 `knowledge_context_model`（空 = 默认聊天模型）选一个可用聊天模型。
 fn pick_context_model(cfg: &AppConfig) -> Result<crate::models::ChatModelConfig, String> {
+    let pick = |key: &str| {
+        cfg.chat_models
+            .iter()
+            .find(|m| m.id == key || m.name == key)
+            .cloned()
+    };
     let name = cfg.knowledge_context_model.trim();
     if name.is_empty() {
-        cfg.chat_models
-            .iter()
-            .find(|m| m.is_default)
-            .or_else(|| cfg.chat_models.first())
-            .cloned()
+        // 跟随当前对话选中的模型（chat_selected_model）——与设置页文案一致；
+        // 不再优先 is_default：默认模型可能不可用（如未实名 / 额度不足），会让所有上下文前缀生成失败。
+        pick(cfg.chat_selected_model.trim())
+            .or_else(|| cfg.chat_models.iter().find(|m| m.is_default).cloned())
+            .or_else(|| cfg.chat_models.first().cloned())
             .ok_or_else(|| "还没有配置对话模型（设置 → AI 助手 → 供应商），无法生成上下文前缀".to_string())
     } else {
-        cfg.chat_models
-            .iter()
-            .find(|m| m.id == name || m.name == name)
-            .or_else(|| cfg.chat_models.iter().find(|m| m.is_default))
-            .or_else(|| cfg.chat_models.first())
-            .cloned()
+        pick(name)
+            .or_else(|| cfg.chat_models.iter().find(|m| m.is_default).cloned())
+            .or_else(|| cfg.chat_models.first().cloned())
             .ok_or_else(|| "还没有配置对话模型，无法生成上下文前缀".to_string())
     }
 }
@@ -509,5 +512,30 @@ mod tests {
         assert_eq!(pick_context_model(&c).unwrap().id, "a");
         c.knowledge_context_model = "nope".into();
         assert_eq!(pick_context_model(&c).unwrap().id, "a");
+    }
+
+    #[test]
+    fn context_model_follows_selected_chat_model_before_default() {
+        // 「跟随当前对话模型」：chat_selected_model 优先于 is_default（默认模型可能不可用）
+        let mut c = AppConfig::default();
+        c.chat_models = vec![
+            crate::models::ChatModelConfig {
+                id: "default-bad".into(), name: "bad".into(), base_url: "https://a.invalid/v1".into(),
+                model: "bad".into(), api_key: String::new(), is_default: true, has_api_key: true,
+                provider_name: "A".into(), supports_vision: false,
+                thinking_mode: String::new(), extra_body: String::new(), context_window_tokens: 0,
+            },
+            crate::models::ChatModelConfig {
+                id: "selected-ok".into(), name: "ok".into(), base_url: "https://a.invalid/v1".into(),
+                model: "ok".into(), api_key: String::new(), is_default: false, has_api_key: true,
+                provider_name: "A".into(), supports_vision: false,
+                thinking_mode: String::new(), extra_body: String::new(), context_window_tokens: 0,
+            },
+        ];
+        c.chat_selected_model = "selected-ok".into();
+        assert_eq!(pick_context_model(&c).unwrap().id, "selected-ok");
+        // 显式指定 knowledge_context_model 时仍以它为准
+        c.knowledge_context_model = "default-bad".into();
+        assert_eq!(pick_context_model(&c).unwrap().id, "default-bad");
     }
 }

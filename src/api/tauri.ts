@@ -1499,6 +1499,8 @@ export interface KbEnhancementStatus {
   contextFailedDocs: number
   contextReadyDocs: number
   contextMissingDocs: number
+  /** 最近一条上下文前缀生成失败原因（空 = 无） */
+  contextError?: string
 }
 
 export interface KbSearchHit {

@@ -675,6 +675,8 @@ pub struct KbContextStats {
     pub failed_docs: i64,
     pub ready_docs: i64,
     pub missing_docs: i64,
+    /// 最近一条失败原因（设置页展示，提示用户换模型 / 排查）
+    pub context_error: String,
 }
 
 pub fn set_index_mode(conn: &Connection, doc_id: i64, mode: &str) -> Result<()> {
@@ -730,6 +732,11 @@ pub fn context_stats(conn: &Connection) -> Result<KbContextStats> {
     s.failed_docs = conn.query_row("SELECT COUNT(*) FROM kb_documents WHERE status='ready' AND context_state='failed'", [], |r| r.get(0))?;
     s.missing_docs = conn.query_row(
         "SELECT COUNT(*) FROM kb_documents WHERE status='ready' AND chunk_count > 0 AND context_state != 'ready'",
+        [],
+        |r| r.get(0),
+    )?;
+    s.context_error = conn.query_row(
+        "SELECT COALESCE((SELECT context_error FROM kb_documents WHERE status='ready' AND context_state='failed' AND context_error != '' ORDER BY updated_at DESC LIMIT 1), '')",
         [],
         |r| r.get(0),
     )?;

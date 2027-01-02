@@ -47,6 +47,27 @@ impl Default for TurnBudget {
     }
 }
 
+/// 每步（每次模型调用前）上下文压缩的结果
+pub struct CompactionOutcome {
+    /// 本次是否真的做了压缩（体积未超阈值 / 没有可压缩的完整 turn 时为 false）
+    pub compacted: bool,
+    /// 摘要模型调用消耗的用量（调用方计入本回合 usage）
+    pub usage: ChatUsage,
+    pub before_chars: usize,
+    pub after_chars: usize,
+}
+
+/// 每步上下文压缩钩子（对齐 DSH 的 compaction）：不只在回合开始时检查一次，而是每次
+/// 模型调用前都按 token 压力判断；上下文溢出恢复时也会被调用（force = true）。
+/// 生产实现见 commands.rs（调模型生成摘要 + 写回会话记忆）；测试可传 None。
+pub trait StepCompactor: Send {
+    fn compact<'a>(
+        &'a mut self,
+        convo: &'a mut Vec<ChatMessage>,
+        force: bool,
+    ) -> BoxFuture<'a, Result<CompactionOutcome, String>>;
+}
+
 /// 上下文溢出恢复：压缩后重试的次数上限（DSH `maxOverflowRetries` 默认 1；这里给 2：
 /// 第一次只修剪超大工具结果，仍溢出再丢弃较早历史）
 const OVERFLOW_RETRY_LIMIT: u32 = 2;
@@ -386,11 +407,45 @@ pub async fn run_agent_turn_with_env<K>(
 where
     K: Fn() -> std::result::Result<rusqlite::Connection, String> + Send + Sync,
 {
+    run_agent_turn_with_env_and_compactor(
+        session_id, turn_id, mode, grants, prompt_on_dangerous_in_full, registry,
+        system_prompt, history, max_rounds, invoke, approve, emit, is_cancelled,
+        open_tool_conn, env, kb_scope, kb_user_query, None,
+    )
+    .await
+}
+
+/// 同 `run_agent_turn_with_env`，另带每步上下文压缩钩子（对齐 DSH 的 compaction：
+/// 每次模型调用前检查 token 压力、超阈值就压缩较早历史；上下文溢出时先摘要再重试）
+#[allow(clippy::too_many_arguments)]
+pub async fn run_agent_turn_with_env_and_compactor<K>(
+    session_id: i64,
+    turn_id: &str,
+    mode: PermissionMode,
+    grants: &mut SessionGrants,
+    prompt_on_dangerous_in_full: bool,
+    registry: &ToolRegistry,
+    system_prompt: &str,
+    history: Vec<ChatMessage>,
+    max_rounds: usize,
+    invoke: &mut dyn ModelInvoke,
+    approve: &mut dyn Approver,
+    emit: impl FnMut(ChatStreamEvent) -> Result<(), String> + Send,
+    is_cancelled: impl Fn() -> bool + Send + Sync,
+    open_tool_conn: K,
+    env: TurnEnv,
+    kb_scope: Option<&KbScope>,
+    kb_user_query: Option<&str>,
+    compactor: Option<&mut dyn StepCompactor>,
+) -> Result<TurnArtifacts, (String, TurnArtifacts)>
+where
+    K: Fn() -> std::result::Result<rusqlite::Connection, String> + Send + Sync,
+{
     let mut art = TurnArtifacts::default();
     match run_agent_turn_inner(
         session_id, turn_id, mode, grants, prompt_on_dangerous_in_full, registry,
         system_prompt, history, max_rounds, invoke, approve, emit, is_cancelled,
-        open_tool_conn, kb_scope, kb_user_query, &env, &mut art,
+        open_tool_conn, kb_scope, kb_user_query, &env, &mut art, compactor,
     )
     .await
     {
@@ -419,6 +474,7 @@ async fn run_agent_turn_inner<K>(
     kb_user_query: Option<&str>,
     env: &TurnEnv,
     art: &mut TurnArtifacts,
+    mut compactor: Option<&mut dyn StepCompactor>,
 ) -> Result<(), String>
 where
     K: Fn() -> std::result::Result<rusqlite::Connection, String> + Send + Sync,
@@ -469,6 +525,27 @@ where
             ));
         }
 
+        // 每步压缩（对齐 DSH 的 compaction）：每次模型调用前检查 token 压力，
+        // 超阈值就把「最近 keep 轮之外」的较早历史摘要化——不只在回合开始时检查一次。
+        if let Some(c) = compactor.as_mut() {
+            match (**c).compact(&mut convo, false).await {
+                Ok(o) => {
+                    art.usage.accumulate(o.usage);
+                    if o.compacted {
+                        log::info!(
+                            "[agent:{turn_id}] 第 {round} 轮前自动压缩上下文：{} → {} 字符",
+                            o.before_chars, o.after_chars
+                        );
+                    }
+                }
+                Err(e) if is_cancelled() || e == "已中断" => {
+                    art.interrupted = true;
+                    break 'round;
+                }
+                Err(e) => log::warn!("[agent:{turn_id}] 第 {round} 轮前压缩失败（继续本轮）：{e}"),
+            }
+        }
+
         let mut buf = String::new();
         let mut on_chunk =
             |delta: String| emit(ChatStreamEvent::Chunk { content: delta });
@@ -492,7 +569,25 @@ where
                         && is_context_overflow_error(&e)
                     {
                         overflow_retries += 1;
-                        if !shrink_messages_for_overflow(&mut convo) {
+                        // DSH：溢出 → 先让压缩钩子生成摘要（force 跳过阈值判断），摘要失败 /
+                        // 无可压缩的完整 turn 时再退回本地修剪（头尾截断 / 丢弃较早历史）
+                        let mut compacted = false;
+                        if let Some(c) = compactor.as_mut() {
+                            match (**c).compact(&mut convo, true).await {
+                                Ok(o) => {
+                                    art.usage.accumulate(o.usage);
+                                    compacted = o.compacted;
+                                }
+                                Err(ce) if is_cancelled() || ce == "已中断" => {
+                                    art.interrupted = true;
+                                    break 'round;
+                                }
+                                Err(ce) => log::warn!(
+                                    "[agent:{turn_id}] 溢出恢复时摘要失败，改用本地修剪：{ce}"
+                                ),
+                            }
+                        }
+                        if !compacted && !shrink_messages_for_overflow(&mut convo) {
                             return Err(e);
                         }
                         log::warn!(
@@ -1799,5 +1894,96 @@ mod tests {
         .await;
         assert!(r.is_err());
         assert_eq!(boom.0, 1, "非上下文溢出错误不得重试");
+    }
+
+    /// 每步压缩钩子（对齐 DSH 的 compaction）：每次模型调用前都会被调用，
+    /// 压缩后的 convo 进入本次请求（后续轮次看到的是摘要而不是旧原文）
+    #[tokio::test]
+    async fn step_compactor_runs_before_every_model_call() {
+        struct ShrinkOnce {
+            calls: Arc<AtomicUsize>,
+            done: bool,
+        }
+        impl StepCompactor for ShrinkOnce {
+            fn compact<'a>(
+                &'a mut self,
+                convo: &'a mut Vec<ChatMessage>,
+                _force: bool,
+            ) -> BoxFuture<'a, Result<CompactionOutcome, String>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut compacted = false;
+                if !self.done && convo.len() > 3 {
+                    self.done = true;
+                    convo.remove(1);
+                    convo.insert(
+                        1,
+                        wire_msg(
+                            "user",
+                            format!("{}旧摘要", crate::agent::compact::SUMMARY_PREFIX),
+                            TURN,
+                            None,
+                            None,
+                            None,
+                            None,
+                        ),
+                    );
+                    compacted = true;
+                }
+                Box::pin(async move {
+                    Ok(CompactionOutcome {
+                        compacted,
+                        usage: ChatUsage::default(),
+                        before_chars: 100,
+                        after_chars: if compacted { 50 } else { 100 },
+                    })
+                })
+            }
+        }
+        // 第一次调用返回工具调用、第二次返回最终回复：两次模型调用前钩子都应执行
+        struct TwoRounds(Arc<std::sync::Mutex<Vec<String>>>, usize);
+        impl ModelInvoke for TwoRounds {
+            fn invoke<'a>(
+                &mut self,
+                msgs: Vec<ChatMessage>,
+                _tools: Option<Vec<Value>>,
+                _cb: ChunkCb<'a>,
+            ) -> InvokeFuture<'a> {
+                *self.0.lock().unwrap() = msgs.iter().map(|m| m.content.clone()).collect();
+                self.1 += 1;
+                let first = self.1 == 1;
+                Box::pin(async move {
+                    if first {
+                        Ok(round_with("", vec![call("c1", "count_tool", "{}")]))
+                    } else {
+                        Ok(reply("完成"))
+                    }
+                })
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut compactor = ShrinkOnce { calls: calls.clone(), done: false };
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut inv = TwoRounds(captured.clone(), 0);
+        let execs = Arc::new(AtomicUsize::new(0));
+        let registry = reg_with(Level::Read, execs);
+        let (emit, _) = collector();
+        let mut grants = SessionGrants::default();
+        let history = vec![
+            wire_msg("user", "旧问题".into(), TURN, None, None, None, None),
+            wire_msg("assistant", "旧回答".into(), TURN, None, None, None, None),
+            wire_msg("user", "当前问题".into(), TURN, None, None, None, None),
+        ];
+        let art = run_agent_turn_with_env_and_compactor(
+            SID, TURN, PermissionMode::Ask, &mut grants, false, &registry, "sys", history,
+            MAX_ROUNDS, &mut inv, &mut Nop, emit, || false, mem_conn, TurnEnv::default(), None, None,
+            Some(&mut compactor),
+        )
+        .await
+        .unwrap();
+        assert_eq!(art.final_reply.as_deref(), Some("完成"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "每轮模型调用前都应执行压缩检查");
+        let last = captured.lock().unwrap().clone();
+        assert!(last.iter().any(|c| c.starts_with(crate::agent::compact::SUMMARY_PREFIX)), "请求里应带压缩后的摘要");
+        assert!(!last.iter().any(|c| c == "旧问题"), "被摘要的旧消息不应再进请求");
     }
 }

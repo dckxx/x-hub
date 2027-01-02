@@ -6706,6 +6706,144 @@ async fn build_agent_history(
 }
 
 /// 记忆笔记标题：首个用户提问的首行，截 40 字
+/// 每步上下文压缩钩子（对齐 DSH 的 compaction）：挂在 agent loop 每次模型调用前。
+/// 与回合开始时的 `build_agent_history` 同一套口径（按 turn 保留最近 keep 轮、更早的摘要化、
+/// 摘要写回会话记忆笔记），区别是这里作用于「当前 convo」——包含本轮已产生但尚未落库的
+/// assistant / tool 消息（它们属于当前 turn，永远保留），被压缩的只有已落库的历史消息。
+struct AgentCompactor<'a> {
+    state: &'a DbState,
+    model: &'a ChatModelConfig,
+    system_prompt: &'a str,
+    tools: &'a [serde_json::Value],
+    cfg: &'a AppConfig,
+    session_id: i64,
+    turn_id: &'a str,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_event: &'a tauri::ipc::Channel<crate::chat::ChatStreamEvent>,
+}
+
+impl crate::agent::turn::StepCompactor for AgentCompactor<'_> {
+    fn compact<'a>(
+        &'a mut self,
+        convo: &'a mut Vec<ChatMessage>,
+        force: bool,
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::agent::turn::CompactionOutcome, String>> {
+        Box::pin(async move { self.run(convo, force).await })
+    }
+}
+
+impl AgentCompactor<'_> {
+    async fn run(
+        &mut self,
+        convo: &mut Vec<ChatMessage>,
+        force: bool,
+    ) -> Result<crate::agent::turn::CompactionOutcome, String> {
+        use crate::agent::{compact, context};
+        let tools_chars = serde_json::to_string(self.tools).map(|s| s.chars().count()).unwrap_or(0);
+        let before_chars = compact::estimate_chars(convo) + tools_chars;
+        let noop = |compacted: bool| crate::agent::turn::CompactionOutcome {
+            compacted,
+            usage: crate::chat::ChatUsage::default(),
+            before_chars,
+            after_chars: before_chars,
+        };
+        let threshold = effective_compact_threshold_chars(
+            self.cfg.agent_compact_threshold_chars,
+            self.model.context_window_tokens,
+        );
+        if !force && (threshold == 0 || before_chars <= threshold as usize) {
+            return Ok(noop(false));
+        }
+        // 只把「真正的对话消息」参与分组：system、摘要、工作区记忆等占位消息（id=0 且无 turn_id）跳过
+        let dialog: Vec<ChatMessage> = convo
+            .iter()
+            .filter(|m| m.role != "system" && !(m.id == 0 && m.turn_id.is_none()))
+            .cloned()
+            .collect();
+        let groups = context::group_turns(dialog);
+        let keep = compact::keep_turns(self.cfg.agent_compact_keep_turns);
+        let Some((to_summarize, _kept)) = compact::split_turns(&groups, keep) else {
+            return Ok(noop(false));
+        };
+        // 被压缩的只能是已落库的历史消息（id > 0）：当前 turn 是最后一组、keep ≥ 1 永远保留；
+        // 本轮 pending 消息（id=0）属于当前 turn，不会进摘要
+        if to_summarize.is_empty() || to_summarize.iter().any(|m| m.id <= 0) {
+            return Ok(noop(false));
+        }
+        // 旧摘要 / 记忆笔记以库里的当前内容为准（用户可能编辑过）
+        let (previous, memory_note_id, session_title) = {
+            let conn = self.state.0.lock().map_err(|e| e.to_string())?;
+            let s = chat::get_session(&conn, self.session_id).map_err(err_str)?;
+            (s.compacted_summary, s.memory_note_id, s.title)
+        };
+        let tools_ref: Option<&[serde_json::Value]> = if self.tools.is_empty() { None } else { Some(self.tools) };
+        let (summary, usage) = match compact::summarize(
+            self.model,
+            self.system_prompt,
+            &to_summarize,
+            tools_ref,
+            Some(previous.as_str()),
+            self.turn_id,
+            Some(self.cancel.clone()),
+        )
+        .await
+        {
+            Ok((text, usage)) => (text, usage),
+            Err(e) if e == "已中断" || self.cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                return Err("已中断".into());
+            }
+            Err(e) => {
+                log::warn!("[agent:{}] 摘要模型调用失败，退化为纯文本要点：{e}", self.turn_id);
+                (
+                    compact::fallback_summary(&to_summarize, Some(previous.as_str())),
+                    crate::chat::ChatUsage::default(),
+                )
+            }
+        };
+        // 改写 convo：删除被摘要的历史消息，替换/插入摘要消息（放在 system 之后）
+        let ids: std::collections::HashSet<i64> = to_summarize.iter().map(|m| m.id).collect();
+        convo.retain(|m| !(m.id > 0 && ids.contains(&m.id)));
+        let summary_msg = context::summary_message(&summary);
+        if let Some(existing) = convo.iter_mut().find(|m| {
+            m.id == 0 && m.turn_id.is_none() && m.role == "user" && m.content.starts_with(compact::SUMMARY_PREFIX)
+        }) {
+            *existing = summary_msg;
+        } else {
+            convo.insert(1, summary_msg);
+        }
+        // 写库：摘要 + 已覆盖边界 + 记忆笔记（与 build_agent_history 同一套口径）
+        let before_msg_id = to_summarize.iter().map(|m| m.id).max().unwrap_or(0);
+        let memory_title = if session_title.trim().is_empty() || session_title == "新对话" {
+            to_summarize
+                .iter()
+                .find(|m| m.role == "user" && !m.content.trim().is_empty())
+                .map(|m| truncate_title(&m.content))
+                .unwrap_or_else(|| "对话记忆".to_string())
+        } else {
+            session_title
+        };
+        {
+            let conn = self.state.0.lock().map_err(|e| e.to_string())?;
+            let note_id = match note::upsert_memory_note(&conn, memory_note_id, &memory_title, &summary) {
+                Ok(id) => id,
+                Err(e) => {
+                    log::warn!("[agent:{}] 记忆笔记写入失败，仅保留 compacted_summary 副本：{e}", self.turn_id);
+                    0
+                }
+            };
+            chat::set_compaction_with_note(&conn, self.session_id, &summary, before_msg_id, note_id)
+                .map_err(err_str)?;
+        }
+        let _ = self.on_event.send(crate::chat::ChatStreamEvent::Compacted {
+            turn_id: self.turn_id.to_string(),
+            summary: summary.clone(),
+            turns: groups.len().saturating_sub(keep),
+        });
+        let after_chars = compact::estimate_chars(convo) + tools_chars;
+        Ok(crate::agent::turn::CompactionOutcome { compacted: true, usage, before_chars, after_chars })
+    }
+}
+
 fn truncate_title(content: &str) -> String {
     let first = content.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     if first.chars().count() > 40 {
@@ -6980,7 +7118,25 @@ pub async fn send_agent_message(
     } else {
         usize::MAX
     };
-    let result = crate::agent::turn::run_agent_turn_with_env(
+    // 每步上下文压缩钩子（对齐 DSH 的 compaction）：每次模型调用前检查 token 压力、
+    // 超阈值就把较早历史摘要化；上下文溢出时先摘要再重试
+    let compactor_tools = crate::agent::tools::global().schemas_for_turn(
+        mode,
+        workspace.is_some(),
+        kb_scope.is_some(),
+    );
+    let mut compactor = AgentCompactor {
+        state: state.inner(),
+        model: &model,
+        system_prompt: &system_prompt,
+        tools: &compactor_tools,
+        cfg: &cfg,
+        session_id,
+        turn_id: &turn_id,
+        cancel: cancel_flag.clone(),
+        on_event: &on_event,
+    };
+    let result = crate::agent::turn::run_agent_turn_with_env_and_compactor(
         session_id,
         &turn_id,
         mode,
@@ -6998,6 +7154,7 @@ pub async fn send_agent_message(
         env,
         kb_scope.as_ref(),
         Some(content.as_str()),
+        Some(&mut compactor),
     )
     .await;
     agent.grants_merge(&grants);

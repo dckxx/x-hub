@@ -328,7 +328,7 @@ onBeforeUnmount(() => {
     <div class="setting-row">
       <div class="setting-info">
         <span class="setting-name">长对话自动压缩</span>
-        <span class="setting-desc">发消息前估算上下文体积（含系统提示词、工具定义与历史），超过阈值就把更早的对话交给当前模型摘要化（最近几轮原样保留），对话流顶部以分隔卡片标出。模型设置里填写了「上下文窗口（tokens）」的模型，按 DSH 同款口径 min(窗口 × 0.9, 窗口 − 32768) tokens 换算阈值；此处的字符阈值只用于未填窗口的模型（填 0 = 关闭）。上下文溢出时会自动修剪超大工具结果 / 丢弃较早历史并重试一次</span>
+        <span class="setting-desc">每次模型调用前估算上下文体积（含系统提示词、工具定义与历史），超过阈值就把更早的对话交给当前模型摘要化（最近几轮原样保留），对话流顶部以分隔卡片标出。模型设置里填写了「上下文窗口（tokens）」的模型，按 DSH 同款口径 min(窗口 × 0.9, 窗口 − 32768) tokens 换算阈值；此处的字符阈值只用于未填窗口的模型（填 0 = 关闭）。上下文溢出时会先摘要压缩再重试，摘要失败则修剪超大工具结果 / 丢弃较早历史</span>
       </div>
       <div class="ap-compact-inputs">
         <div class="num-edit with-unit">

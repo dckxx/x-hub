@@ -277,6 +277,8 @@ fn migrate(conn: &Connection) -> Result<()> {
           thinking_mode TEXT NOT NULL DEFAULT '',
           -- 最近一次模型调用的输入 token 数（含缓存；0 = 尚无）——上下文比例 = 它 / 模型窗口
           last_input_tokens INTEGER NOT NULL DEFAULT 0,
+          -- 最近一次请求中工具占用的上下文（估算 tokens：工具定义 schema + 历史工具调用与结果）
+          last_tool_context_tokens INTEGER NOT NULL DEFAULT 0,
           -- 长会话自动压缩（2026-12-30）：更早 turn 的结构化摘要（空 = 未压缩）+
           -- 已被摘要覆盖到的消息边界（id ≤ 它的消息不再进模型上下文，库里完整保留供界面显示）
           compacted_summary TEXT NOT NULL DEFAULT '',
@@ -594,6 +596,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("kind", "TEXT NOT NULL DEFAULT 'chat'"),
         ("thinking_mode", "TEXT NOT NULL DEFAULT ''"),
         ("last_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_tool_context_tokens", "INTEGER NOT NULL DEFAULT 0"),
         // 长会话压缩（2026-12-30）：摘要 + 已覆盖的消息边界
         ("compacted_summary", "TEXT NOT NULL DEFAULT ''"),
         ("compacted_before_msg_id", "INTEGER NOT NULL DEFAULT 0"),

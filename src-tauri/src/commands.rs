@@ -6521,6 +6521,22 @@ fn effective_compact_threshold_chars(configured_chars: u32, window_tokens: u32) 
 /// 体积 = system prompt + 已有摘要 + 窗口内全部消息的字符数；超阈值时把「最近 keep 轮之外」的
 /// 完整 turn 摘要化：模型摘要失败退化为纯文本要点；用户取消按中断口径发 Error 事件并返回
 /// `Ok(None)`（前端已本地冻结为「已停止」）。压缩调用的用量记入 `extra_usage`，收尾一并落库
+/// 工具占用的上下文（估算 tokens）：工具定义 schema + 历史里的工具调用（assistant.tool_calls）
+/// 与工具结果（tool 消息）的字符数 ÷ 2（与压缩阈值换算同一口径：2 字符/token）。
+fn tool_context_tokens(history: &[crate::models::ChatMessage], tools: &[serde_json::Value]) -> i64 {
+    let mut chars = serde_json::to_string(tools).map(|s| s.chars().count()).unwrap_or(0);
+    for m in history {
+        if m.role == "tool" {
+            chars += m.content.chars().count();
+        } else if m.role == "assistant" {
+            if let Some(tc) = &m.tool_calls {
+                chars += tc.chars().count();
+            }
+        }
+    }
+    (chars / 2) as i64
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_agent_history(
     app: &tauri::AppHandle,
@@ -6537,7 +6553,7 @@ async fn build_agent_history(
     extra_usage: &mut crate::chat::ChatUsage,
     kb_enabled: bool,
     has_workspace: bool,
-) -> Result<Option<Vec<crate::models::ChatMessage>>, String> {
+) -> Result<Option<(Vec<crate::models::ChatMessage>, i64)>, String> {
     use crate::agent::{compact, context};
     let (session, all) = {
         let conn = state.0.lock().map_err(|e| e.to_string())?;
@@ -6556,6 +6572,8 @@ async fn build_agent_history(
     };
     let groups = context::group_turns(context::drop_compacted(all, session.compacted_before_msg_id));
     let flat: Vec<crate::models::ChatMessage> = groups.iter().flatten().cloned().collect();
+    // 本回合下发的工具定义（估算「工具占用上下文」与压缩摘要重放共用同一份）
+    let tools = crate::agent::tools::global().schemas_for_turn(mode, has_workspace, kb_enabled);
     let chars = compact::estimate_chars(&flat)
         + system_prompt.chars().count()
         + session.compacted_summary.chars().count()
@@ -6568,10 +6586,14 @@ async fn build_agent_history(
     let keep = compact::keep_turns(cfg.agent_compact_keep_turns);
     let compressible = groups.len().saturating_sub(keep);
     if !compact::should_compact(chars, compact_threshold, compressible) {
-        return Ok(Some(context::build_context_with_memories(flat, 0, &session.compacted_summary, ws_memory)));
+        let ctx = context::build_context_with_memories(flat, 0, &session.compacted_summary, ws_memory);
+        let tokens = tool_context_tokens(&ctx, &tools);
+        return Ok(Some((ctx, tokens)));
     }
     let Some((to_summarize, kept)) = compact::split_turns(&groups, keep) else {
-        return Ok(Some(context::build_context_with_memories(flat, 0, &session.compacted_summary, ws_memory)));
+        let ctx = context::build_context_with_memories(flat, 0, &session.compacted_summary, ws_memory);
+        let tokens = tool_context_tokens(&ctx, &tools);
+        return Ok(Some((ctx, tokens)));
     };
     log::info!(
         "[agent:{turn_id}] 上下文 {chars} 字符超阈值 {}，压缩最近 {keep} 轮之外的 {compressible} 轮",
@@ -6581,7 +6603,6 @@ async fn build_agent_history(
     let previous = session.compacted_summary.as_str();
     // 摘要请求重放原始前缀（ADR 0018）：system + 上次请求同款 tools + 被压缩区域的原始消息 +
     // 末尾指令——与上次路由请求 byte 级一致，provider 的 KV cache 直接复用
-    let tools = crate::agent::tools::global().schemas_for_turn(mode, has_workspace, kb_enabled);
     let tools_ref: Option<&[serde_json::Value]> = if tools.is_empty() { None } else { Some(&tools) };
     let summary = match compact::summarize(
         model,
@@ -6652,7 +6673,8 @@ async fn build_agent_history(
         // 下限，本回合膨胀由 cap_for_model + 10 轮上限兜底，下次发消息再评估
         log::warn!("[agent:{turn_id}] 压缩后仍有 {after} 字符（保留的最近 {keep} 轮体积大），交给上限兜底");
     }
-    Ok(Some(history))
+    let tokens = tool_context_tokens(&history, &tools);
+    Ok(Some((history, tokens)))
 }
 
 /// 记忆笔记标题：首个用户提问的首行，截 40 字
@@ -6845,6 +6867,7 @@ pub async fn send_agent_message(
 
     // 5) 上下文：按 turn 截断历史 + 长会话自动压缩（体积超阈值先把旧 turn 摘要化，compact.rs）。
     // None = 压缩期间用户点了停止：已按中断口径发过 Error 事件，这里只做收尾
+    let mut tool_context_tokens = 0i64;
     let history = match build_agent_history(
         &app,
         state.inner(),
@@ -6863,7 +6886,10 @@ pub async fn send_agent_message(
     )
     .await
     {
-        Ok(Some(h)) => h,
+        Ok(Some((h, tt))) => {
+            tool_context_tokens = tt;
+            h
+        }
         Ok(None) => {
             agent.finish_turn(&turn_id);
             return Ok(());
@@ -7004,6 +7030,8 @@ pub async fn send_agent_message(
                 );
                 // 最近一次模型调用的输入 token（含缓存）——上下文比例 = 它 / 模型窗口
                 let _ = chat::set_session_last_input_tokens(&conn, session_id, art.last_input_tokens);
+                // 工具占用的上下文（估算 tokens：工具定义 + 历史工具调用与结果）
+                let _ = chat::set_session_last_tool_context_tokens(&conn, session_id, tool_context_tokens);
                 let _ = chat::touch_session(&conn, session_id);
             }
             let conn = state.0.lock().map_err(|e| e.to_string())?;
@@ -8505,5 +8533,39 @@ mod tests {
         assert_eq!(effective_compact_threshold_chars(80_000, 32_000), 48_000);
         // 0 阈值 = 关闭（未填窗口时保持 0）
         assert_eq!(effective_compact_threshold_chars(0, 0), 0);
+    }
+
+    #[test]
+    fn tool_context_tokens_estimates_tools_calls_and_results() {
+        use crate::models::ChatMessage;
+        let mk = |role: &str, content: &str, tool_calls: Option<&str>| ChatMessage {
+            id: 0,
+            session_id: 0,
+            turn_id: None,
+            role: role.into(),
+            content: content.into(),
+            tool_calls: tool_calls.map(|s| s.to_string()),
+            tool_call_id: None,
+            tool_name: None,
+            tool_status: None,
+            hidden: false,
+            attachments: String::new(),
+            meta: None,
+            reasoning: None,
+            created_at: String::new(),
+        };
+        let tools = vec![serde_json::json!({"type":"function","function":{"name":"read_file"}})];
+        let history = vec![
+            mk("user", "读文件", None),
+            mk("assistant", "", Some(r#"[{"id":"c1","name":"read_file"}]"#)),
+            mk("tool", "文件内容", None),
+        ];
+        let tokens = tool_context_tokens(&history, &tools);
+        let expected = ((serde_json::to_string(&tools).unwrap().chars().count()
+            + r#"[{"id":"c1","name":"read_file"}]"#.chars().count()
+            + "文件内容".chars().count())
+            / 2) as i64;
+        assert_eq!(tokens, expected);
+        assert_eq!(tool_context_tokens(&[mk("user", "你好", None)], &[]), 1);
     }
 }

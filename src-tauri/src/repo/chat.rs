@@ -3,7 +3,7 @@ use crate::repo::now;
 use rusqlite::{params, Connection, OptionalExtension, Result};
 
 const SESSION_COLS: &str =
-    "id, title, model_name, created_at, updated_at, tokens_input, tokens_output, tokens_cache_read, tokens_reasoning, elapsed_ms, kb_scope, compacted_summary, compacted_before_msg_id, workspace_id, memory_note_id, kind, thinking_mode, last_input_tokens";
+    "id, title, model_name, created_at, updated_at, tokens_input, tokens_output, tokens_cache_read, tokens_reasoning, elapsed_ms, kb_scope, compacted_summary, compacted_before_msg_id, workspace_id, memory_note_id, kind, thinking_mode, last_input_tokens, last_tool_context_tokens";
 
 const MESSAGE_COLS: &str =
     "id, session_id, turn_id, role, content, tool_calls, tool_call_id, tool_name, tool_status, hidden, attachments, meta, reasoning, created_at";
@@ -99,6 +99,15 @@ pub fn set_session_thinking_mode(conn: &Connection, id: i64, mode: &str) -> Resu
 pub fn set_session_last_input_tokens(conn: &Connection, id: i64, tokens: i64) -> Result<()> {
     conn.execute(
         "UPDATE chat_sessions SET last_input_tokens = ?1 WHERE id = ?2",
+        params![tokens, id],
+    )?;
+    Ok(())
+}
+
+/// 记录最近一次请求中工具占用的上下文（估算 tokens：工具定义 + 历史工具调用与结果）。
+pub fn set_session_last_tool_context_tokens(conn: &Connection, id: i64, tokens: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE chat_sessions SET last_tool_context_tokens = ?1 WHERE id = ?2",
         params![tokens, id],
     )?;
     Ok(())
@@ -433,6 +442,7 @@ fn row_to_session(row: &rusqlite::Row) -> Result<ChatSession> {
         kind: row.get(15)?,
         thinking_mode: row.get(16)?,
         last_input_tokens: row.get(17)?,
+        last_tool_context_tokens: row.get(18)?,
     })
 }
 
@@ -515,6 +525,15 @@ mod tests {
         assert_eq!(s.last_input_tokens, 0);
         set_session_last_input_tokens(&conn, s.id, 12345).unwrap();
         assert_eq!(get_session(&conn, s.id).unwrap().last_input_tokens, 12345);
+    }
+
+    #[test]
+    fn session_last_tool_context_tokens_roundtrip() {
+        let conn = setup();
+        let s = create_session(&conn, "测试", "DeepSeek").unwrap();
+        assert_eq!(s.last_tool_context_tokens, 0);
+        set_session_last_tool_context_tokens(&conn, s.id, 4321).unwrap();
+        assert_eq!(get_session(&conn, s.id).unwrap().last_tool_context_tokens, 4321);
     }
 
     #[test]

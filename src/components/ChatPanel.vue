@@ -877,6 +877,8 @@ const ctxPct = computed(() => {
   if (ctxWindow.value <= 0 || ctxUsed.value <= 0) return 0
   return Math.min(100, Math.round((ctxUsed.value / ctxWindow.value) * 100))
 })
+/** 最近一次请求中工具占用的上下文（估算 tokens：工具定义 + 历史工具调用与结果） */
+const ctxToolTokens = computed(() => activeSession.value?.last_tool_context_tokens ?? 0)
 const ctxRingDash = computed(() => {
   const r = 4.5
   const c = 2 * Math.PI * r
@@ -2516,6 +2518,9 @@ defineExpose({
           <div class="ctx-bar">
             <div class="ctx-bar-fill" :style="{ width: ctxPct + '%' }"></div>
           </div>
+          <div v-if="ctxToolTokens > 0" class="ctx-pop-sub" title="工具定义 schema + 历史工具调用与结果（估算 tokens）">
+            工具调用占用 <b>~{{ fmtTokens(ctxToolTokens) }} tokens</b>
+          </div>
         </div>
       </Teleport>
       <!-- 知识库开启时的明确状态行：检索范围 + 当前降级/增强模式（不反复弹窗警告） -->
@@ -3579,6 +3584,18 @@ defineExpose({
   border-radius: 999px;
   background: linear-gradient(90deg, var(--brand-500), color-mix(in srgb, var(--brand-500) 70%, var(--c-blue, #3b82f6)));
   transition: width 0.2s ease;
+}
+.ctx-pop-sub {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-soft);
+  font-size: 0.72rem;
+  color: var(--text-3);
+}
+.ctx-pop-sub b {
+  color: var(--text-2);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 /* 输入框整体（textarea + 底部工具条都在这个圆角框内） */
 .cp-input-box {

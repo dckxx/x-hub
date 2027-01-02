@@ -757,4 +757,10 @@ pub struct ChatModelConfig {
     /// 未开启的模型发图片附件会被拦下提示，不静默降级
     #[serde(default)]
     pub supports_vision: bool,
+    /// 思考模式：''（默认，不传推理参数）；'off'（关闭）；'low' / 'medium' / 'high'（推理强度）
+    #[serde(default)]
+    pub thinking_mode: String,
+    /// 附加请求体 JSON（高级项）：对象字符串，合并进 /chat/completions 请求体（核心字段不可覆盖）
+    #[serde(default)]
+    pub extra_body: String,
 }

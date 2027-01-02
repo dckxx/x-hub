@@ -1637,6 +1637,10 @@ export interface ChatModelConfig {
   provider_name?: string
   /** 支持图片输入（ADR 0018）：识图模型手动勾选；未开启时发图片附件会被拦下提示 */
   supports_vision?: boolean
+  /** 思考模式：''（默认，不传推理参数）/ 'off'（关闭）/ 'low' | 'medium' | 'high'（推理强度） */
+  thinking_mode?: string
+  /** 附加请求体 JSON（高级项）：对象字符串，合并进 /chat/completions 请求体（核心字段不可覆盖） */
+  extra_body?: string
 }
 
 /** 平台免费额度在界面上的单一入口名（与后端 `chat.rs::PLATFORM_ENTRY_NAME` 是同一个值，改动需两端同步） */

@@ -823,6 +823,8 @@ pub fn default_chat_models() -> Vec<ChatModelConfig> {
         is_default: true,
         has_api_key: false,
         supports_vision: false,
+        thinking_mode: String::new(),
+        extra_body: String::new(),
     }]
 }
 
@@ -1241,6 +1243,8 @@ mod tests {
                 is_default: true,
                 has_api_key: false,
                 supports_vision: false,
+                thinking_mode: String::new(),
+                extra_body: String::new(),
                 provider_name: "Disk".to_string(),
             }],
             chat_window_mode: true,

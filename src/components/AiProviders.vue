@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { inject, onMounted, ref } from 'vue'
-import { ChevronDown, Copy, ExternalLink, Eye, EyeOff, FlaskConical, ListPlus, Pencil, Plus, Trash2, X } from '@lucide/vue'
+import { Brain, ChevronDown, Copy, ExternalLink, Eye, EyeOff, FlaskConical, ListPlus, Pencil, Plus, Trash2, X } from '@lucide/vue'
 import { isPlatformModel, isTauri, tauriApi, type ChatModelConfig, type ProviderPreset } from '../api/tauri'
 import { useStore } from '../stores/workbench'
+import AppSelect from './AppSelect.vue'
 
 const showToast = inject<(msg: string) => void>('showToast', () => {})
 const store = useStore()
@@ -32,6 +33,52 @@ interface ProviderEdit {
 const providers = ref<ProviderEdit[]>([])
 const loading = ref(false)
 const saving = ref(false)
+
+// ---- 模型高级设置（思考模式 / 附加请求体 JSON）----
+const thinkingOptions = [
+  { value: '', label: '默认（不传）', group: '' },
+  { value: 'off', label: '关闭', group: '' },
+  { value: 'low', label: '低', group: '' },
+  { value: 'medium', label: '中', group: '' },
+  { value: 'high', label: '高', group: '' },
+]
+const advOpen = ref(false)
+const advModel = ref<ChatModelConfig | null>(null)
+const advThinking = ref('')
+const advExtra = ref('')
+
+function thinkingTitle(m: ChatModelConfig): string {
+  const map: Record<string, string> = { '': '默认', off: '关闭', low: '低', medium: '中', high: '高' }
+  const t = (m.thinking_mode ?? '').trim()
+  return `模型设置（思考模式：${map[t] ?? t}${m.extra_body ? ' · 附加请求体已设置' : ''}）`
+}
+function openModelAdv(m: ChatModelConfig) {
+  advModel.value = m
+  advThinking.value = (m.thinking_mode ?? '').trim()
+  advExtra.value = (m.extra_body ?? '').trim()
+  advOpen.value = true
+}
+function saveAdvModel() {
+  const m = advModel.value
+  if (!m) return
+  const raw = advExtra.value.trim()
+  if (raw) {
+    try {
+      const v = JSON.parse(raw)
+      if (typeof v !== 'object' || v === null || Array.isArray(v)) {
+        showToast('附加请求体必须是 JSON 对象（例如 {"enable_thinking": true}）')
+        return
+      }
+    } catch {
+      showToast('附加请求体不是合法 JSON')
+      return
+    }
+  }
+  m.thinking_mode = advThinking.value
+  m.extra_body = raw
+  advOpen.value = false
+  showToast('已写入模型配置，点击「保存配置」后生效')
+}
 
 // ---- 平台条目（prop 回传）----
 // 平台额度的开关与逻辑在设置页 AiPanel.vue 的「额度」子项里；这里只经 prop 拿到当前平台
@@ -614,6 +661,15 @@ function openGuide(url: string) {
                 >
                   <Eye :size="11" />
                 </button>
+                <button
+                  class="model-tag-btn"
+                  :class="{ on: !!(m.thinking_mode || m.extra_body) }"
+                  :title="thinkingTitle(m)"
+                  aria-label="模型设置（思考模式 / 附加请求体）"
+                  @click="openModelAdv(m)"
+                >
+                  <Brain :size="11" />
+                </button>
                 <button class="model-tag-btn" title="复制模型名称" @click="copyModelName(m)">
                   <Copy :size="11" />
                 </button>
@@ -635,6 +691,52 @@ function openGuide(url: string) {
         </button>
       </div>
     </template>
+
+    <!-- 模型高级设置弹层：思考模式 + 附加请求体 JSON（仅自备模型生效） -->
+    <Teleport to="body">
+      <div v-if="advOpen" class="modal-mask" data-floating-surface @click.self="advOpen = false">
+        <div class="modal-card ai-model-dialog" role="dialog" aria-modal="true" aria-label="模型设置">
+          <div class="ai-model-head">
+            <span class="ai-model-title">模型设置 · {{ advModel?.name }}</span>
+            <button class="ai-model-x" type="button" aria-label="关闭" @click="advOpen = false">
+              <X :size="14" />
+            </button>
+          </div>
+          <div class="ai-model-body">
+            <div class="ai-model-field">
+              <span class="ai-model-label">思考模式</span>
+              <AppSelect
+                class="ai-model-select"
+                :model-value="advThinking"
+                :options="thinkingOptions"
+                aria-label="思考模式"
+                @update:model-value="(v: string) => (advThinking = v)"
+              />
+              <span class="ai-model-hint">
+                默认 = 不传推理参数（保持模型自身默认）；关闭 = reasoning_effort: "none"；低 / 中 / 高 = reasoning_effort 强度。
+              </span>
+            </div>
+            <div class="ai-model-field">
+              <span class="ai-model-label">附加请求体 JSON（高级）</span>
+              <textarea
+                v-model="advExtra"
+                class="ai-model-textarea"
+                rows="5"
+                spellcheck="false"
+                placeholder='例如 {"enable_thinking": true} 或 {"thinking": {"type": "enabled"}}'
+              ></textarea>
+              <span class="ai-model-hint">
+                仅自备模型生效；必须是 JSON 对象，会合并进 /chat/completions 请求体（model / messages / stream / stream_options 不可覆盖），留空 = 不发送。
+              </span>
+            </div>
+          </div>
+          <div class="ai-model-foot">
+            <button class="ghost-btn" type="button" @click="advOpen = false">取消</button>
+            <button class="ghost-btn ai-model-save" type="button" @click="saveAdvModel">确定</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -969,6 +1071,110 @@ function openGuide(url: string) {
 }
 .model-tag-btn.eye.on:hover {
   background: var(--brand-50);
+}
+/* 模型高级设置（思考模式 / 附加请求体）按钮：已设置时高亮 */
+.model-tag-btn.on {
+  color: var(--brand-500);
+}
+.model-tag-btn.on:hover {
+  background: var(--brand-50);
+}
+
+/* ---- 模型高级设置弹层（思考模式 / 附加请求体 JSON） ---- */
+.ai-model-dialog {
+  width: 520px;
+  max-width: calc(100vw - 48px);
+  padding: 18px 20px;
+}
+.ai-model-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.ai-model-title {
+  font-size: 0.875rem;
+  font-weight: 650;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-model-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.ai-model-x:hover {
+  background: var(--bg-card-soft);
+  color: var(--text-1);
+}
+.ai-model-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.ai-model-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ai-model-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.ai-model-field :deep(.ai-model-select) {
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 0.78rem;
+}
+.ai-model-textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 96px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--input-bg);
+  color: var(--text-1);
+  font-size: 0.75rem;
+  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  line-height: 1.5;
+  outline: none;
+}
+.ai-model-textarea:focus {
+  border-color: var(--brand-500);
+  box-shadow: 0 0 0 3px var(--brand-glow);
+}
+.ai-model-hint {
+  font-size: 0.6875rem;
+  line-height: 1.5;
+  color: var(--text-4);
+}
+.ai-model-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+.ai-model-save {
+  background: var(--brand-500);
+  color: var(--text-on-accent);
+  border-color: var(--brand-500);
+}
+.ai-model-save:hover {
+  background: var(--brand-500);
+  color: var(--text-on-accent);
 }
 
 /* ---- 底部操作 ---- */

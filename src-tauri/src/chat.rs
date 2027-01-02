@@ -381,6 +381,31 @@ where
 /// 不需要思维链增量时 `on_reasoning` 传 `None::<NoCallback>`（泛型需要具体类型）
 pub type NoCallback = fn(String) -> Result<(), String>;
 
+/// 模型级请求体扩展：思考模式 + 附加请求体 JSON（高级项）。
+/// 思考模式：'' → 不传（保持模型默认）；'off' → reasoning_effort:"none"；
+/// 'low' / 'medium' / 'high' → 对应强度。附加请求体必须是 JSON 对象，逐键合并进 payload；
+/// 核心字段 model / messages / stream / stream_options 不可被覆盖；非法 JSON 忽略（不阻断请求）。
+pub(crate) fn apply_model_request_extras(payload: &mut Value, thinking_mode: &str, extra_body: &str) {
+    match thinking_mode.trim() {
+        "off" => payload["reasoning_effort"] = Value::String("none".into()),
+        "low" | "medium" | "high" => {
+            payload["reasoning_effort"] = Value::String(thinking_mode.trim().to_string())
+        }
+        _ => {}
+    }
+    let raw = extra_body.trim();
+    if !raw.is_empty() {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
+            for (k, v) in map {
+                if matches!(k.as_str(), "model" | "messages" | "stream" | "stream_options") {
+                    continue;
+                }
+                payload[k] = v;
+            }
+        }
+    }
+}
+
 /// 带中断旗标的完整版：`cancel` 为 Some 时流式读取可被外部随时掐断；
 /// `on_reasoning` 为 Some 时实时接收思维链增量（None = 丢弃，普通对话 / 压缩摘要用不着）。
 pub async fn stream_chat_ex_with_cancel<F, R>(
@@ -448,6 +473,8 @@ where
             // 让 OpenAI 兼容后端在最后一个 chunk 返回 usage（输入/输出/缓存/推理 token）
             "stream_options": { "include_usage": true },
         });
+        // 模型级请求体扩展：思考模式（reasoning_effort）+ 附加请求体 JSON（高级项）
+        apply_model_request_extras(&mut payload, &model.thinking_mode, &model.extra_body);
         // 工具清单：仅 agent 循环传（普通对话 / 笔记整理不带，省 token 也避免模型乱调）
         if let Some(tools) = tools.filter(|t| !t.is_empty()) {
             payload["tools"] = Value::Array(tools.to_vec());
@@ -1162,5 +1189,37 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!(v[0]["role"], "user");
         assert_eq!(v[1]["content"], "你好！");
+    }
+
+    #[test]
+    fn model_request_extras_thinking_and_extra_body() {
+        let mut p = serde_json::json!({
+            "model": "m",
+            "messages": [],
+            "stream": true,
+            "stream_options": {"include_usage": true}
+        });
+        // 默认（空串）：不传 reasoning_effort
+        apply_model_request_extras(&mut p, "", "");
+        assert!(p.get("reasoning_effort").is_none());
+        // 关闭 / 强度
+        apply_model_request_extras(&mut p, "off", "");
+        assert_eq!(p["reasoning_effort"], "none");
+        apply_model_request_extras(&mut p, "high", "");
+        assert_eq!(p["reasoning_effort"], "high");
+        // 附加请求体：对象合并；核心字段不可覆盖
+        apply_model_request_extras(&mut p, "low", r#"{"enable_thinking":true,"model":"evil","stream":false}"#);
+        assert_eq!(p["enable_thinking"], true);
+        assert_eq!(p["model"], "m");
+        assert_eq!(p["stream"], true);
+        assert_eq!(p["reasoning_effort"], "low");
+        // extra_body 同键可覆盖思考模式（高级项优先）
+        apply_model_request_extras(&mut p, "high", r#"{"reasoning_effort":"minimal"}"#);
+        assert_eq!(p["reasoning_effort"], "minimal");
+        // 非法 JSON / 非对象：忽略，不 panic、不改变已有键
+        apply_model_request_extras(&mut p, "", "not json");
+        apply_model_request_extras(&mut p, "", "[1,2]");
+        assert_eq!(p["model"], "m");
+        assert!(p.get("0").is_none());
     }
 }

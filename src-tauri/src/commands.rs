@@ -5879,6 +5879,8 @@ fn platform_model_entry(name: &str, base_url: &str) -> ChatModelConfig {
         is_default: false,
         has_api_key: false,
         supports_vision: false,
+        thinking_mode: String::new(),
+        extra_body: String::new(),
         provider_name: crate::chat::PLATFORM_ENTRY_NAME.to_string(),
     }
 }
@@ -8045,6 +8047,8 @@ mod tests {
             is_default,
             has_api_key: true,
             supports_vision: false,
+            thinking_mode: String::new(),
+            extra_body: String::new(),
             provider_name: "自备供应商".to_string(),
         }
     }
@@ -8059,6 +8063,8 @@ mod tests {
             is_default: false,
             has_api_key: true,
             supports_vision: false,
+            thinking_mode: String::new(),
+            extra_body: String::new(),
             provider_name: crate::chat::PLATFORM_ENTRY_NAME.to_string(),
         }
     }

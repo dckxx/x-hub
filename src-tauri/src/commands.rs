@@ -6098,7 +6098,17 @@ pub async fn fetch_chat_provider_models(
     key_id: Option<String>,
 ) -> Result<Vec<String>, String> {
     let stored = if api_key.trim().is_empty() {
-        key_id.as_deref().and_then(crate::chat::get_api_key)
+        // 1) 显式 key_id 的钥匙串 Key；2) 回退：按 base_url 匹配已保存的模型条目
+        //    （修改旧供应商时前端可能没传 key_id，或该 id 下没有 Key）。
+        let from_id = key_id.as_deref().and_then(crate::chat::get_api_key);
+        from_id.or_else(|| {
+            let cfg = crate::config::load();
+            let want = base_url.trim().trim_end_matches('/').to_string();
+            cfg.chat_models
+                .iter()
+                .filter(|m| m.base_url.trim().trim_end_matches('/') == want)
+                .find_map(|m| crate::chat::get_api_key(&m.id))
+        })
     } else {
         None
     };

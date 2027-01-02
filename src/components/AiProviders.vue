@@ -315,7 +315,8 @@ async function testProvider(p: ProviderEdit) {
   p.busy = true
   p.msg = ''
   try {
-    const keyId = p.hasApiKey && !p.apiKey.trim() && p.models.length > 0 ? p.models[0].id : undefined
+    // 修改已有供应商时：优先用已保存 Key 的模型 id（不依赖 p.hasApiKey——旧条目可能没回填该标记）
+    const keyId = p.apiKey.trim() ? undefined : (p.models.find((m) => m.has_api_key)?.id ?? p.models[0]?.id)
     await tauriApi.fetchChatProviderModels(baseUrl, p.apiKey.trim(), keyId)
     p.msg = '连通正常'
   } catch (e) {
@@ -336,7 +337,7 @@ async function fetchModels(p: ProviderEdit) {
   p.busy = true
   p.msg = ''
   try {
-    const keyId = p.hasApiKey && !p.apiKey.trim() && p.models.length > 0 ? p.models[0].id : undefined
+    const keyId = p.apiKey.trim() ? undefined : (p.models.find((m) => m.has_api_key)?.id ?? p.models[0]?.id)
     const ids = await tauriApi.fetchChatProviderModels(baseUrl, p.apiKey.trim(), keyId)
     p.fetched = ids
     p.selected = new Set()

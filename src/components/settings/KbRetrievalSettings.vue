@@ -169,92 +169,6 @@ onBeforeUnmount(() => {
 })
 
 // ---- Embedding 操作 ----
-async function testEmbedding() {
-  if (eBusy.value) return
-  const base = eBase.value.trim()
-  const model = eModel.value.trim()
-  if (!base || !model) {
-    eTestState.value = 'error'
-    eTestMsg.value = '请先填写 Base URL 与模型名'
-    return
-  }
-  eBusy.value = true
-  eTestState.value = 'idle'
-  eTestMsg.value = ''
-  try {
-    const res = await tauriApi.embeddingTest({
-      providerName: eProvider.value,
-      baseUrl: base,
-      model,
-      apiKey: eApiKey.value,
-    })
-    if (res.ok && res.dim) {
-      eDim.value = res.dim
-      eTestState.value = 'ok'
-      eTestMsg.value = `可用 · 维度 ${res.dim}`
-    } else {
-      eTestState.value = 'error'
-      eTestMsg.value = res.error || '测试失败'
-    }
-  } catch (e) {
-    eTestState.value = 'error'
-    eTestMsg.value = String(e)
-  } finally {
-    eBusy.value = false
-  }
-}
-
-function saveEmbedding() {
-  if (eBusy.value) return
-  if (!eBase.value.trim() || !eModel.value.trim()) {
-    askConfirm({
-      title: '清空 Embedding 模型',
-      message: '清空 Embedding 模型配置并停用语义检索？',
-      hint: '已入库资料的关键词检索不受影响；已存的向量会保留为待重新向量化状态。',
-      confirmText: '清空并停用',
-      tone: 'danger',
-      action: doSaveEmbedding,
-    })
-    return
-  }
-  void doSaveEmbedding()
-}
-
-async function doSaveEmbedding() {
-  if (eBusy.value) return
-  eBusy.value = true
-  try {
-    const view = await tauriApi.embeddingSettingsSave({
-      providerName: eProvider.value.trim(),
-      baseUrl: eBase.value.trim(),
-      model: eModel.value.trim(),
-      apiKey: eApiKey.value.trim(),
-      dim: eDim.value,
-    })
-    applyEmbeddingView(view)
-    eTestState.value = eDim.value ? 'ok' : 'idle'
-    eTestMsg.value = ''
-    await loadStatuses()
-    showToast(!view.configured ? 'Embedding 已清空，知识库回到关键词检索' : !view.ready ? '已保存；还需测试连通获取维度才能启用混合检索' : 'Embedding 配置已保存')
-  } catch (e) {
-    showToast(`保存失败：${String(e)}`)
-  } finally {
-    eBusy.value = false
-  }
-}
-
-function clearEmbedding() {
-  if (eBusy.value) return
-  askConfirm({
-    title: '清空 Embedding 配置',
-    message: '清空 Embedding 配置与 API Key，并停用语义检索？',
-    hint: '已入库资料仍可用关键词检索；旧向量会保留但不再用于检索，按旧模型重新配置后可复用。',
-    confirmText: '清空并停用',
-    tone: 'danger',
-    action: doClearEmbedding,
-  })
-}
-
 async function doClearEmbedding() {
   if (eBusy.value) return
   eBusy.value = true
@@ -292,7 +206,8 @@ const rerankModelOptions = computed(() => [
     })),
 ])
 
-/** 选择向量模型（供应商模型条目）：复用其 base_url 与 API Key；切换后需测试连通取维度 */
+/** 选择向量模型（供应商模型条目）：复用其 base_url 与 API Key；选择即保存，
+ *  未拿到向量维度时自动测试连通并写入维度（不再有单独的测试 / 保存 / 清空按钮）。 */
 async function selectEmbeddingModel(modelId: string) {
   if (eBusy.value) return
   if (!modelId) {
@@ -301,12 +216,42 @@ async function selectEmbeddingModel(modelId: string) {
   }
   eBusy.value = true
   try {
-    const view = await tauriApi.kbSetEmbeddingModel(modelId)
+    let view = await tauriApi.kbSetEmbeddingModel(modelId)
     applyEmbeddingView(view)
     eTestState.value = 'idle'
-    eTestMsg.value = view.ready ? '' : '已选择向量模型；请点「测试连通」获取向量维度'
+    eTestMsg.value = ''
+    if (view.configured && !view.ready) {
+      // 自动测试连通拿向量维度，成功则立即保存维度（混合检索启用）
+      const res = await tauriApi.embeddingTest({
+        providerName: view.providerName,
+        baseUrl: view.baseUrl,
+        model: view.model,
+        apiKey: '',
+      })
+      if (res.ok && res.dim) {
+        eDim.value = res.dim
+        view = await tauriApi.embeddingSettingsSave({
+          providerName: view.providerName,
+          baseUrl: view.baseUrl,
+          model: view.model,
+          apiKey: '',
+          dim: res.dim,
+        })
+        applyEmbeddingView(view)
+        eTestState.value = 'ok'
+        eTestMsg.value = `可用 · 维度 ${res.dim}`
+        showToast('向量模型已保存，混合检索已启用')
+      } else {
+        eTestState.value = 'error'
+        eTestMsg.value = res.error || '测试失败'
+        showToast(`向量模型已保存，但自动测试失败：${eTestMsg.value}`)
+      }
+    } else {
+      eTestState.value = 'ok'
+      eTestMsg.value = view.ready && view.dim ? `可用 · 维度 ${view.dim}` : ''
+      showToast('向量模型已保存')
+    }
     await loadStatuses()
-    showToast(view.ready ? '向量模型已保存' : '已选择向量模型；请测试连通获取向量维度')
   } catch (e) {
     showToast(`选择向量模型失败：${String(e)}`)
   } finally {
@@ -336,6 +281,43 @@ async function selectRerankModel(modelId: string) {
   }
 }
 
+/** 重新测试当前向量模型：成功则写入向量维度并启用混合检索 */
+async function retestEmbedding() {
+  if (eBusy.value) return
+  const base = eBase.value.trim()
+  const model = eModel.value.trim()
+  if (!base || !model) return
+  eBusy.value = true
+  eTestState.value = 'idle'
+  eTestMsg.value = ''
+  try {
+    const res = await tauriApi.embeddingTest({ providerName: eProvider.value, baseUrl: base, model, apiKey: '' })
+    if (res.ok && res.dim) {
+      eDim.value = res.dim
+      const saved = await tauriApi.embeddingSettingsSave({
+        providerName: eProvider.value,
+        baseUrl: base,
+        model,
+        apiKey: '',
+        dim: res.dim,
+      })
+      applyEmbeddingView(saved)
+      eTestState.value = 'ok'
+      eTestMsg.value = `可用 · 维度 ${res.dim}`
+      showToast('向量模型测试通过，混合检索已启用')
+    } else {
+      eTestState.value = 'error'
+      eTestMsg.value = res.error || '测试失败'
+    }
+    await loadStatuses()
+  } catch (e) {
+    eTestState.value = 'error'
+    eTestMsg.value = String(e)
+  } finally {
+    eBusy.value = false
+  }
+}
+
 async function revectorize() {
   if (busyAction.value) return
   busyAction.value = 'vectors'
@@ -351,72 +333,6 @@ async function revectorize() {
 }
 
 // ---- Rerank 操作 ----
-async function testRerank() {
-  if (rBusy.value) return
-  const base = rBase.value.trim()
-  const model = rModel.value.trim()
-  if (!base || !model) {
-    rTestState.value = 'error'
-    rTestMsg.value = '请先填写 Base URL 与模型名'
-    return
-  }
-  rBusy.value = true
-  rTestState.value = 'idle'
-  rTestMsg.value = ''
-  try {
-    const res = await tauriApi.rerankTest({
-      providerName: rProvider.value,
-      baseUrl: base,
-      model,
-      apiKey: rApiKey.value,
-    })
-    if (res.ok) {
-      rTestState.value = 'ok'
-      rTestMsg.value = `可用 · 返回 ${res.count ?? 0} 条`
-    } else {
-      rTestState.value = 'error'
-      rTestMsg.value = res.error || '测试失败'
-    }
-  } catch (e) {
-    rTestState.value = 'error'
-    rTestMsg.value = String(e)
-  } finally {
-    rBusy.value = false
-  }
-}
-
-async function saveRerank() {
-  if (rBusy.value) return
-  rBusy.value = true
-  try {
-    const view = await tauriApi.rerankSettingsSave({
-      providerName: rProvider.value.trim(),
-      baseUrl: rBase.value.trim(),
-      model: rModel.value.trim(),
-      apiKey: rApiKey.value.trim(),
-    })
-    applyRerankView(view)
-    await loadStatuses()
-    showToast(view.configured ? 'Rerank 配置已保存；未测试连通也可保存，失败会自动回退' : 'Rerank 已清空，检索只按融合排序')
-  } catch (e) {
-    showToast(`保存失败：${String(e)}`)
-  } finally {
-    rBusy.value = false
-  }
-}
-
-function clearRerank() {
-  if (rBusy.value) return
-  askConfirm({
-    title: '清空 Rerank 配置',
-    message: '清空 Rerank 配置与 API Key？',
-    hint: '检索只按关键词 / 向量融合排序，不影响关键词检索。',
-    confirmText: '清空 Rerank',
-    tone: 'danger',
-    action: doClearRerank,
-  })
-}
-
 async function doClearRerank() {
   if (rBusy.value) return
   rBusy.value = true
@@ -510,8 +426,9 @@ const contextModelOptions = computed(() => {
 type HintKind = 'warn-unconfigured' | 'warn-untested' | 'warn-error' | 'warn-stale' | 'warn-missing' | 'ok'
 const embeddingHintKind = computed<HintKind>(() => {
   if (!embeddingView.value?.configured) return 'warn-unconfigured'
-  if (!embeddingView.value?.ready) return 'warn-untested'
+  // 自动测试失败要优先显示具体错误（否则会被「未拿到维度」盖住，看不到原因）
   if (eTestState.value === 'error') return 'warn-error'
+  if (!embeddingView.value?.ready) return 'warn-untested'
   const vs = vectorStatus.value
   if (vs?.lastError) return 'warn-error'
   if ((vs?.staleDocs ?? 0) > 0) return 'warn-stale'
@@ -570,28 +487,22 @@ function formatCount(n: number): string {
         @update:model-value="selectEmbeddingModel"
       />
     </div>
-    <div class="kbr-actions">
-      <button type="button" class="kbr-btn" :disabled="eBusy" @click="testEmbedding">测试连通</button>
-      <button type="button" class="kbr-btn primary" :disabled="eBusy" @click="saveEmbedding">保存</button>
-      <button type="button" class="kbr-btn ghost" :disabled="eBusy" @click="clearEmbedding">清空 / 停用</button>
-      <span v-if="eTestMsg" class="kbr-test" :class="eTestState">{{ eTestMsg }}</span>
-    </div>
-
     <!-- 常驻提示（不折叠、不隐藏；随状态变化） -->
     <div class="kbr-hint" :class="embeddingHintKind" role="status">
       <div class="kbr-hint-label">Embedding 准确率提示</div>
       <template v-if="embeddingHintKind === 'warn-unconfigured'">
         <strong>未配置 Embedding 模型：知识库将只使用关键词检索。</strong>
         换一种说法提问（同义词、口语化、跨语言）时可能找不到相关资料，<strong>回答的准确率会下降</strong>。
-        配置并保存后改用「关键词 + 语义」混合检索；已入库的资料需要重新向量化。
+        选择向量模型后改用「关键词 + 语义」混合检索；已入库的资料需要重新向量化。
       </template>
       <template v-else-if="embeddingHintKind === 'warn-untested'">
-        <strong>已填写配置但还没有测试出向量维度：当前只按关键词检索，回答的准确率会下降。</strong>
-        请点「测试连通」，成功后再保存，才能启用混合检索。
+        <strong>已选择向量模型但自动测试没有拿到向量维度：当前只按关键词检索，回答的准确率会下降。</strong>
+        请重新选择该模型重试（或到供应商设置里确认该供应商可用）。
+        <button type="button" class="kbr-inline-btn" :disabled="eBusy" @click="retestEmbedding">测试并启用</button>
       </template>
       <template v-else-if="embeddingHintKind === 'warn-error'">
         <strong>Embedding 服务不可用（{{ vectorLastError }}）：已回退到关键词检索，回答的准确率会下降。</strong>
-        <button type="button" class="kbr-inline-btn" :disabled="eBusy" @click="testEmbedding">重试</button>
+        <button type="button" class="kbr-inline-btn" :disabled="eBusy" @click="retestEmbedding">重新测试</button>
         <button type="button" class="kbr-inline-btn" :disabled="busyAction !== ''" @click="revectorize">重新向量化</button>
       </template>
       <template v-else-if="embeddingHintKind === 'warn-stale'">
@@ -632,12 +543,6 @@ function formatCount(n: number): string {
         aria-label="重排模型"
         @update:model-value="selectRerankModel"
       />
-    </div>
-    <div class="kbr-actions">
-      <button type="button" class="kbr-btn" :disabled="rBusy" @click="testRerank">测试连通</button>
-      <button type="button" class="kbr-btn primary" :disabled="rBusy" @click="saveRerank">保存</button>
-      <button type="button" class="kbr-btn ghost" :disabled="rBusy" @click="clearRerank">清空</button>
-      <span v-if="rTestMsg" class="kbr-test" :class="rTestState">{{ rTestMsg }}</span>
     </div>
     <div class="kbr-hint small" :class="rerankView?.configured ? 'ok' : 'neutral'">
       <template v-if="rerankView?.configured">

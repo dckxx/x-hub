@@ -5954,6 +5954,7 @@ fn platform_model_entry(name: &str, base_url: &str) -> ChatModelConfig {
         supports_vision: false,
         thinking_mode: String::new(),
         extra_body: String::new(),
+        context_window_tokens: 0,
         provider_name: crate::chat::PLATFORM_ENTRY_NAME.to_string(),
     }
 }
@@ -6504,6 +6505,16 @@ async fn prepare_turn_env(workspace: &Workspace, turn_id: &str) -> crate::agent:
     crate::agent::turn::TurnEnv { workspace_root: Some(root), snapshot_dir: Some(snap), ..Default::default() }
 }
 
+/// 自动压缩阈值（字符）：模型填了上下文窗口（tokens）时按窗口换算——0.75 × 窗口 × 2 字符/token
+/// （保守折算：中文约 1 字 ≈ 1 token、英文约 4 字符/token，取 2；留 25% 余量给输出与工具结果）。
+/// 未填窗口（0）时回退全局配置的字符阈值。
+fn effective_compact_threshold_chars(configured_chars: u32, window_tokens: u32) -> u32 {
+    if window_tokens == 0 {
+        return configured_chars;
+    }
+    ((window_tokens as u64).saturating_mul(2).saturating_mul(3) / 4).min(u32::MAX as u64) as u32
+}
+
 /// 组装 agent 上下文并按需执行长会话自动压缩（compact.rs，2026-12-30）。
 /// 体积 = system prompt + 已有摘要 + 窗口内全部消息的字符数；超阈值时把「最近 keep 轮之外」的
 /// 完整 turn 摘要化：模型摘要失败退化为纯文本要点；用户取消按中断口径发 Error 事件并返回
@@ -6547,9 +6558,14 @@ async fn build_agent_history(
         + system_prompt.chars().count()
         + session.compacted_summary.chars().count()
         + ws_memory.map_or(0, |s| s.chars().count());
+    // 压缩阈值跟随模型上下文窗口（模型设置里填了窗口时自动换算；没填用全局字符阈值）
+    let compact_threshold = effective_compact_threshold_chars(
+        cfg.agent_compact_threshold_chars,
+        model.context_window_tokens,
+    );
     let keep = compact::keep_turns(cfg.agent_compact_keep_turns);
     let compressible = groups.len().saturating_sub(keep);
-    if !compact::should_compact(chars, cfg.agent_compact_threshold_chars, compressible) {
+    if !compact::should_compact(chars, compact_threshold, compressible) {
         return Ok(Some(context::build_context_with_memories(flat, 0, &session.compacted_summary, ws_memory)));
     }
     let Some((to_summarize, kept)) = compact::split_turns(&groups, keep) else {
@@ -6557,7 +6573,7 @@ async fn build_agent_history(
     };
     log::info!(
         "[agent:{turn_id}] 上下文 {chars} 字符超阈值 {}，压缩最近 {keep} 轮之外的 {compressible} 轮",
-        cfg.agent_compact_threshold_chars
+        compact_threshold
     );
     // `get_session` 读出的 compacted_summary 已是记忆笔记的当前内容（用户可能编辑过）：以它为准滚动合并
     let previous = session.compacted_summary.as_str();
@@ -6629,7 +6645,7 @@ async fn build_agent_history(
     });
     let history = context::build_context_with_memories(kept, 0, &summary, ws_memory);
     let after = compact::estimate_chars(&history);
-    if after > cfg.agent_compact_threshold_chars as usize {
+    if after > compact_threshold as usize {
         // 保留的最近几轮本身就超阈值（比如一 turn 内塞了多个 50k 工具结果）：不再压——keep 轮是
         // 下限，本回合膨胀由 cap_for_model + 10 轮上限兜底，下次发消息再评估
         log::warn!("[agent:{turn_id}] 压缩后仍有 {after} 字符（保留的最近 {keep} 轮体积大），交给上限兜底");
@@ -8154,6 +8170,7 @@ mod tests {
             supports_vision: false,
             thinking_mode: String::new(),
             extra_body: String::new(),
+            context_window_tokens: 0,
             provider_name: "自备供应商".to_string(),
         }
     }
@@ -8170,6 +8187,7 @@ mod tests {
             supports_vision: false,
             thinking_mode: String::new(),
             extra_body: String::new(),
+            context_window_tokens: 0,
             provider_name: crate::chat::PLATFORM_ENTRY_NAME.to_string(),
         }
     }
@@ -8471,5 +8489,17 @@ mod tests {
         for ext in ["exe", "bat", "cmd", "ps1", "lnk", "msi", "docm", "xlsm"] {
             assert!(!WORKSPACE_VIEWABLE_EXTS.contains(&ext), "危险类型不应在白名单：{ext}");
         }
+    }
+
+    #[test]
+    fn effective_compact_threshold_follows_model_window() {
+        // 未填窗口（0）：用全局字符阈值
+        assert_eq!(effective_compact_threshold_chars(80_000, 0), 80_000);
+        // 128k 窗口：0.75 × 128000 × 2 = 192000 字符
+        assert_eq!(effective_compact_threshold_chars(80_000, 128_000), 192_000);
+        // 32k 窗口：48000 字符（比全局 80k 更早压缩）
+        assert_eq!(effective_compact_threshold_chars(80_000, 32_000), 48_000);
+        // 0 阈值 = 关闭（未填窗口时保持 0）
+        assert_eq!(effective_compact_threshold_chars(0, 0), 0);
     }
 }

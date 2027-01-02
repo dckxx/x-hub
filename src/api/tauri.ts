@@ -1643,6 +1643,8 @@ export interface ChatModelConfig {
   thinking_mode?: string
   /** 附加请求体 JSON（高级项）：对象字符串，合并进 /chat/completions 请求体（核心字段不可覆盖） */
   extra_body?: string
+  /** 模型上下文窗口（tokens）：0 = 未填（用全局压缩阈值）；>0 时按窗口自动换算压缩阈值 */
+  context_window_tokens?: number
 }
 
 /** 平台免费额度在界面上的单一入口名（与后端 `chat.rs::PLATFORM_ENTRY_NAME` 是同一个值，改动需两端同步） */

@@ -766,4 +766,7 @@ pub struct ChatModelConfig {
     /// 附加请求体 JSON（高级项）：对象字符串，合并进 /chat/completions 请求体（核心字段不可覆盖）
     #[serde(default)]
     pub extra_body: String,
+    /// 模型上下文窗口（tokens）：0 = 未填（压缩阈值用全局字符阈值）；>0 时按窗口自动换算压缩阈值
+    #[serde(default)]
+    pub context_window_tokens: u32,
 }

@@ -307,7 +307,7 @@ onBeforeUnmount(() => {
     <div class="setting-row">
       <div class="setting-info">
         <span class="setting-name">长对话自动压缩</span>
-        <span class="setting-desc">发消息前估算上下文体积，超过阈值就把更早的对话交给当前模型摘要化（最近几轮原样保留），对话流顶部以分隔卡片标出。上下文窗口小的模型请调低阈值；阈值填 0 = 关闭</span>
+        <span class="setting-desc">发消息前估算上下文体积，超过阈值就把更早的对话交给当前模型摘要化（最近几轮原样保留），对话流顶部以分隔卡片标出。模型设置里填写了「上下文窗口（tokens）」的模型，按 窗口 × 0.75 × 2 字符/token 自动换算阈值；此处的字符阈值只用于未填窗口的模型（填 0 = 关闭）</span>
       </div>
       <div class="ap-compact-inputs">
         <div class="num-edit with-unit">

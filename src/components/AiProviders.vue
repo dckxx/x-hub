@@ -46,16 +46,18 @@ const advOpen = ref(false)
 const advModel = ref<ChatModelConfig | null>(null)
 const advThinking = ref('')
 const advExtra = ref('')
+const advContextWindow = ref('')
 
 function thinkingTitle(m: ChatModelConfig): string {
   const map: Record<string, string> = { '': '默认', off: '关闭', low: '低', medium: '中', high: '高' }
   const t = (m.thinking_mode ?? '').trim()
-  return `模型设置（思考模式：${map[t] ?? t}${m.extra_body ? ' · 附加请求体已设置' : ''}）`
+  return `模型设置（思考模式：${map[t] ?? t}${m.extra_body ? ' · 附加请求体已设置' : ''}${m.context_window_tokens ? ` · 窗口 ${m.context_window_tokens} tokens` : ''}）`
 }
 function openModelAdv(m: ChatModelConfig) {
   advModel.value = m
   advThinking.value = (m.thinking_mode ?? '').trim()
   advExtra.value = (m.extra_body ?? '').trim()
+  advContextWindow.value = m.context_window_tokens ? String(m.context_window_tokens) : ''
   advOpen.value = true
 }
 function saveAdvModel() {
@@ -76,6 +78,7 @@ function saveAdvModel() {
   }
   m.thinking_mode = advThinking.value
   m.extra_body = raw
+  m.context_window_tokens = Math.max(0, Math.floor(Number(advContextWindow.value) || 0))
   advOpen.value = false
   showToast('已写入模型配置，点击「保存配置」后生效')
 }
@@ -717,6 +720,20 @@ function openGuide(url: string) {
               </span>
             </div>
             <div class="ai-model-field">
+              <span class="ai-model-label">上下文窗口（tokens）</span>
+              <input
+                v-model="advContextWindow"
+                class="ai-model-input"
+                type="number"
+                min="0"
+                step="1000"
+                placeholder="如 128000；留空 / 0 = 使用全局压缩阈值"
+              />
+              <span class="ai-model-hint">
+                按模型真实窗口填写（如 128k 模型填 128000）。填写后自动压缩阈值 = 窗口 × 0.75 × 2 字符/token（留 25% 给输出与工具结果）；不填则用设置里的全局字符阈值。
+              </span>
+            </div>
+            <div class="ai-model-field">
               <span class="ai-model-label">附加请求体 JSON（高级）</span>
               <textarea
                 v-model="advExtra"
@@ -1151,6 +1168,21 @@ function openGuide(url: string) {
   font-family: var(--font-mono, ui-monospace, Consolas, monospace);
   line-height: 1.5;
   outline: none;
+}
+.ai-model-input {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--input-bg);
+  color: var(--text-1);
+  font-size: 0.78rem;
+  font-family: inherit;
+  outline: none;
+}
+.ai-model-input:focus {
+  border-color: var(--brand-500);
+  box-shadow: 0 0 0 3px var(--brand-glow);
 }
 .ai-model-textarea:focus {
   border-color: var(--brand-500);

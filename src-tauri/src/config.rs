@@ -825,6 +825,7 @@ pub fn default_chat_models() -> Vec<ChatModelConfig> {
         supports_vision: false,
         thinking_mode: String::new(),
         extra_body: String::new(),
+        context_window_tokens: 0,
     }]
 }
 
@@ -1245,6 +1246,7 @@ mod tests {
                 supports_vision: false,
                 thinking_mode: String::new(),
                 extra_body: String::new(),
+                context_window_tokens: 0,
                 provider_name: "Disk".to_string(),
             }],
             chat_window_mode: true,

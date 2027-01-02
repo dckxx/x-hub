@@ -6159,7 +6159,7 @@ pub async fn send_chat_message(
 
     // 3) 读取最近一段历史作为上下文窗口（长对话不再全量加载，
     //    避免历史越长发送越慢、内存按全量历史成倍膨胀）
-    let history = {
+    let mut history = {
         let conn = state.0.lock().map_err(|e| e.to_string())?;
         // 截断边界可能落在 agent 回合中间：头部孤儿 tool 消息会被上游 400，先剪掉
         //（这里的 chat 是 repo::chat；剪裁助手在 crate::chat）
@@ -6167,6 +6167,28 @@ pub async fn send_chat_message(
             chat::list_recent_messages(&conn, session_id, CHAT_CONTEXT_WINDOW).map_err(err_str)?,
         )
     };
+    // 思考过程语言约束：普通对话没有 Agent 的 system prompt，这里补一条 system 消息，
+    // 要求模型用简体中文思考（代码 / 专有名词 / 英文术语保持原样）。
+    // 注意这是「引导」——推理语言最终由模型决定，不保证所有模型都遵循。
+    history.insert(
+        0,
+        crate::models::ChatMessage {
+            id: 0,
+            session_id: 0,
+            turn_id: None,
+            role: "system".into(),
+            content: "请始终使用简体中文进行思考（推理过程）；代码、标识符、命令、专有名词与英文术语保持原样，回答跟随用户的语言。".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            tool_name: None,
+            tool_status: None,
+            hidden: false,
+            attachments: String::new(),
+            meta: None,
+            reasoning: None,
+            created_at: String::new(),
+        },
+    );
 
     // 4) 解析模型配置：平台额度走「一个入口 + 多模型负载切换」，自备供应商精确命中（见 pick_chat_model）
     let models = config::load().chat_models;

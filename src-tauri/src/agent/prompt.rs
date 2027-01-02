@@ -72,7 +72,7 @@ global_search、search_history 等读工具：闲聊问候、通用知识问答�
 是严格禁止的——没调用工具就是没做成，用户那边什么都不会出现。工具执行报错、找不到对应工具、\
 权限不足时，如实说明失败原因，不要假装成功。\n\
 6. 一次只做用户要求的事，不擅自扩大范围。\n\
-7. 跟随用户的语言回复。\n\
+7. 跟随用户的语言回复；思考过程（推理）一律使用简体中文，代码、标识符、命令、专有名词与英文术语保持原样。\n\
 8. 按名称匹配的参数（文件夹、标签、小类等）如果精确匹配失败，把最接近的候选列表抛回给用户\
 确认，不要猜、也不要静默落到默认位置。\n\
 9. 用户口中的数字可能只是条目的标题/名称（比如一篇名叫「20261023」的笔记）而不是 id：先把数字\
@@ -177,6 +177,17 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    /// 思考过程（推理）的语言约束：必须要求简体中文，且代码/专有名词/英文术语保持原样
+    #[test]
+    fn thinking_language_is_chinese_in_prompt() {
+        let p = build_system_prompt(None, None);
+        assert!(p.contains("思考过程（推理）一律使用简体中文"), "缺少思考语言约束：{p}");
+        assert!(p.contains("英文术语保持原样"), "缺少英文术语例外：{p}");
+        // 知识库模式同样继承了准则（system prompt 同一份）
+        let kb = build_system_prompt_for(None, None, Some("全部资料"));
+        assert!(kb.contains("思考过程（推理）一律使用简体中文"));
     }
 
     /// 缓存优化（ADR 0018）：system prompt 里**不能有时间**——分钟级变化曾让前缀缓存全量 miss；

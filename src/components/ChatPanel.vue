@@ -660,10 +660,27 @@ function onKbScopeSelect(v: string) {
   void setKbScope(scope)
 }
 
-/** 知识库页「用 AI 助手提问 / 问这份资料」入口：当前会话就绪后打开开关并设范围。 */
+/** 知识库页「用 AI 助手提问 / 问这份资料」入口：用专用知识库会话（kind='kb'），
+ *  不污染当前工作区会话的历史与上下文；当前会话已是同范围的知识库会话时复用之。 */
+function sameKbScope(a: KbScope | null, b: KbScope): boolean {
+  if (!a || a.kind !== b.kind) return false
+  if (a.kind === 'all') return true
+  return a.id === (b as { id?: number }).id
+}
 async function startKbAsk(scope: KbScope) {
   if (!isTauri()) return
-  if (!activeSessionId.value) await createSession()
+  const cur = activeSession.value
+  if (cur && cur.kind === 'kb' && sameKbScope(parseKbScope(cur.kb_scope ?? null), scope)) {
+    focusInput()
+    return
+  }
+  const s = await tauriApi.createChatSession({
+    modelName: selectedModel.value || undefined,
+    workspaceId: activeWorkspaceId.value ?? undefined,
+    kind: 'kb',
+  })
+  sessions.value.unshift(s)
+  await openSession(s.id)
   await setKbScope(scope)
   focusInput()
 }
@@ -2496,6 +2513,7 @@ defineExpose({
               role="menuitem"
               @click="onPickSession(s.id)"
             >
+              <BookOpen v-if="s.kb_scope" class="cp-menu-kb-mark" :size="11" :stroke-width="2" aria-label="知识库问答" />
               <span class="cp-menu-sess-title" :title="s.title">{{ s.title }}</span>
               <button class="cp-menu-del" title="删除对话" @click.stop="deleteSession(s.id)">
                 <X :size="12" />
@@ -2808,6 +2826,10 @@ defineExpose({
 }
 .cp-menu-sess.on {
   background: var(--brand-50);
+  color: var(--brand-500);
+}
+.cp-menu-kb-mark {
+  flex: none;
   color: var(--brand-500);
 }
 .cp-menu-sess-title {

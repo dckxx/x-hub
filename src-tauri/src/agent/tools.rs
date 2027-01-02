@@ -320,18 +320,26 @@ impl ToolRegistry {
     }
 
     /// 同 `schemas_for`，但按「会话是否有工作区」决定是否下发工作区工具（ADR 0018）；
-    /// 顺序 = 注册顺序（固定），新工具只追加在末尾。
-    /// 本函数是「知识库开启」的便捷形态；回合实际按知识库开关过滤走 `schemas_for_turn`
+    /// 顺序 = 注册顺序（固定），新工具只追加在末尾。普通对话（非知识库）用。
     pub fn schemas_for_in(&self, mode: PermissionMode, has_workspace: bool) -> Vec<Value> {
-        self.schemas_for_turn(mode, has_workspace, true)
+        self.schemas_for_turn(mode, has_workspace, false)
     }
 
     /// 回合实际下发的工具清单：按权限档 + 有无工作区 + 知识库开关三重过滤。
-    /// `kb_enabled=false` 时 `kb_search` 不在清单里（第一道闸）；`run_tool` 里的第二道闸兜底
+    /// `kb_enabled=false` 时 `kb_search` 不在清单里（第一道闸）；`run_tool` 里的第二道闸兜底。
+    /// `kb_enabled=true`（知识库问答模式）时只下发 `kb_search`：不暴露文件 / 笔记 / 待办等工具，
+    /// 避免模型去翻工作区或本机数据，答案只基于知识库资料。
     pub fn schemas_for_turn(&self, mode: PermissionMode, has_workspace: bool, kb_enabled: bool) -> Vec<Value> {
-        self.available_scoped(mode, kb_enabled)
-            .into_iter()
-            .filter(|t| has_workspace || !t.needs_workspace())
+        let tools: Vec<&dyn AgentTool> = if kb_enabled {
+            self.tools.iter().map(|t| t.as_ref()).filter(|t| t.name() == "kb_search").collect()
+        } else {
+            self.available_scoped(mode, false)
+                .into_iter()
+                .filter(|t| has_workspace || !t.needs_workspace())
+                .collect()
+        };
+        tools
+            .iter()
             .map(|t| {
                 serde_json::json!({
                     "type": "function",
@@ -461,6 +469,49 @@ mod tests {
         fn execute(&self, _args: &Value, _ctx: ToolCtx) -> ToolOutcome {
             ToolOutcome::ok("ok", "done")
         }
+    }
+
+    struct FakeKbSearch;
+
+    impl AgentTool for FakeKbSearch {
+        fn name(&self) -> &'static str {
+            "kb_search"
+        }
+        fn description(&self) -> &'static str {
+            "知识库检索"
+        }
+        fn level(&self) -> Level {
+            Level::Read
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object","properties":{}})
+        }
+        fn execute(&self, _args: &Value, _ctx: ToolCtx) -> ToolOutcome {
+            ToolOutcome::ok("ok", "done")
+        }
+    }
+
+    #[test]
+    fn kb_mode_schema_only_exposes_kb_search() {
+        let mut reg = ToolRegistry::empty();
+        reg.register(Box::new(FakeRead));
+        reg.register(Box::new(FakeKbSearch));
+        let names = |v: Vec<Value>| -> Vec<String> {
+            v.iter().map(|s| s["function"]["name"].as_str().unwrap_or("").to_string()).collect()
+        };
+        // 知识库模式：无论权限档 / 有无工作区，只下发 kb_search
+        assert_eq!(
+            names(reg.schemas_for_turn(PermissionMode::ReadOnly, true, true)),
+            vec!["kb_search".to_string()]
+        );
+        assert_eq!(
+            names(reg.schemas_for_turn(PermissionMode::ReadOnly, false, true)),
+            vec!["kb_search".to_string()]
+        );
+        // 普通对话：不含 kb_search，普通读工具照常
+        let normal = names(reg.schemas_for_turn(PermissionMode::ReadOnly, true, false));
+        assert!(normal.contains(&"fake_read".to_string()));
+        assert!(!normal.contains(&"kb_search".to_string()));
     }
 
     #[test]

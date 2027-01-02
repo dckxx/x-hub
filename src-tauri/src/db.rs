@@ -271,6 +271,8 @@ fn migrate(conn: &Connection) -> Result<()> {
           -- 知识库问答范围 JSON（null=普通对话；kind=all /
           -- kind=collection 带 id / kind=document 带 id）
           kb_scope TEXT,
+          -- 会话类型：'chat' = 普通对话（绑定工作区）；'kb' = 知识库问答专用会话（不注入工作区上下文）
+          kind TEXT NOT NULL DEFAULT 'chat',
           -- 长会话自动压缩（2026-12-30）：更早 turn 的结构化摘要（空 = 未压缩）+
           -- 已被摘要覆盖到的消息边界（id ≤ 它的消息不再进模型上下文，库里完整保留供界面显示）
           compacted_summary TEXT NOT NULL DEFAULT '',
@@ -585,6 +587,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("tokens_reasoning", "INTEGER NOT NULL DEFAULT 0"),
         ("elapsed_ms", "INTEGER NOT NULL DEFAULT 0"),
         ("kb_scope", "TEXT"),
+        ("kind", "TEXT NOT NULL DEFAULT 'chat'"),
         // 长会话压缩（2026-12-30）：摘要 + 已覆盖的消息边界
         ("compacted_summary", "TEXT NOT NULL DEFAULT ''"),
         ("compacted_before_msg_id", "INTEGER NOT NULL DEFAULT 0"),

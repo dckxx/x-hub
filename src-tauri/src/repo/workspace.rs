@@ -181,8 +181,8 @@ mod tests {
         let conn = init_in_memory().unwrap();
         let d = get_default(&conn).unwrap();
         let other = create(&conn, "项目", "C:/tmp/project", false).unwrap();
-        let s1 = crate::repo::chat::create_session_in(&conn, other.id, "a", "m").unwrap();
-        let _s2 = crate::repo::chat::create_session_in(&conn, d.id, "b", "m").unwrap();
+        let s1 = crate::repo::chat::create_session_in(&conn, other.id, "chat", "a", "m").unwrap();
+        let _s2 = crate::repo::chat::create_session_in(&conn, d.id, "chat", "b", "m").unwrap();
         let moved = move_sessions(&conn, other.id, d.id).unwrap();
         assert_eq!(moved, 1);
         assert_eq!(

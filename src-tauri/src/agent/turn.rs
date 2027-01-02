@@ -696,6 +696,13 @@ async fn run_tool(
             "当前回合没有开启知识库，不要调用 kb_search；请直接用普通对话能力回答。",
         );
     }
+    // 知识库模式的白名单：只允许 kb_search（工具清单已只下发它；模型硬调其它工具也拒绝）
+    if kb_scope.is_some() && call.name != "kb_search" {
+        return ToolOutcome::err(
+            "知识库模式只允许 kb_search",
+            "当前回合是知识库问答，只能调用 kb_search；不要调用其它工具，答案只基于知识库资料。",
+        );
+    }
     // 空参数串（无参工具常见）按 {} 处理
     let args: Value = if call.arguments.trim().is_empty() {
         Value::Object(serde_json::Map::new())

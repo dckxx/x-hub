@@ -23,6 +23,17 @@ pub fn build_system_prompt_for(
     workspace: Option<&Workspace>,
     kb_scope_label: Option<&str>,
 ) -> String {
+    build_system_prompt_full(about_me, workspace, kb_scope_label, None)
+}
+
+/// 完整组装：额外注入工作区根目录的 AGENTS.md 规则（普通工作区对话用；知识库问答传 None）。
+/// `workspace_rules` 为 Some 且非空白时，在工作区段之后追加「工作区规则」段。
+pub fn build_system_prompt_full(
+    about_me: Option<&str>,
+    workspace: Option<&Workspace>,
+    kb_scope_label: Option<&str>,
+    workspace_rules: Option<&str>,
+) -> String {
     let mut s = String::new();
 
     // 1. 身份与边界
@@ -80,6 +91,11 @@ global_search、search_history 等读工具：闲聊问候、通用知识问答�
 覆盖已有文件与删除是不可逆操作，必须先向用户说明。\n",
             ws.name, ws.path
         ));
+    }
+
+    // 3.5 工作区规则（工作区根目录的 AGENTS.md；普通工作区对话才注入，知识库问答不传）
+    if let Some(rules) = workspace_rules.map(str::trim).filter(|t| !t.is_empty()) {
+        s.push_str(&format!("\n工作区规则（工作区根目录 AGENTS.md，必须遵守）：\n{rules}\n"));
     }
 
     // 4. 用户档案（可选）
@@ -235,6 +251,24 @@ mod tests {
         for name in ["list_todos", "search_notes", "global_search"] {
             assert!(p.contains(name), "缺少工具名 {name}：{p}");
         }
+    }
+
+    #[test]
+    fn workspace_rules_injected_only_when_present() {
+        let ws = ws();
+        let without = build_system_prompt_full(None, Some(&ws), None, None);
+        assert!(!without.contains("工作区规则"));
+        let with = build_system_prompt_full(None, Some(&ws), None, Some("  提交前先跑测试。  "));
+        assert!(with.contains("工作区规则"));
+        assert!(with.contains("提交前先跑测试。"));
+        // 空白规则视同未填
+        let blank = build_system_prompt_full(None, Some(&ws), None, Some("   "));
+        assert!(!blank.contains("工作区规则"));
+        // 知识库模式：workspace 与 rules 都不传 → 无工作区段、无工作区规则，只有知识库段
+        let kb = build_system_prompt_full(None, None, Some("文档《甲》"), None);
+        assert!(!kb.contains("当前工作区"));
+        assert!(!kb.contains("工作区规则"));
+        assert!(kb.contains("知识库问答模式"));
     }
 
     #[test]

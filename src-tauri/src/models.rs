@@ -640,6 +640,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_chat_kind() -> String {
+    "chat".into()
+}
+
 /// AI 对话会话
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSession {
@@ -669,6 +673,9 @@ pub struct ChatSession {
     /// {"kind":"collection","id":N} / {"kind":"document","id":N} = 开 + 范围
     #[serde(default)]
     pub kb_scope: Option<String>,
+    /// 会话类型：'chat' = 普通对话（绑定工作区）；'kb' = 知识库问答专用会话（不注入工作区上下文）
+    #[serde(default = "default_chat_kind")]
+    pub kind: String,
     /// 长会话压缩（2026-12-30）：更早 turn 的结构化摘要（空 = 未压缩过）。注入模型上下文头部
     /// 供其「回忆」，界面渲染为可展开的分隔卡片；历史消息完整保留在 chat_messages
     #[serde(default)]

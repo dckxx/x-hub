@@ -5483,6 +5483,8 @@ pub fn create_chat_session(
     model_name: Option<String>,
     // 所属工作区（ADR 0018）：缺省 = 默认工作区
     workspace_id: Option<i64>,
+    // 会话类型：chat（默认，普通工作区对话）/ kb（知识库问答专用会话，不注入工作区上下文）
+    kind: Option<String>,
 ) -> Result<ChatSession, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let title = title.unwrap_or_else(|| "新对话".to_string());
@@ -5494,7 +5496,11 @@ pub fn create_chat_session(
         }
         None => crate::repo::workspace::get_default(&conn).map_err(err_str)?.id,
     };
-    let s = chat::create_session_in(&conn, ws_id, &title, &model_name).map_err(err_str)?;
+    let kind = match kind.as_deref() {
+        Some("kb") => "kb",
+        _ => "chat",
+    };
+    let s = chat::create_session_in(&conn, ws_id, kind, &title, &model_name).map_err(err_str)?;
     log::info!("新建对话会话: id={} title={}", s.id, s.title);
     Ok(s)
 }
@@ -6416,6 +6422,7 @@ async fn build_agent_history(
     on_event: &tauri::ipc::Channel<crate::chat::ChatStreamEvent>,
     extra_usage: &mut crate::chat::ChatUsage,
     kb_enabled: bool,
+    has_workspace: bool,
 ) -> Result<Option<Vec<crate::models::ChatMessage>>, String> {
     use crate::agent::{compact, context};
     let (session, all) = {
@@ -6453,7 +6460,7 @@ async fn build_agent_history(
     let previous = session.compacted_summary.as_str();
     // 摘要请求重放原始前缀（ADR 0018）：system + 上次请求同款 tools + 被压缩区域的原始消息 +
     // 末尾指令——与上次路由请求 byte 级一致，provider 的 KV cache 直接复用
-    let tools = crate::agent::tools::global().schemas_for_turn(mode, true, kb_enabled);
+    let tools = crate::agent::tools::global().schemas_for_turn(mode, has_workspace, kb_enabled);
     let tools_ref: Option<&[serde_json::Value]> = if tools.is_empty() { None } else { Some(&tools) };
     let summary = match compact::summarize(
         model,
@@ -6537,6 +6544,25 @@ fn truncate_title(content: &str) -> String {
     }
 }
 
+/// 工作区规则文件：读取工作区根目录的 AGENTS.md（上限 20,000 字符，超出截断并标注）。
+/// 读不到 / 非 UTF-8 / 空白 → None（不报错）。每次发消息读当前内容：文件不变则前缀 byte 级稳定；
+/// 改动后下一条消息生效（仅普通工作区对话；知识库问答不调用本函数）。
+fn read_workspace_agents_md(root: &str) -> Option<String> {
+    const AGENTS_MD_MAX_CHARS: usize = 20_000;
+    let path = std::path::Path::new(root).join("AGENTS.md");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.chars().count() > AGENTS_MD_MAX_CHARS {
+        let head: String = text.chars().take(AGENTS_MD_MAX_CHARS).collect();
+        Some(format!("{head}…（AGENTS.md 过长，已截断，仅保留前 {AGENTS_MD_MAX_CHARS} 字）"))
+    } else {
+        Some(text.to_string())
+    }
+}
+
 /// Agent 模式发消息：带工具循环的对话（计划 §4）。
 /// 与 `send_chat_message` 的区别：下发权限档过滤后的工具清单，模型发起工具调用时
 /// 循环执行（Ask 档先经前端内联确认），过程事件（ToolCall/ToolResult/ApprovalRequest）
@@ -6576,7 +6602,10 @@ pub async fn send_agent_message(
     // 工作区（ADR 0018）：会话所属目录必须仍存在——目录被删 / 移走时如实报错并给两个出口，
     // 否则文件工具与 bash 会在一个不存在的 cwd 上失败得一头雾水。路径随后进 system prompt
     //（会话内固定，不破坏前缀缓存）
-    let workspace = {
+    // 知识库问答模式不读工作区：不注入工作区段 / 工作区记忆 / AGENTS.md，也不给文件工具与快照。
+    let workspace: Option<crate::models::Workspace> = if kb_scope.is_some() {
+        None
+    } else {
         let conn = state.0.lock().map_err(|e| e.to_string())?;
         let ws = crate::repo::workspace::get(&conn, session.workspace_id).map_err(err_str)?;
         if !std::path::Path::new(&ws.path).is_dir() {
@@ -6585,12 +6614,16 @@ pub async fn send_agent_message(
                 ws.name, ws.path
             ));
         }
-        ws
+        Some(ws)
     };
-    // 工作区记忆笔记（2027-01-01，跨会话共享的项目级事实）：注入上下文最前；每次发消息读当前内容（用户可能编辑过）
-    let ws_memory = {
-        let conn = state.0.lock().map_err(|e| e.to_string())?;
-        crate::repo::workspace::memory_content(&conn, &workspace).map_err(err_str)?
+    // 工作区记忆笔记（2027-01-01，跨会话共享的项目级事实）：注入上下文最前；每次发消息读当前内容（用户可能编辑过）。
+    // 知识库问答模式不读（workspace 为 None）——避免跨会话记忆污染知识库答案。
+    let ws_memory = match &workspace {
+        Some(ws) => {
+            let conn = state.0.lock().map_err(|e| e.to_string())?;
+            crate::repo::workspace::memory_content(&conn, ws).map_err(err_str)?
+        }
+        None => None,
     };
     // 附件校验（ADR 0018）：每条 ≤ 5 个；含图片而模型未开「支持图片」→ 拦下提示（不静默降级）。
     // 放在落库之前：报错时库里不留半条消息
@@ -6659,12 +6692,18 @@ pub async fn send_agent_message(
     }
     let prompt_on_dangerous = cfg.agent_prompt_on_dangerous;
 
-    // 3) system prompt（身份 / 准则 / 工作区 / 关于我——会话内 byte 级稳定；时间已移到隐藏 user 消息）
+    // 3) system prompt（身份 / 准则 / 工作区 / 工作区规则 / 关于我——会话内 byte 级稳定；时间已移到隐藏 user 消息）
+    // 知识库问答模式：workspace=None（无工作区段）、不读 AGENTS.md，只追加知识库模式段。
     let about_me = Some(cfg.agent_about_me.as_str()).filter(|s| !s.trim().is_empty());
-    let system_prompt = crate::agent::prompt::build_system_prompt_for(
+    let workspace_rules = match &workspace {
+        Some(ws) => read_workspace_agents_md(&ws.path),
+        None => None,
+    };
+    let system_prompt = crate::agent::prompt::build_system_prompt_full(
         about_me,
-        Some(&workspace),
+        workspace.as_ref(),
         kb_label.as_deref(),
+        workspace_rules.as_deref(),
     );
 
     // 4) 开工：中断旗标 + 三个实现体（模型调用 / 审批 / 事件转发）。
@@ -6695,6 +6734,7 @@ pub async fn send_agent_message(
         &on_event,
         &mut extra_usage,
         kb_scope.is_some(),
+        workspace.is_some(),
     )
     .await
     {
@@ -6737,8 +6777,12 @@ pub async fn send_agent_message(
     // 5) 循环（grants 用快照：0.9.0 修复——原先 tokio 锁跨整个回合 await 持有，
     // Ask 档等确认期间其它回合会全部卡死在取锁上；现在各回合在副本上判定，结束并回）
     let mut grants = agent.grants_snapshot();
-    // 工作区环境（ADR 0018）：根 + 快照（有 git 做悬空快照，无 git 用文件级快照目录）
-    let mut env = prepare_turn_env(&workspace, &turn_id).await;
+    // 工作区环境（ADR 0018）：根 + 快照（有 git 做悬空快照，无 git 用文件级快照目录）。
+    // 知识库问答模式不建工作区环境（TurnEnv::default：无 workspace_root / 无快照，文件工具不下发）。
+    let mut env = match &workspace {
+        Some(ws) => prepare_turn_env(ws, &turn_id).await,
+        None => crate::agent::turn::TurnEnv::default(),
+    };
     // 历史检索工具的作用域：当前会话
     env.session_id = session_id;
     // 回合预算（ADR 0018）：超时 / token 任一触顶 → 末轮强制收尾
@@ -6842,13 +6886,14 @@ pub async fn send_agent_message(
             // 不阻塞回合收尾（用户已收到回复），下次发消息生效；失败只记日志。token 计入会话用量
             let tool_names: Vec<String> =
                 art.pending.iter().filter(|p| p.role == "tool").filter_map(|p| p.tool_name.clone()).collect();
-            if !art.file_changes.is_empty()
-                || !art.domains.is_empty()
-                || tool_names.iter().any(|n| n == "bash")
-            {
+            if let Some(ws_src) = workspace.as_ref().filter(|_| {
+                !art.file_changes.is_empty()
+                    || !art.domains.is_empty()
+                    || tool_names.iter().any(|n| n == "bash")
+            }) {
                 let app_bg = app.clone();
                 let model_bg = model.clone();
-                let ws_bg = workspace.clone();
+                let ws_bg = ws_src.clone();
                 let report = crate::agent::compact::build_turn_report(
                     art.final_reply.as_deref().unwrap_or(""),
                     &art.file_changes,
@@ -8285,5 +8330,25 @@ mod tests {
         ];
         assert_eq!(dedupe_within_browser(&mut raw, false), 0);
         assert_eq!(raw.len(), 2);
+    }
+
+    #[test]
+    fn workspace_agents_md_is_loaded_and_bounded() {
+        let dir = std::env::temp_dir().join(format!("xhub-agents-md-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 文件不存在 / 空白 → None
+        assert_eq!(read_workspace_agents_md(&dir.to_string_lossy()), None);
+        std::fs::write(dir.join("AGENTS.md"), "   \n\t\n").unwrap();
+        assert_eq!(read_workspace_agents_md(&dir.to_string_lossy()), None);
+        // 正常内容 trim 后返回
+        std::fs::write(dir.join("AGENTS.md"), "  第一行规则\n第二行规则  \n").unwrap();
+        assert_eq!(read_workspace_agents_md(&dir.to_string_lossy()).unwrap(), "第一行规则\n第二行规则");
+        // 超长截断并标注
+        std::fs::write(dir.join("AGENTS.md"), "规".repeat(20_500)).unwrap();
+        let got = read_workspace_agents_md(&dir.to_string_lossy()).unwrap();
+        assert!(got.contains("AGENTS.md 过长，已截断"));
+        assert!(got.chars().count() < 20_100);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

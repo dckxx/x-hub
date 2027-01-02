@@ -1569,6 +1569,8 @@ export interface ChatSession {
   elapsed_ms: number
   /** 知识库问答范围 JSON（null=普通对话；有值=开 + 范围） */
   kb_scope?: string | null
+  /** 会话类型：'chat' = 普通对话（绑定工作区）；'kb' = 知识库问答专用会话（不注入工作区上下文） */
+  kind?: string
   /** 长会话压缩：更早 turn 的结构化摘要（空 = 未压缩过）；对话流顶部渲染为可展开的分隔卡片。
    *  2027-01-01 起实际是速记「AI 记忆」里会话记忆笔记的**当前内容**（用户可编辑；后端 get_session 读出时覆盖），
    *  笔记被删时退回列里的摘要副本——前端零改动，卡片里看到的就是笔记 */
@@ -2324,11 +2326,12 @@ export const tauriApi = {
   openWorkspaceFile: (workspaceId: number, path: string) => invoke<void>('open_workspace_file', { workspaceId, path }),
   /** 默认工作区目录被删后的「重建目录」出口 */
   rebuildDefaultWorkspaceDir: () => invoke<Workspace>('rebuild_default_workspace_dir'),
-  createChatSession: (payload?: { title?: string; modelName?: string; workspaceId?: number }) =>
+  createChatSession: (payload?: { title?: string; modelName?: string; workspaceId?: number; kind?: string }) =>
     invoke<ChatSession>('create_chat_session', {
       title: payload?.title ?? null,
       modelName: payload?.modelName ?? null,
       workspaceId: payload?.workspaceId ?? null,
+      kind: payload?.kind ?? null,
     }),
   deleteChatSession: (id: number) => invoke<void>('delete_chat_session', { id }),
   renameChatSession: (id: number, title: string) =>

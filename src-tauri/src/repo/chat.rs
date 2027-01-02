@@ -3,7 +3,7 @@ use crate::repo::now;
 use rusqlite::{params, Connection, OptionalExtension, Result};
 
 const SESSION_COLS: &str =
-    "id, title, model_name, created_at, updated_at, tokens_input, tokens_output, tokens_cache_read, tokens_reasoning, elapsed_ms, kb_scope, compacted_summary, compacted_before_msg_id, workspace_id, memory_note_id";
+    "id, title, model_name, created_at, updated_at, tokens_input, tokens_output, tokens_cache_read, tokens_reasoning, elapsed_ms, kb_scope, compacted_summary, compacted_before_msg_id, workspace_id, memory_note_id, kind";
 
 const MESSAGE_COLS: &str =
     "id, session_id, turn_id, role, content, tool_calls, tool_call_id, tool_name, tool_status, hidden, attachments, meta, reasoning, created_at";
@@ -34,15 +34,21 @@ pub fn get_session(conn: &Connection, id: i64) -> Result<ChatSession> {
 #[allow(dead_code)]
 pub fn create_session(conn: &Connection, title: &str, model_name: &str) -> Result<ChatSession> {
     let ws = super::workspace::get_default(conn)?;
-    create_session_in(conn, ws.id, title, model_name)
+    create_session_in(conn, ws.id, "chat", title, model_name)
 }
 
 /// 在指定工作区下新建会话（ADR 0018：会话创建时固定归属）；`create_session` 是「归默认工作区」的便捷封装
-pub fn create_session_in(conn: &Connection, workspace_id: i64, title: &str, model_name: &str) -> Result<ChatSession> {
+pub fn create_session_in(
+    conn: &Connection,
+    workspace_id: i64,
+    kind: &str,
+    title: &str,
+    model_name: &str,
+) -> Result<ChatSession> {
     let ts = now();
     conn.execute(
-        "INSERT INTO chat_sessions (title, model_name, workspace_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
-        params![title, model_name, workspace_id, ts],
+        "INSERT INTO chat_sessions (title, model_name, workspace_id, kind, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+        params![title, model_name, workspace_id, kind, ts],
     )?;
     get_session(conn, conn.last_insert_rowid())
 }
@@ -406,6 +412,7 @@ fn row_to_session(row: &rusqlite::Row) -> Result<ChatSession> {
         compacted_before_msg_id: row.get(12)?,
         workspace_id: row.get(13)?,
         memory_note_id: row.get(14)?,
+        kind: row.get(15)?,
     })
 }
 
@@ -443,6 +450,7 @@ mod tests {
         let s = create_session(&conn, "新对话", "DeepSeek").unwrap();
         assert_eq!(s.title, "新对话");
         assert_eq!(s.model_name, "DeepSeek");
+        assert_eq!(s.kind, "chat");
 
         let renamed = rename_session(&conn, s.id, "面板布局").unwrap();
         assert_eq!(renamed.title, "面板布局");
@@ -453,6 +461,17 @@ mod tests {
 
         delete_session(&conn, s.id).unwrap();
         assert!(list_sessions(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn kb_session_kind_roundtrip() {
+        // 知识库问答专用会话（kind='kb'）：与普通工作区会话区分；读写往返保持
+        let conn = setup();
+        let ws = super::super::workspace::get_default(&conn).unwrap();
+        let s = create_session_in(&conn, ws.id, "kb", "知识库问答", "DeepSeek").unwrap();
+        assert_eq!(s.kind, "kb");
+        assert_eq!(get_session(&conn, s.id).unwrap().kind, "kb");
+        assert_eq!(list_sessions(&conn).unwrap()[0].kind, "kb");
     }
 
     #[test]

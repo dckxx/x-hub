@@ -592,7 +592,8 @@ fn default_agent_turn_timeout_secs() -> u64 {
 }
 
 fn default_agent_turn_token_budget() -> i64 {
-    200_000
+    // 口径 = 未缓存输入 + 输出（缓存命中的 input 不计入）；50 万 token 给复杂改文件任务留足轮次
+    500_000
 }
 
 fn default_wallpaper_veil() -> f64 {

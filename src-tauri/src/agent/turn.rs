@@ -42,8 +42,16 @@ pub struct TurnBudget {
 
 impl Default for TurnBudget {
     fn default() -> Self {
-        TurnBudget { timeout: std::time::Duration::from_secs(600), max_tokens: 200_000 }
+        TurnBudget { timeout: std::time::Duration::from_secs(600), max_tokens: 500_000 }
     }
+}
+
+/// 回合预算已用 token：未缓存输入（input - cache_read）+ 输出（output 已含 reasoning）。
+/// 缓存命中的 input 不占预算——它不增加新信息，也不产生正常输入价；若把它计入，
+/// 大上下文会话（几十万 tokens）一轮就会触顶，工具调用被提前收尾。
+fn budget_tokens_used(u: &ChatUsage) -> i64 {
+    let cached = u.cache_read.min(u.input);
+    (u.input - cached) + u.output
 }
 
 /// 内存态任务清单（ADR 0018 §6）：模型用 task_* 工具自己列清单标完成，回合内共享、不落库
@@ -346,9 +354,10 @@ where
 
         // 预算（ADR 0018）：回合超时或累计 token 触顶 → 末轮。末轮不下发工具：强制模型收尾
         //（§4 循环上限口径），工具列表空时同样省略字段
-        // input 已包含 cache_read（缓存命中 token）、output 已包含 reasoning（思维链 token），
-        // 再加一次会重复计费、约放大两倍，长上下文时提前触发末轮强制收尾
-        let tokens_used = art.usage.input + art.usage.output;
+        // 预算口径 = 未缓存输入 + 输出（output 已含 reasoning）。缓存命中的 input 不计入：
+        // 大上下文会话每次请求 prompt_tokens 很大但多为缓存命中，若计入会一轮就触顶、
+        // 工具调用被提前收尾（模型会说「本轮可用的调用次数用完了」）。
+        let tokens_used = budget_tokens_used(&art.usage);
         let timed_out = env.budget.timeout > std::time::Duration::ZERO && started.elapsed() >= env.budget.timeout;
         let over_tokens = env.budget.max_tokens > 0 && tokens_used >= env.budget.max_tokens;
         let budget_hit = timed_out || over_tokens;
@@ -1554,5 +1563,15 @@ mod tests {
         art.record_file_change(mv3);
         let g = art.file_changes.iter().find(|c| c.abs.ends_with("g.rs")).unwrap();
         assert_eq!((g.from.as_deref(), g.added), (Some("e.rs"), 8));
+    }
+
+    #[test]
+    fn budget_counts_uncached_input_and_output_only() {
+        // 大上下文 + 高缓存命中：input 60 万但缓存 58 万 → 只计未缓存的 2 万 + output
+        let u = ChatUsage { input: 600_000, output: 1_000, cache_read: 580_000, reasoning: 500 };
+        assert_eq!(super::budget_tokens_used(&u), 21_000);
+        // 无缓存：全部输入都算
+        let u2 = ChatUsage { input: 10_000, output: 500, cache_read: 0, reasoning: 0 };
+        assert_eq!(super::budget_tokens_used(&u2), 10_500);
     }
 }

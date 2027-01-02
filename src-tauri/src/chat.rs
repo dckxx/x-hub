@@ -625,9 +625,10 @@ where
             {
                 terminated = true;
             }
-            // usage 通常在最后一个 chunk（开启 include_usage 后），或每个 chunk 都可能带
+            // usage 通常在最后一个 chunk（开启 include_usage 后），或每个 chunk 都可能带；
+            // null / 空对象帧不覆盖已有值（部分网关每个 chunk 都带 "usage": null）
             if let Some(u) = parsed.get("usage") {
-                usage = usage_from_json(u);
+                apply_usage_frame(&mut usage, u);
             }
             // 工具调用分片：先于文本（可并存——模型可以边说边发起调用）
             if let Some(tcs) = parsed["choices"][0]["delta"]
@@ -864,18 +865,44 @@ fn finish_tool_calls(acc: Vec<ToolCallAccum>) -> Vec<ToolCallRequest> {
         .collect()
 }
 
-/// 解析 OpenAI 兼容 usage 字段（含 DeepSeek 的 prompt_cache_hit_tokens 别名）
+/// 解析 OpenAI 兼容 usage 字段。缓存字段别名：OpenAI prompt_tokens_details.cached_tokens、
+/// DeepSeek prompt_cache_hit_tokens、Anthropic 风格 cache_read_input_tokens（兼容网关偶见）。
+/// 归一化 input：部分网关的 prompt_tokens 是「未命中缓存」的 miss-only 值（cache_read > input）——
+/// 此时补成 input + cache_read，保证缓存率口径 cache_read / input 不超过 100%。
 fn usage_from_json(v: &Value) -> ChatUsage {
-    ChatUsage {
-        input: v["prompt_tokens"].as_i64().unwrap_or(0),
-        output: v["completion_tokens"].as_i64().unwrap_or(0),
-        cache_read: v["prompt_tokens_details"]["cached_tokens"]
-            .as_i64()
-            .or_else(|| v["prompt_cache_hit_tokens"].as_i64())
-            .unwrap_or(0),
-        reasoning: v["completion_tokens_details"]["reasoning_tokens"]
-            .as_i64()
-            .unwrap_or(0),
+    let prompt = v["prompt_tokens"]
+        .as_i64()
+        .or_else(|| v["input_tokens"].as_i64())
+        .unwrap_or(0);
+    let output = v["completion_tokens"]
+        .as_i64()
+        .or_else(|| v["output_tokens"].as_i64())
+        .unwrap_or(0);
+    let cache_read = v["prompt_tokens_details"]["cached_tokens"]
+        .as_i64()
+        .or_else(|| v["prompt_cache_hit_tokens"].as_i64())
+        .or_else(|| v["input_tokens_details"]["cached_tokens"].as_i64())
+        .or_else(|| v["cache_read_input_tokens"].as_i64())
+        .or_else(|| v["cache_read_tokens"].as_i64())
+        .unwrap_or(0);
+    let input = if cache_read > prompt { prompt + cache_read } else { prompt };
+    let reasoning = v["completion_tokens_details"]["reasoning_tokens"]
+        .as_i64()
+        .or_else(|| v["reasoning_tokens"].as_i64())
+        .or_else(|| v["output_tokens_details"]["reasoning_tokens"].as_i64())
+        .unwrap_or(0);
+    ChatUsage { input, output, cache_read, reasoning }
+}
+
+/// 流内 usage 帧合并：null / 空对象 / 全零不覆盖已有值（部分网关每个 chunk 都带 "usage": null，
+/// 若直接覆盖会把之前解析到的真实 usage 清零）；有效 usage 是累计值，直接替换。
+fn apply_usage_frame(current: &mut ChatUsage, u: &Value) {
+    if !u.is_object() {
+        return;
+    }
+    let parsed = usage_from_json(u);
+    if parsed.input > 0 || parsed.output > 0 || parsed.cache_read > 0 || parsed.reasoning > 0 {
+        *current = parsed;
     }
 }
 
@@ -1221,5 +1248,52 @@ mod tests {
         apply_model_request_extras(&mut p, "", "[1,2]");
         assert_eq!(p["model"], "m");
         assert!(p.get("0").is_none());
+    }
+
+    #[test]
+    fn usage_from_json_supports_cache_aliases_and_normalizes_input() {
+        // OpenAI 标准：prompt_tokens 已包含 cached
+        let v: Value = serde_json::from_str(
+            r#"{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":800}}"#,
+        )
+        .unwrap();
+        let u = usage_from_json(&v);
+        assert_eq!((u.input, u.cache_read), (1000, 800));
+        // DeepSeek 直连：prompt_cache_hit_tokens
+        let v: Value = serde_json::from_str(
+            r#"{"prompt_tokens":1000,"completion_tokens":10,"prompt_cache_hit_tokens":800,"prompt_cache_miss_tokens":200}"#,
+        )
+        .unwrap();
+        let u = usage_from_json(&v);
+        assert_eq!((u.input, u.cache_read), (1000, 800));
+        // miss-only 口径（input 不含缓存）：归一化后 input 包含缓存，缓存率不超过 100%
+        let v: Value = serde_json::from_str(
+            r#"{"prompt_tokens":200,"completion_tokens":10,"prompt_cache_hit_tokens":800}"#,
+        )
+        .unwrap();
+        let u = usage_from_json(&v);
+        assert_eq!((u.input, u.cache_read), (1000, 800));
+        // Anthropic 风格别名（OpenAI 兼容网关偶见）
+        let v: Value = serde_json::from_str(
+            r#"{"input_tokens":200,"output_tokens":10,"cache_read_input_tokens":800}"#,
+        )
+        .unwrap();
+        let u = usage_from_json(&v);
+        assert_eq!((u.input, u.cache_read, u.output), (1000, 800, 10));
+    }
+
+    #[test]
+    fn usage_frame_ignores_null_and_empty() {
+        let mut u = ChatUsage { input: 100, output: 10, cache_read: 80, reasoning: 5 };
+        // 每个 chunk 都带 "usage": null 的网关：不能把已解析的真实 usage 清零
+        apply_usage_frame(&mut u, &serde_json::Value::Null);
+        apply_usage_frame(&mut u, &serde_json::json!({}));
+        assert_eq!((u.input, u.cache_read, u.output), (100, 80, 10));
+        // 有效 usage 是累计值：直接替换
+        apply_usage_frame(
+            &mut u,
+            &serde_json::json!({"prompt_tokens":200,"completion_tokens":20,"prompt_cache_hit_tokens":150}),
+        );
+        assert_eq!((u.input, u.cache_read, u.output), (200, 150, 20));
     }
 }

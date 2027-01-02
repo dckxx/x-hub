@@ -842,7 +842,8 @@ const cacheRate = computed(() => {
 // ---- 当前上下文比例（最近一次模型调用的输入 tokens / 模型上下文窗口）----
 const ctxPop = ref(false)
 const ctxBtnRef = ref<HTMLButtonElement | null>(null)
-/** 弹窗定位（fixed，视口坐标）：left + bottom（弹窗底边在按钮顶边上方 6px） */
+const ctxPopRef = ref<HTMLElement | null>(null)
+/** 弹窗定位（fixed，视口坐标）：left + bottom（弹窗底边在按钮顶边上方 6px；水平方向弹窗中部对齐按钮） */
 const ctxPos = ref({ x: 0, y: 0 })
 function toggleCtxPop() {
   if (ctxPop.value) {
@@ -851,11 +852,18 @@ function toggleCtxPop() {
   }
   const b = ctxBtnRef.value?.getBoundingClientRect()
   if (!b) return
-  // 估算弹窗宽度（min 200 / max 280）做视口钳制：默认与按钮左边对齐，靠右放不下时左移
-  const estW = 240
-  const x = Math.max(8, Math.min(b.left, window.innerWidth - estW - 8))
-  ctxPos.value = { x, y: window.innerHeight - b.top + 6 }
+  const center = b.left + b.width / 2
+  const place = (w: number) => {
+    const x = Math.max(8, Math.min(center - w / 2, window.innerWidth - w - 8))
+    ctxPos.value = { x, y: window.innerHeight - b.top + 6 }
+  }
+  // 先按估算宽度定位，渲染后按实际宽度精调 → 弹窗水平居中在按钮上方
+  place(240)
   ctxPop.value = true
+  void nextTick(() => {
+    const el = ctxPopRef.value
+    if (el) place(el.offsetWidth)
+  })
 }
 /** 当前选中模型的上下文窗口（tokens；0 = 未在模型设置里填写 → 不显示比例） */
 const ctxWindow = computed(() => {
@@ -2494,6 +2502,7 @@ defineExpose({
       <Teleport to="body">
         <div
           v-if="ctxPop && ctxWindow > 0 && ctxUsed > 0"
+          ref="ctxPopRef"
           class="ctx-pop"
           :style="{ left: ctxPos.x + 'px', bottom: ctxPos.y + 'px' }"
           role="dialog"

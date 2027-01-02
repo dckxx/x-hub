@@ -16,8 +16,6 @@ const props = defineProps<{
   modelValue: string
   options: readonly AppSelectOption[]
   ariaLabel?: string
-  /** 弹出层最小宽度（px），默认与触发器同宽 */
-  menuMinWidth?: number
   /** 紧凑档：行内小尺寸（工具条 / 时分下拉 / 行内选择）。尺寸由组件自身承担，
    *  使用方只需覆盖宽度这类布局属性，不必再 :deep 抄一遍 min-height/padding/字号 */
   compact?: boolean
@@ -46,22 +44,17 @@ watch(open, async (v) => {
   positionMenu()
 })
 
-/** 弹出层定位：宽度至少能容纳全部选项；下方空间不足时向上展开，并做视口钳制 */
+/** 弹出层定位：宽度与触发框（下拉框）保持一致；下方空间不足时向上展开，并做视口钳制 */
 function positionMenu() {
   const trigger = triggerRef.value
   const menu = menuRef.value
   if (!trigger || !menu) return
   const tr = trigger.getBoundingClientRect()
   const gap = 6
-  // 先松开固定宽度让菜单按内容自然撑开，量出真实内容宽度（选项 nowrap 不会换行）。
-  // 之前直接量 menu.scrollWidth：菜单宽度被钉在触发器窄宽度上，长选项会被裁成省略号看不见字。
-  const prevWidth = menu.style.width
-  menu.style.width = 'auto'
-  const contentWidth = menu.offsetWidth
-  const wanted = Math.max(tr.width, contentWidth, props.menuMinWidth ?? 0, 200)
   // 视口钳制：极端窄窗口下仍保证右侧留边，溢出文本以省略号兜底
-  const menuWidth = Math.min(wanted, window.innerWidth - 16)
-  // 按最终宽度重测高度（钳制导致换行时取实际高度，offsetWidth 不含 transform，不受滑入动画缩放影响）
+  const menuWidth = Math.min(tr.width, window.innerWidth - 16)
+  // 临时按最终宽度测高（模板绑定要等下一次渲染才生效）；offsetWidth 不含 transform，不受滑入动画缩放影响
+  const prevWidth = menu.style.width
   menu.style.width = menuWidth + 'px'
   const menuHeight = menu.offsetHeight
   menu.style.width = prevWidth

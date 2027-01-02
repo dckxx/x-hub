@@ -553,7 +553,7 @@ function formatCount(n: number): string {
     <p class="kbr-desc">
       用于检索召回，不负责生成回答。模型来自供应商设置（OpenAI 兼容的 <code>/embeddings</code> 服务）；Key 复用供应商条目的钥匙串。
     </p>
-    <div class="kbr-inline-form">
+    <div class="kbr-inline-form kbr-inline-form-right">
       <span class="kbr-inline-label">向量模型</span>
       <AppSelect
         class="kbr-model-select"
@@ -615,7 +615,7 @@ function formatCount(n: number): string {
       先做关键词 / 向量融合召回，再让 Rerank 模型对候选重新打分（catch 候选最多 30 条 → top-k）。
       未配置时只按融合排序；失败会自动回退融合排序，不阻塞回答。
     </p>
-    <div class="kbr-inline-form">
+    <div class="kbr-inline-form kbr-inline-form-right">
       <span class="kbr-inline-label">重排模型</span>
       <AppSelect
         class="kbr-model-select"
@@ -788,6 +788,8 @@ function formatCount(n: number): string {
 .kbr-inline-label { font-size: 12px; color: var(--text-2); }
 .kbr-model-select { width: 240px; flex: none; }
 .kbr-inline-tip { font-size: 11.5px; color: var(--text-3); }
+.kbr-inline-form-right .kbr-model-select { margin-left: auto; }
+.kbr-inline-form-right .kbr-inline-tip { flex-basis: 100%; }
 .kbr-foot { margin: 10px 0 0; font-size: 11.5px; color: var(--text-3); line-height: 1.6; }
 @media (max-width: 760px) {
   .kbr-form { grid-template-columns: 1fr; }

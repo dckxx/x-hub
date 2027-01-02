@@ -189,6 +189,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown, true))
             <div>
               <span>返回数量</span>
               <AppSelect
+                fit-options
                 :model-value="limitValue"
                 :options="limitOptions"
                 :disabled="loading"

@@ -1319,6 +1319,7 @@ function cardAccentStyle(r: Resource) {
           >
             <span class="suda-zone-size-label">分区</span>
             <AppSelect
+              fit-options
               v-model="zoneSizeValue"
               compact
               :options="ZONE_SIZE_OPTIONS"
@@ -1327,6 +1328,7 @@ function cardAccentStyle(r: Resource) {
           </span>
           <span class="suda-size-select" title="卡片与图标大小（随窗口自适应；五档为相对大小，分区可单独覆盖）">
             <AppSelect
+              fit-options
               v-model="iconScaleValue"
               compact
               :options="ICON_SCALE_OPTIONS"

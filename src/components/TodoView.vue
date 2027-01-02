@@ -1266,6 +1266,7 @@ function onVirtualDown(e: PointerEvent) {
           <span class="tv-spacer"></span>
           <!-- 完成状态：单按钮下拉（默认 / 未完成 / 已完成），不再做三连按钮 -->
           <AppSelect
+            fit-options
             class="tv-status-select"
             compact
             :model-value="doneFilter"
@@ -1393,6 +1394,7 @@ function onVirtualDown(e: PointerEvent) {
           <span class="tv-spacer"></span>
           <!-- 完成状态：单按钮下拉（默认 / 未完成 / 已完成），与列表卡同一控件 -->
           <AppSelect
+            fit-options
             class="tv-status-select"
             compact
             :model-value="doneFilter"

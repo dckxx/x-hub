@@ -737,6 +737,7 @@ function openGuide(url: string) {
             <div class="ai-model-field">
               <span class="ai-model-label">思考模式</span>
               <AppSelect
+                fit-options
                 class="ai-model-select"
                 :model-value="advThinking"
                 :options="thinkingOptions"

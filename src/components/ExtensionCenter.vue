@@ -1044,6 +1044,7 @@ function onMore(e: ExtensionEntry) {
       </button>
       <div v-if="tab === 'market'" class="ec-cats-sort">
         <AppSelect
+          fit-options
           v-model="marketSort"
           :options="marketSortOptions"
           compact

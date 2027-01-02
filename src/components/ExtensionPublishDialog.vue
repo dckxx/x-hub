@@ -728,6 +728,7 @@ onBeforeUnmount(() => {
             <div class="pub-field pub-field-sm">
               <span>分类</span>
               <AppSelect
+                fit-options
                 v-model="category"
                 :options="categoryOptions"
                 aria-label="扩展分类"

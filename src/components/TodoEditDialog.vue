@@ -686,6 +686,7 @@ onBeforeUnmount(() => window.removeEventListener('paste', onPaste))
               <span class="te-sub">每</span>
               <input v-model.number="repeatEvery" type="number" min="1" max="99" class="te-input te-num" />
               <AppSelect
+                fit-options
                 class="te-select"
                 :model-value="repeatUnit"
                 :options="REPEAT_UNIT_OPTIONS"
@@ -697,6 +698,7 @@ onBeforeUnmount(() => window.removeEventListener('paste', onPaste))
 
           <div v-if="repeatMode === 'monthly'" class="te-row2">
             <AppSelect
+              fit-options
               class="te-select"
               :model-value="monthNthMode"
               :options="MONTH_NTH_MODE_OPTIONS"
@@ -709,6 +711,7 @@ onBeforeUnmount(() => window.removeEventListener('paste', onPaste))
             </template>
             <template v-else>
               <AppSelect
+                fit-options
                 class="te-select"
                 :model-value="String(monthNth)"
                 :options="MONTH_NTH_OPTIONS"
@@ -716,6 +719,7 @@ onBeforeUnmount(() => window.removeEventListener('paste', onPaste))
                 @update:model-value="monthNth = Number($event)"
               />
               <AppSelect
+                fit-options
                 class="te-select"
                 :model-value="String(monthNthWeekday)"
                 :options="WEEKDAY_SELECT_OPTIONS"
@@ -727,6 +731,7 @@ onBeforeUnmount(() => window.removeEventListener('paste', onPaste))
 
           <div v-if="repeatMode !== 'once'" class="te-row2">
             <AppSelect
+              fit-options
               class="te-select"
               :model-value="endMode"
               :options="END_MODE_OPTIONS"
@@ -766,6 +771,7 @@ onBeforeUnmount(() => window.removeEventListener('paste', onPaste))
         <div v-if="remindMs != null" class="te-notify-row">
           <span class="te-notify-label">提醒方式</span>
           <AppSelect
+            fit-options
             v-model="notifyMode"
             :options="NOTIFY_MODE_OPTIONS"
             compact

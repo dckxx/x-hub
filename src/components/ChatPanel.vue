@@ -5,7 +5,7 @@ import DOMPurify from 'dompurify'
 import { emit as emitTauri, listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
-import { BookmarkPlus, BookOpen, Check, ChevronDown, Circle, CircleCheck, CircleDot, CircleOff, Copy, FileOutput, FilePen, FilePlus, FileText, FileX, Files, MessageSquare, Paperclip, PanelRightClose, Plus, Send, Settings2, Square, X, Zap } from '@lucide/vue'
+import { ArrowUp, BookmarkPlus, BookOpen, Check, ChevronDown, Circle, CircleCheck, CircleDot, CircleOff, Copy, FileOutput, FilePen, FilePlus, FileText, FileX, Files, MessageSquare, PanelRightClose, Plus, Settings2, Shield, Square, X, Zap } from '@lucide/vue'
 import { PLATFORM_ENTRY_NAME, isPlatformModel, isTauri, tauriApi, type AccountStatus, type AgentApprovalAsk, type AppConfig, type ChatAttachment, type ChatMessage, type ChatModelConfig, type ChatSession, type ChatStreamEvent, type ChatTask, type FileChange, type KbCollection, type KbDocument, type KbResolvedChunk, type KbScope, type KbVectorStatus, type Workspace } from '../api/tauri'
 import { extractKbCitationIds, replaceKbCitations } from '../utils/kbCite'
 import { artifactsTitle, artifactsTotals, groupTurns, restoreCards, turnStatusText, type TurnGroup, type TurnMeta } from '../utils/chatTurns'
@@ -2427,22 +2427,11 @@ defineExpose({
           :disabled="attaching || !activeSessionId"
           @click="pickAttachments"
         >
-          <Paperclip :size="15" />
+          <Plus :size="15" :stroke-width="2.2" />
         </button>
-        <div class="model-sel">
-          <span class="dotg" :class="{ off: !selectedReady }" :title="readyHint"></span>
-          <AppSelect
-            v-if="hasModels"
-            class="model-app-select"
-            :model-value="selectedModel"
-            :options="modelOptions"
-            :menu-min-width="260"
-            :disabled="sending"
-            aria-label="选择模型"
-            @update:model-value="switchModel"
-          />
-          <span v-else class="model-empty" @click="openModelSettings">未配置，去设置</span>
-          <!-- 权限档快捷切换（§5）：仅可查看 / 每次都问 / 完全权限；知识库模式固定只读 -->
+        <!-- 权限档快捷切换（§5）：仅可查看 / 每次都问 / 完全权限；知识库模式固定只读 -->
+        <div class="perm-sel">
+          <Shield :size="13" :stroke-width="2" aria-hidden="true" />
           <AppSelect
             class="perm-app-select"
             :model-value="kbOn ? 'readonly' : permMode"
@@ -2480,17 +2469,29 @@ defineExpose({
             @update:model-value="onKbScopeSelect"
           />
         </div>
-        <button v-if="sending && activeTurnId && !stopping" class="send stop" title="立即中断本回合（已执行的操作不回滚）" @click="stopTurn">
-          <Square :size="12" />
-          停止
+        <!-- 右组：模型选择（纯文字 + 下拉箭头，靠右） -->
+        <div class="model-sel">
+          <span class="dotg" :class="{ off: !selectedReady }" :title="readyHint"></span>
+          <AppSelect
+            v-if="hasModels"
+            class="model-app-select"
+            :model-value="selectedModel"
+            :options="modelOptions"
+            :menu-min-width="260"
+            :disabled="sending"
+            aria-label="选择模型"
+            @update:model-value="switchModel"
+          />
+          <span v-else class="model-empty" @click="openModelSettings">未配置，去设置</span>
+        </div>
+        <button v-if="sending && activeTurnId && !stopping" class="send stop" title="立即中断本回合（已执行的操作不回滚）" aria-label="停止" @click="stopTurn">
+          <Square :size="11" />
         </button>
-        <button v-else-if="stopping" class="send stop" disabled title="正在中断，马上结束">
-          <Square :size="12" />
-          已停止
+        <button v-else-if="stopping" class="send stop" disabled title="正在中断，马上结束" aria-label="正在停止">
+          <Square :size="11" />
         </button>
-        <button v-else class="send" :disabled="sending || !input.trim() || !activeSessionId" @click="send">
-          <Send :size="13" />
-          发送
+        <button v-else class="send" :disabled="sending || !input.trim() || !activeSessionId" title="发送" aria-label="发送" @click="send">
+          <ArrowUp :size="16" :stroke-width="2.4" />
         </button>
       </div>
       </div>
@@ -2729,17 +2730,18 @@ defineExpose({
   flex: 0;
 }
 .model-sel {
+  margin-left: auto;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   height: 28px;
   font-size: 0.75rem;
   color: var(--text-2);
-  background: var(--input-bg);
-  border: 1px solid var(--border-soft);
+  background: transparent;
+  border: none;
   border-radius: var(--radius-sm);
-  padding: 0 6px;
-  max-width: 320px;
+  padding: 0;
+  max-width: 260px;
   min-width: 0;
 }
 /* AppSelect 根是 fragment，父级 scoped class 落不到触发器上，用 :deep() 穿透（DESIGN.md §5）。
@@ -2747,23 +2749,39 @@ defineExpose({
 .model-sel :deep(.model-app-select) {
   height: 24px;
   min-height: 24px;
-  padding: 0 6px;
+  padding: 0 4px;
   border: none;
   background: transparent;
-  font-size: 0.75rem;
-  width: 180px;
+  font-size: 0.78rem;
+  width: auto;
+  max-width: 200px;
 }
 .model-sel :deep(.model-app-select:hover) {
   background: var(--bg-card-soft);
 }
-/* 权限档下拉与模型下拉同高（都在 .model-sel 内，统一 24px 行内控件） */
-.model-sel :deep(.perm-app-select) {
+/* 权限档（左组）：盾牌图标 + 纯文字下拉，参考图样式 */
+.perm-sel {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  color: var(--text-2);
+  font-size: 0.78rem;
+  flex: none;
+  min-width: 0;
+}
+.perm-sel :deep(.perm-app-select) {
   height: 24px;
   min-height: 24px;
-  padding: 0 6px;
+  padding: 0 2px;
   border: none;
   background: transparent;
-  font-size: 0.72rem;
+  font-size: 0.78rem;
+  gap: 2px;
+  flex: none;
+}
+.perm-sel :deep(.perm-app-select:hover) {
+  background: var(--bg-card-soft);
 }
 .model-empty {
   font-size: 0.75rem;
@@ -3396,10 +3414,10 @@ defineExpose({
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 8px 6px;
+  padding: 10px 10px 8px;
   background: var(--input-bg);
   border: 1px solid var(--border-soft);
-  border-radius: 12px;
+  border-radius: 14px;
   transition: border-color 150ms ease-out, box-shadow 150ms ease-out;
 }
 .cp-input-box:focus-within {
@@ -3449,21 +3467,24 @@ defineExpose({
 .send.stop {
   background: var(--c-red);
 }
+/* 发送：圆形上箭头按钮（参考 DSH 输入框样式）；靠右由 .model-sel 的 margin-left:auto 推 */
 .send {
-  margin-left: auto;
+  margin-left: 0;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 28px;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
   font-size: 0.78125rem;
   font-weight: 600;
   color: var(--text-on-accent);
   background: var(--brand-500);
   border: none;
-  border-radius: var(--radius-sm);
-  padding: 0 14px;
+  border-radius: 50%;
+  padding: 0;
   cursor: pointer;
-  transition: opacity 150ms, transform 150ms;
+  transition: opacity 150ms, transform 150ms, background 150ms;
 }
 .send:active {
   transform: scale(0.96);
@@ -3946,11 +3967,20 @@ defineExpose({
 .tc-more:hover {
   text-decoration: underline;
 }
-/* 附件（ADR 0018）：与模型 / 知识库 / 发送按钮同高（28px） */
+/* 附件（ADR 0018）：左侧圆形「＋」按钮 */
 .cp-attach {
   flex: none;
   width: 28px;
   height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--border-soft);
+  background: var(--bg-card-soft);
+  color: var(--text-2);
+}
+.cp-attach:hover {
+  background: var(--brand-50);
+  color: var(--brand-500);
+  border-color: color-mix(in srgb, var(--brand-500) 35%, transparent);
 }
 .attach-chips {
   display: flex;
@@ -4145,14 +4175,14 @@ defineExpose({
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 0 4px;
-  border: 1px solid var(--border-soft);
+  padding: 0;
+  border: none;
   border-radius: var(--radius-sm);
-  background: var(--input-bg);
+  background: transparent;
 }
 .cp-kb-ctl.on {
-  border-color: var(--brand-glow);
-  background: color-mix(in srgb, var(--brand-50) 55%, var(--input-bg));
+  border-color: transparent;
+  background: transparent;
 }
 .cp-kb-toggle {
   display: inline-flex;

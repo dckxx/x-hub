@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { BookOpen, Pencil, Plus, Trash2 } from '@lucide/vue'
 import type ChatPanel from './ChatPanel.vue'
 import type { ChatSession } from '../api/tauri'
+import KbScopeSwitcher from './KbScopeSwitcher.vue'
 import WorkspaceSwitcher from './WorkspaceSwitcher.vue'
 
 /**
@@ -83,7 +84,17 @@ function commitRename() {
 
 <template>
   <aside class="cv-side">
+    <!-- 知识库问答会话：左上角显示「知识库」（非独立工作区），下拉切换知识库范围 -->
+    <KbScopeSwitcher
+      v-if="panel?.kbOn"
+      class="cv-ws"
+      :options="panel.kbScopeOptions"
+      :model-value="panel.kbScopeValue"
+      :scope-label="panel.kbScopeLabel"
+      @update:model-value="panel.onKbScopeSelect"
+    />
     <WorkspaceSwitcher
+      v-else
       class="cv-ws"
       :workspaces="workspaces"
       :model-value="activeWorkspaceId"
@@ -162,6 +173,12 @@ function commitRename() {
   max-width: none;
 }
 .cv-ws :deep(.ws-btn) {
+  justify-content: flex-start;
+  padding: 6px 8px;
+  border-color: var(--border-soft);
+  background: var(--bg-card-soft);
+}
+.cv-ws :deep(.kbsw-btn) {
   justify-content: flex-start;
   padding: 6px 8px;
   border-color: var(--border-soft);

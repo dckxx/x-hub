@@ -11,6 +11,7 @@ import { extractKbCitationIds, replaceKbCitations } from '../utils/kbCite'
 import { artifactsTitle, artifactsTotals, groupTurns, restoreCards, turnStatusText, type TurnGroup, type TurnMeta } from '../utils/chatTurns'
 import { parseTimestamp } from '../utils/time'
 import AppSelect from './AppSelect.vue'
+import KbScopeSwitcher from './KbScopeSwitcher.vue'
 import WorkspaceSwitcher from './WorkspaceSwitcher.vue'
 
 const props = defineProps<{
@@ -928,13 +929,18 @@ async function commitSessionModel() {
 
 async function createSession() {
   if (!isTauri()) return
-  // 新会话归当前工作区（ADR 0018：创建时固定归属）
+  // 新会话归当前工作区（ADR 0018：创建时固定归属）。
+  // 当前是知识库问答会话时：新建知识库会话并继承当前范围（左上角标识为「知识库」）。
+  const kbMode = kbOn.value
+  const scope = kbScope.value
   const s = await tauriApi.createChatSession({
     modelName: selectedModel.value || undefined,
     workspaceId: activeWorkspaceId.value ?? undefined,
+    kind: kbMode ? 'kb' : undefined,
   })
   sessions.value.unshift(s)
   await openSession(s.id)
+  if (kbMode && scope) await setKbScope(scope)
 }
 
 async function deleteSession(id: number) {
@@ -1941,6 +1947,12 @@ defineExpose({
   focusInput,
   /** 从知识库页发起问答：打开本会话的知识库开关并设范围，聚焦输入框 */
   startKbAsk,
+  // ---- 知识库问答（view 形态左栏的「知识库」标识与范围下拉经此驱动）----
+  kbOn,
+  kbScopeOptions,
+  kbScopeValue,
+  kbScopeLabel,
+  onKbScopeSelect,
   // ---- 工作区（ADR 0018）：侧栏左栏的选择器与列表经此驱动 ----
   workspaces,
   activeWorkspaceId,
@@ -1967,19 +1979,29 @@ defineExpose({
     <div v-if="!isWindow && !isView" class="resize-h" @mousedown="onResizeDown"></div>
 
     <div class="cp-header">
-      <!-- 工作区切换器（ADR 0018）：抽屉 / 独立窗形态放头部；侧栏视图形态在左栏顶部另有一个 -->
-      <WorkspaceSwitcher
-        v-if="!isView"
-        :workspaces="workspaces"
-        :model-value="activeWorkspaceId"
-        @update:model-value="switchWorkspace"
-        @create="createWorkspace"
-        @open-dir="openWorkspaceDir"
-        @rename="renameWorkspace"
-        @relocate="relocateWorkspace"
-        @delete="deleteWorkspace"
-        @rebuild-default="rebuildDefaultWorkspaceDir"
-      />
+      <!-- 工作区切换器（ADR 0018）：抽屉 / 独立窗形态放头部；侧栏视图形态在左栏顶部另有一个。
+           知识库问答会话时显示「知识库」标识（非独立工作区）：下拉切换知识库范围 -->
+      <template v-if="!isView">
+        <KbScopeSwitcher
+          v-if="kbOn"
+          :options="kbScopeOptions"
+          :model-value="kbScopeValue"
+          :scope-label="kbScopeLabel"
+          @update:model-value="onKbScopeSelect"
+        />
+        <WorkspaceSwitcher
+          v-else
+          :workspaces="workspaces"
+          :model-value="activeWorkspaceId"
+          @update:model-value="switchWorkspace"
+          @create="createWorkspace"
+          @open-dir="openWorkspaceDir"
+          @rename="renameWorkspace"
+          @relocate="relocateWorkspace"
+          @delete="deleteWorkspace"
+          @rebuild-default="rebuildDefaultWorkspaceDir"
+        />
+      </template>
       <div class="cp-title" :title="currentWorkspace ? `${currentTitle}\n工作区：${currentWorkspace.path}` : currentTitle">{{ currentTitle }}</div>
       <!-- 平台剩余积分（#t47）：只在用平台入口时显示；点按去账号页兑换。
            每回合结束 refreshCredits 随结算刷新，本地不做推算 -->
@@ -2386,6 +2408,7 @@ defineExpose({
         <span>本次会话将检索知识库 · {{ kbScopeLabel }}</span>
         <span class="cp-kb-mode" :class="{ hybrid: kbVectorStatus?.hybridAvailable }">{{ kbModeLabel }}</span>
       </div>
+      <div class="cp-input-box">
       <textarea
         ref="inputEl"
         v-model="input"
@@ -2469,6 +2492,7 @@ defineExpose({
           <Send :size="13" />
           发送
         </button>
+      </div>
       </div>
     </div>
 
@@ -3356,30 +3380,45 @@ defineExpose({
   gap: 8px;
   background: var(--bg-card);
 }
+/* 输入框整体（textarea + 底部工具条都在这个圆角框内） */
+.cp-input-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 8px 6px;
+  background: var(--input-bg);
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  transition: border-color 150ms ease-out, box-shadow 150ms ease-out;
+}
+.cp-input-box:focus-within {
+  border-color: var(--brand-500);
+  box-shadow: 0 0 0 3px var(--brand-glow);
+}
 .cp-input textarea {
   width: 100%;
   height: 52px;
   min-height: 40px;
   max-height: 132px;
   resize: none;
-  background: var(--input-bg);
-  border: 1px solid var(--border-soft);
-  border-radius: 10px;
-  padding: 9px 11px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 2px 4px 0;
   font-size: 0.8125rem;
   font-family: inherit;
   color: var(--text-1);
   outline: none;
-  transition: border-color 150ms ease-out, box-shadow 150ms ease-out;
 }
 .cp-input textarea:focus {
-  border-color: var(--brand-500);
-  box-shadow: 0 0 0 3px var(--brand-glow);
+  border-color: transparent;
+  box-shadow: none;
 }
 .cp-input-bar {
   display: flex;
   align-items: center;
   gap: 8px;
+  padding: 0 2px;
 }
 /* 生成中的进行中动效落在停止键上：方块图标脉冲呼吸（进行中一眼可见），
    不再需要「生成中…」文字提示；系统「减少动态效果」时被 style.css 全局降级 */

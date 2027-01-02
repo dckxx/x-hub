@@ -200,6 +200,9 @@ const bodyEl = ref<HTMLElement | null>(null)
 const inputEl = ref<HTMLTextAreaElement | null>(null)
 // 内容区不在底部时显示「跳到底部」按钮
 const showJumpBtn = ref(false)
+/** 是否跟随底部：用户上翻后为 false（新内容不抢滚动）；滚回底部附近 / 强制滚动后恢复 true。
+ *  不能用「内容变高后的距离」判断（审批卡片 / 长工具结果一出现就 >80px，会被误判成用户上翻）。 */
+let followBottom = true
 // 新建 / 切换对话下拉菜单
 const menuOpen = ref(false)
 const menuPos = ref({ x: 0, y: 0, width: 0, openUp: false })
@@ -1235,7 +1238,9 @@ async function send() {
           summary: '',
           detail: '',
         })
-        scrollToBottom()
+        // 等待确认：强制展开该回合过程区并滚到底部，保证确认卡片可见
+        turnOpen.value[e.turnId] = true
+        scrollToBottom(true)
       } else if (e.type === 'toolResult') {
         if (cross || stopped) return
         const card = findCard(e.callId)
@@ -1373,13 +1378,11 @@ function scrollToBottom(force = false) {
     if (force) {
       el.scrollTop = el.scrollHeight
       showJumpBtn.value = false
-    } else {
-      // 接近底部时才自动跟随，避免用户上翻查看时被打断
-      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80
-      if (nearBottom) {
-        el.scrollTop = el.scrollHeight
-        showJumpBtn.value = false
-      }
+      followBottom = true
+    } else if (followBottom) {
+      // 之前在底部附近（或跟随中）才自动跟随，避免用户上翻查看时被打断
+      el.scrollTop = el.scrollHeight
+      showJumpBtn.value = false
     }
   })
 }
@@ -1388,7 +1391,9 @@ function scrollToBottom(force = false) {
 function onBodyScroll() {
   const el = bodyEl.value
   if (!el) return
-  showJumpBtn.value = el.scrollHeight - el.scrollTop - el.clientHeight > 40
+  const gap = el.scrollHeight - el.scrollTop - el.clientHeight
+  followBottom = gap < 80
+  showJumpBtn.value = gap > 40
 }
 
 // ---- Markdown 渲染（代码块深色框 + 语言标签 + 复制按钮）----
@@ -1726,6 +1731,7 @@ function scheduleStreamRender() {
     lastRenderAt = performance.now()
     streamHtml.value = renderMd(streamingContent.value)
     reasoningView.value = streamingReasoning.value
+    scrollToBottom()
   }, delay)
 }
 // 结束/出错时清掉挂起的节流定时器，避免卸载后写入

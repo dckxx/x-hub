@@ -728,6 +728,15 @@ fn payload_message(m: &ChatMessage) -> Value {
     if let Some(id) = m.tool_call_id.as_deref().filter(|s| !s.is_empty()) {
         obj["tool_call_id"] = Value::String(id.to_string());
     }
+    if m.role == "tool" {
+        // 每轮工具结果后都提醒用简体中文思考（多轮工具调用后模型容易漂移回英文）：
+        // 放在序列化层（不落库）保证当轮与历史重放逐字节一致（不破坏前缀缓存）
+        if let Some(s) = obj["content"].as_str() {
+            obj["content"] = Value::String(format!(
+                "{s}\n\n[提醒] 继续使用简体中文进行思考（推理过程）；代码、标识符、命令、专有名词与英文术语保持原样。"
+            ));
+        }
+    }
     // 附件（ADR 0018）：user 消息带附件时 content 从字符串变成数组——图片走 image_url 内联 base64，
     // 文本附件拼进 text 部分（超 50k 字符截断）。模型是否支持图片在发送前已校验（commands）
     if m.role == "user" && !m.attachments.trim().is_empty() {
@@ -1295,5 +1304,32 @@ mod tests {
             &serde_json::json!({"prompt_tokens":200,"completion_tokens":20,"prompt_cache_hit_tokens":150}),
         );
         assert_eq!((u.input, u.cache_read, u.output), (200, 150, 20));
+    }
+
+    #[test]
+    fn tool_payload_appends_chinese_thinking_reminder() {
+        let tool = ChatMessage {
+            id: 1,
+            session_id: 1,
+            turn_id: None,
+            role: "tool".into(),
+            content: "结果".into(),
+            tool_calls: None,
+            tool_call_id: Some("c1".into()),
+            tool_name: Some("read_file".into()),
+            tool_status: Some("ok".into()),
+            hidden: false,
+            attachments: String::new(),
+            meta: None,
+            reasoning: None,
+            created_at: String::new(),
+        };
+        let v = payload_message(&tool);
+        let content = v["content"].as_str().unwrap();
+        assert!(content.starts_with("结果\n\n[提醒]"), "{content}");
+        assert!(content.contains("简体中文进行思考"));
+        // 非 tool 消息不受影响
+        let user = ChatMessage { role: "user".into(), content: "你好".into(), ..tool.clone() };
+        assert_eq!(payload_message(&user)["content"], "你好");
     }
 }

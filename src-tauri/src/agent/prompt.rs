@@ -133,10 +133,14 @@ fn kb_mode_prompt(label: &str) -> String {
     )
 }
 
-/// 每回合在用户消息前落一条的隐藏时间消息（`<system-reminder>` 包裹，模型据此知道「现在」；
-/// 界面不显示）。精度保持分钟：一条只出现一次，不再像 system 里那样跨分钟失效
+/// 每回合在用户消息前落一条的隐藏提醒（`<system-reminder>` 包裹）：时间 + 思考语言约束。
+/// 界面不显示。精度保持分钟：一条只出现一次，不再像 system 里那样跨分钟失效。
+/// 语言约束每回合都提醒（不只放 system）：长对话 / 多轮工具调用后模型容易把思考语言漂回英文。
 pub fn time_reminder_text(now: chrono::DateTime<chrono::Local>) -> String {
-    format!("<system-reminder>\n现在是 {}。\n</system-reminder>", time_text(now))
+    format!(
+        "<system-reminder>\n现在是 {}。\n继续使用简体中文进行思考（推理过程）；代码、标识符、命令、专有名词与英文术语保持原样。\n</system-reminder>",
+        time_text(now)
+    )
 }
 
 /// 时间行：`2026-08-29 星期六 14:32`
@@ -224,7 +228,9 @@ mod tests {
     fn time_reminder_is_wrapped_and_minute_precision() {
         let now = chrono::Local.with_ymd_and_hms(2026, 8, 29, 14, 32, 0).unwrap();
         let t = time_reminder_text(now);
-        assert!(t.starts_with("<system-reminder>\n现在是 2026-08-29 星期六 14:32。\n</system-reminder>"));
+        assert!(t.starts_with("<system-reminder>\n现在是 2026-08-29 星期六 14:32。\n"));
+        assert!(t.contains("继续使用简体中文进行思考"), "每回合的时间提醒也要带思考语言约束：{t}");
+        assert!(t.ends_with("</system-reminder>"));
     }
 
     /// 「要不要查」的前置闸门（2026-10-21 修「随便说什么都去翻笔记/待办」）：

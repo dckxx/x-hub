@@ -2519,7 +2519,8 @@ defineExpose({
             <div class="ctx-bar-fill" :style="{ width: ctxPct + '%' }"></div>
           </div>
           <div v-if="ctxToolTokens > 0" class="ctx-pop-sub" title="工具定义 schema + 历史工具调用与结果（估算 tokens）">
-            工具调用占用 <b>~{{ fmtTokens(ctxToolTokens) }} tokens</b>
+            <span>工具</span>
+            <b>~{{ fmtTokens(ctxToolTokens) }} tokens</b>
           </div>
         </div>
       </Teleport>
@@ -3586,6 +3587,10 @@ defineExpose({
   transition: width 0.2s ease;
 }
 .ctx-pop-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   margin-top: 8px;
   padding-top: 6px;
   border-top: 1px dashed var(--border-soft);

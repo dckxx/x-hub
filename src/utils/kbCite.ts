@@ -28,8 +28,21 @@ export function extractKbCitationIds(text: string): number[] {
   return ids
 }
 
+/** marked 已经把标题里的字符转成 HTML 实体（如 & → &amp;），替换前先解码一次再重新转义，
+ *  避免出现 R&amp;amp;D 这种双重转义 */
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+}
+
 export function replaceKbCitations(sanitizedHtml: string): string {
-  return sanitizedHtml.replace(/\[\[kb:(\d+)\|([^\]]+)\]\]/g, (_m, id: string, title: string) => {
-    return `<button type="button" class="kb-cite" data-kb-chunk="${id}" title="打开原文并定位到片段">${escapeKbCiteTitle(title)}</button>`
+  return sanitizedHtml.replace(/\[\[kb:(\d+)\|([^\]]+)\]\]/g, (_m, id: string, rawTitle: string) => {
+    const num = Number(id)
+    if (!Number.isSafeInteger(num) || num <= 0) return _m
+    return `<button type="button" class="kb-cite" data-kb-chunk="${num}" title="打开原文并定位到片段">${escapeKbCiteTitle(decodeHtmlEntities(rawTitle))}</button>`
   })
 }

@@ -7,6 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rusqlite::OptionalExtension;
 use tauri::{Emitter, Manager};
 
 use super::parse::{self, ParsedContent};
@@ -163,10 +164,11 @@ async fn process_ingest(app: &tauri::AppHandle, doc_id: i64) -> Result<(), Strin
             if repo::get_document(&conn, doc_id).map_err(|e| e.to_string())?.is_some() {
                 repo::mark_needs_ocr(&conn, doc_id, page_count).map_err(|e| e.to_string())?;
                 // 没有可检索片段：向量/上下文保持 none，不进入后续队列
-                let _ = conn.execute(
+                conn.execute(
                     "UPDATE kb_documents SET vector_state='none', context_state='none' WHERE id=?1",
                     rusqlite::params![doc_id],
-                );
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
         Ok(IngestResult::Parsed { title, page_count, drafts }) => {
@@ -322,7 +324,7 @@ async fn process_context(app: &tauri::AppHandle, doc_id: i64) -> Result<(), Stri
     if !cfg.knowledge_context_enabled {
         let state = app.state::<DbState>();
         let conn = state.0.lock().map_err(|e| e.to_string())?;
-        let _ = repo::set_context_state(&conn, doc_id, "stale", "");
+        repo::set_context_state(&conn, doc_id, "stale", "").map_err(|e| e.to_string())?;
         notify(app);
         return Ok(());
     }
@@ -331,11 +333,13 @@ async fn process_context(app: &tauri::AppHandle, doc_id: i64) -> Result<(), Stri
         Err(e) => {
             let state = app.state::<DbState>();
             let conn = state.0.lock().map_err(|e| e.to_string())?;
-            let _ = repo::set_context_state(&conn, doc_id, "failed", &e);
+            repo::set_context_state(&conn, doc_id, "failed", &e).map_err(|e| e.to_string())?;
             notify(app);
             return Ok(());
         }
     };
+    // 记录开始生成时的模型身份：生成期间换模型 / 关闭开关则中止，不能按旧模型写 ready
+    let start_model = (model.id.clone(), model.base_url.clone(), model.model.clone());
     let (chunks, title) = {
         let state = app.state::<DbState>();
         let conn = state.0.lock().map_err(|e| e.to_string())?;
@@ -346,8 +350,42 @@ async fn process_context(app: &tauri::AppHandle, doc_id: i64) -> Result<(), Stri
     let mut first_error: Option<String> = None;
     let total = chunks.len();
     for (i, c) in chunks.iter().enumerate() {
-        if !c.context_prefix.trim().is_empty() {
-            continue;
+        // 每块处理前以库里的当前状态为准：块被删除 / 重索引（id 已换）就放弃本轮；
+        // 已有前缀（上一轮生成过 / 并发任务写过）就跳过——不能用开头的快照判断
+        {
+            let state = app.state::<DbState>();
+            let conn = state.0.lock().map_err(|e| e.to_string())?;
+            let cur: Option<String> = conn
+                .query_row(
+                    "SELECT context_prefix FROM kb_chunks WHERE id = ?1",
+                    rusqlite::params![c.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            match cur {
+                None => return Ok(()),
+                Some(p) if !p.trim().is_empty() => continue,
+                Some(_) => {}
+            }
+        }
+        // 生成期间配置变化（关闭上下文开关 / 换模型）：中止并把状态留给下次，不按旧模型写 ready
+        {
+            let cfg_now = crate::config::load();
+            let same_model = cfg_now.knowledge_context_enabled
+                && pick_context_model(&cfg_now)
+                    .map(|m| (m.id, m.base_url, m.model) == start_model)
+                    .unwrap_or(false);
+            if !same_model {
+                let state = app.state::<DbState>();
+                let conn = state.0.lock().map_err(|e| e.to_string())?;
+                if repo::get_document(&conn, doc_id).map_err(|e| e.to_string())?.is_some() {
+                    repo::set_context_state(&conn, doc_id, "stale", "").map_err(|e| e.to_string())?;
+                }
+                drop(conn);
+                notify(app);
+                return Ok(());
+            }
         }
         let prev = if i > 0 { chunks[i - 1].text.as_str() } else { "" };
         let next = if i + 1 < total { chunks[i + 1].text.as_str() } else { "" };
@@ -358,7 +396,7 @@ async fn process_context(app: &tauri::AppHandle, doc_id: i64) -> Result<(), Stri
                 // 若用户中途重新索引/删除：当前 chunk 已不存在则放弃，避免把前缀写错行
                 let exists: i64 = conn
                     .query_row("SELECT COUNT(*) FROM kb_chunks WHERE id = ?1", rusqlite::params![c.id], |r| r.get(0))
-                    .unwrap_or(0);
+                    .map_err(|e| e.to_string())?;
                 if exists == 0 {
                     return Ok(());
                 }
@@ -383,8 +421,20 @@ async fn process_context(app: &tauri::AppHandle, doc_id: i64) -> Result<(), Stri
         repo::clear_vectors_for_doc(&conn, doc_id).map_err(|e| e.to_string())?;
         let vstate = if crate::embedding::is_ready(&cfg) { "pending" } else { "none" };
         repo::set_vector_state(&conn, doc_id, vstate, "").map_err(|e| e.to_string())?;
+        // 收尾时统计仍缺前缀的可检索块：生成期间有块被清空 / 新加（如用户又点了生成）时
+        // 保持 pending 让 worker 继续补齐，不能标 ready 假装完成
+        let missing_prefix: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM kb_chunks WHERE document_id = ?1 AND is_parent = 0 AND TRIM(context_prefix) = ''",
+                rusqlite::params![doc_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
         match &first_error {
             Some(e) => repo::set_context_state(&conn, doc_id, "failed", e).map_err(|e| e.to_string())?,
+            None if missing_prefix > 0 => {
+                repo::set_context_state(&conn, doc_id, "pending", "").map_err(|e| e.to_string())?;
+            }
             None => repo::set_context_state(&conn, doc_id, "ready", "").map_err(|e| e.to_string())?,
         }
     }
@@ -404,7 +454,7 @@ async fn process_vector(app: &tauri::AppHandle, doc_id: i64) -> Result<(), Strin
     let Some(model_key) = crate::embedding::current_model_key(&cfg) else {
         let state = app.state::<DbState>();
         let conn = state.0.lock().map_err(|e| e.to_string())?;
-        let _ = repo::set_vector_state(&conn, doc_id, "none", "");
+        repo::set_vector_state(&conn, doc_id, "none", "").map_err(|e| e.to_string())?;
         notify(app);
         return Ok(());
     };
@@ -412,13 +462,35 @@ async fn process_vector(app: &tauri::AppHandle, doc_id: i64) -> Result<(), Strin
     if chunks.is_empty() {
         let state = app.state::<DbState>();
         let conn = state.0.lock().map_err(|e| e.to_string())?;
-        let _ = repo::set_vector_state(&conn, doc_id, "none", "");
+        repo::set_vector_state(&conn, doc_id, "none", "").map_err(|e| e.to_string())?;
         notify(app);
         return Ok(());
     }
     let mut all: Vec<(i64, Vec<f32>)> = Vec::with_capacity(chunks.len());
     let mut error: Option<String> = None;
     for batch in chunks.chunks(16) {
+        // 每批请求前确认：文档还在且 ready、分块未换、Embedding 模型没变——
+        // 否则立刻停止（不再为已删除 / 已重索引 / 已换模型的文档继续请求付费接口）
+        {
+            let state = app.state::<DbState>();
+            let conn = state.0.lock().map_err(|e| e.to_string())?;
+            let still_ready = repo::get_document(&conn, doc_id)
+                .map_err(|e| e.to_string())?
+                .is_some_and(|d| d.status == "ready");
+            let now_chunks = repo::list_searchable_chunks(&conn, doc_id).map_err(|e| e.to_string())?;
+            let same_chunks = now_chunks.len() == chunks.len()
+                && now_chunks.iter().zip(chunks.iter()).all(|(a, b)| a.id == b.id);
+            drop(conn);
+            if !still_ready || !same_chunks {
+                notify(app);
+                return Ok(());
+            }
+        }
+        if crate::embedding::current_model_key(&crate::config::load()).as_deref() != Some(model_key.as_str()) {
+            log::info!("[知识库] 向量化期间 Embedding 配置已变化，中止本轮 id={doc_id}");
+            notify(app);
+            return Ok(());
+        }
         let texts: Vec<String> = batch
             .iter()
             .map(|c| super::retrieval_text(&c.context_prefix, &c.heading, &c.text))
@@ -476,7 +548,7 @@ async fn process_vector(app: &tauri::AppHandle, doc_id: i64) -> Result<(), Strin
         return Ok(());
     }
     if let Err(e) = repo::replace_doc_vectors(&conn, doc_id, &model_key, dim, &all) {
-        let _ = repo::set_vector_state(&conn, doc_id, "failed", &e.to_string());
+        repo::set_vector_state(&conn, doc_id, "failed", &e.to_string()).map_err(|e| e.to_string())?;
     } else {
         repo::set_vector_state(&conn, doc_id, "ready", "").map_err(|e| e.to_string())?;
         log::info!("[知识库] 向量化完成: id={} chunks={}", doc_id, all.len());

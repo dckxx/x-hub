@@ -770,7 +770,7 @@ const modelOptions = computed(() => {
   for (const m of models.value) {
     if (isPlatformModel(m)) continue
     // 向量 / 重排模型不进 AI 对话模型下拉
-    if ((m.model_type ?? 'chat') !== 'chat') continue
+    if ((m.model_type || 'chat') !== 'chat') continue
     // value 用模型**条目 id**而不是模型名：两个供应商可以提供同名模型（两个中转站都有
     // gpt-4o），用名字做 value 下拉里两项会同时高亮、后端 pick_chat_model 也只能命中
     // 第一条（2026-12-16 修）。会话/全局记忆随之存 id；老数据存的模型名按名字兼容解析
@@ -786,7 +786,9 @@ const hasModels = computed(() => modelOptions.value.length > 0)
 function modelKeyOf(stored: string): string {
   if (!stored) return ''
   if (stored === PLATFORM_ENTRY_NAME) return PLATFORM_ENTRY_NAME
-  const m = models.value.find((x) => x.id === stored) ?? models.value.find((x) => x.name === stored)
+  // 只认聊天模型：向量 / 重排模型条目不能成为对话模型（旧会话/旧默认值指向它们时按未命中回落）
+  const chat = models.value.filter((x) => isPlatformModel(x) || (x.model_type || 'chat') === 'chat')
+  const m = chat.find((x) => x.id === stored) ?? chat.find((x) => x.name === stored)
   if (!m) return ''
   return isPlatformModel(m) ? PLATFORM_ENTRY_NAME : m.id
 }
@@ -801,7 +803,9 @@ function sessionModelValue(stored: string): string {
 
 // 默认选中项：默认模型是平台条目（或只有平台条目）时用平台入口
 function defaultModelName(): string {
-  const def = models.value.find((m) => m.is_default)
+  const def = models.value.find(
+    (m) => m.is_default && (isPlatformModel(m) || (m.model_type || 'chat') === 'chat'),
+  )
   if (def) return isPlatformModel(def) ? PLATFORM_ENTRY_NAME : def.id
   return modelOptions.value[0]?.value ?? ''
 }

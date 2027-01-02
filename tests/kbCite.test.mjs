@@ -30,3 +30,16 @@ test('普通文字与数字方括号不被误替换', () => {
   const html = '<p>参见 [kb:12] 与 [[kb:x|y]] 都不是合法引用 token</p>'
   assert.equal(replaceKbCitations(html), html)
 })
+
+test('已转义的标题不会双重转义（marked 渲染后的管线）', () => {
+  // marked 会把标题里的 & 与 < > 转成实体，替换时先解码再转义一次
+  const html = '<p>[[kb:12|R&amp;D &lt;v2&gt;]]</p>'
+  const out = replaceKbCitations(html)
+  assert.ok(out.includes('>R&amp;D &lt;v2&gt;</button>'), out)
+  assert.ok(!out.includes('&amp;amp;'), out)
+})
+
+test('越界或非安全整数 id 不生成按钮', () => {
+  const html = '<p>[[kb:99999999999999999999|x]]</p>'
+  assert.equal(replaceKbCitations(html), html)
+})

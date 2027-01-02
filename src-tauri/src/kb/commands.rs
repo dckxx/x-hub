@@ -411,9 +411,16 @@ async fn fetch_url_html(url: &str) -> Result<(String, String, String), String> {
         .unwrap_or("text/html; charset=utf-8")
         .to_string();
     let final_url = resp.url().to_string();
-    let bytes = resp.bytes().await.map_err(|e| format!("读取网页内容失败：{e}"))?;
-    if bytes.len() > URL_FETCH_MAX_BYTES {
-        return Err("网页内容超过 10 MB 上限".into());
+    // 流式读取并实时限额：服务器不给 Content-Length 时也不能把超大响应整段读进内存
+    use futures_util::StreamExt;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("读取网页内容失败：{e}"))?;
+        if bytes.len() + chunk.len() > URL_FETCH_MAX_BYTES {
+            return Err("网页内容超过 10 MB 上限".into());
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let html = super::parse::decode_html(&bytes, &content_type);
     Ok((html, content_type, final_url))

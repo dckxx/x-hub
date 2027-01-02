@@ -5437,8 +5437,10 @@ const WORKSPACE_VIEWABLE_EXTS: &[&str] = &[
     "html", "htm",
     // 结构化文本 / 代码
     "json", "jsonc", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
-    "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rs", "go", "java", "kt", "c", "h", "cpp", "hpp",
-    "cs", "rb", "php", "sql", "css", "scss", "less", "vue",
+    // 注意：js/mjs/cjs/ts/tsx/jsx/py/php/rb/sql 等脚本类会被系统关联到解释器（WScript / Python / PHP…），
+    // 点开等于执行 AI 写的代码——不放进白名单，只能走「在文件夹中显示」手动处理
+    "rs", "go", "java", "kt", "c", "h", "cpp", "hpp",
+    "cs", "css", "scss", "less", "vue",
     // 校验和 / 签名类文本
     "sha256", "sha512", "sha1", "md5", "sig", "asc",
     // 归档与磁盘映像（打开后由系统归档工具 / 资源管理器处理，不直接执行）
@@ -5469,7 +5471,7 @@ pub fn open_workspace_file(state: State<'_, DbState>, workspace_id: i64, path: S
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    if !ext.is_empty() && !WORKSPACE_VIEWABLE_EXTS.contains(&ext.as_str()) {
+    if ext.is_empty() || !WORKSPACE_VIEWABLE_EXTS.contains(&ext.as_str()) {
         return Err(format!("为安全起见不直接打开 .{ext} 文件（可能被执行而不是查看）；请在工作区目录里手动处理"));
     }
     // 打开校验过的真实路径（而不是前端传来的原始字串）：校验与打开之间不留间隙
@@ -5546,6 +5548,34 @@ const TEXT_EXTS: &[&str] = &[
 /// 附件落盘目录：<数据根>/chat-attachments/<session_id>/（asset 协议白名单子目录，界面可预览图片）
 fn chat_attach_dir(session_id: i64) -> std::path::PathBuf {
     crate::paths::data_root().join("chat-attachments").join(session_id.to_string())
+}
+
+/// 校验前端传来的附件列表：path 必须位于本会话的 `chat-attachments/<session_id>/` 目录内
+///（canonicalize 后比对，防 `..` / 符号链接逃逸），kind 只能是 image / text，实际大小不超过上限。
+/// 不校验的话 `attachment_content` 会按任意路径读文件并拼进/外发到模型请求。
+fn validate_attachments(session_id: i64, list: &[ChatAttachment]) -> Result<(), String> {
+    if list.len() > ATTACH_MAX_COUNT {
+        return Err(format!("一条消息最多 {ATTACH_MAX_COUNT} 个附件"));
+    }
+    if list.is_empty() {
+        return Ok(());
+    }
+    let dir = chat_attach_dir(session_id);
+    let dir_c = std::fs::canonicalize(&dir).map_err(|_| "附件目录不存在".to_string())?;
+    for a in list {
+        if a.kind != "image" && a.kind != "text" {
+            return Err(format!("不支持的附件类型：{}", a.kind));
+        }
+        let p = std::fs::canonicalize(&a.path).map_err(|_| format!("附件不存在：{}", a.name))?;
+        if !p.starts_with(&dir_c) {
+            return Err(format!("附件路径不合法：{}", a.name));
+        }
+        let meta = std::fs::metadata(&p).map_err(|_| format!("附件不存在：{}", a.name))?;
+        if meta.len() as usize > ATTACH_MAX_BYTES {
+            return Err(format!("附件 {} 超过上限（{} MB）", a.name, ATTACH_MAX_BYTES / 1024 / 1024));
+        }
+    }
+    Ok(())
 }
 
 /// 附件类型判定 + 落盘：一期只收图片（image）与 UTF-8 文本（text），其它类型拒绝并说明
@@ -5778,6 +5808,9 @@ fn pick_chat_model(
         .find(|m| m.id == session_model_name)
         .or_else(|| models.iter().filter(|m| is_chat(m)).find(|m| m.name == session_model_name))
         .or_else(|| models.iter().filter(|m| is_chat(m)).find(|m| m.is_default))
+        // 默认模型可能被旧数据自动分类成向量 / 重排模型：再回落到第一个聊天模型，
+        // 不能因为「默认模型不是聊天」就报未配置任何对话模型
+        .or_else(|| models.iter().filter(|m| is_chat(m)).next())
         .cloned()
         .ok_or_else(|| "未配置任何对话模型，请先在对话设置中添加".to_string())
 }
@@ -5838,7 +5871,7 @@ pub fn get_chat_models() -> Result<Vec<ChatModelConfig>, String> {
     let mut migrated = false;
     for m in &mut models {
         let t = m.model_type.trim();
-        if t.is_empty() || t == "chat" {
+        if t.is_empty() {
             let guess = crate::chat::classify_model_type(if m.model.trim().is_empty() { &m.name } else { &m.model });
             if guess != "chat" {
                 m.model_type = guess.to_string();
@@ -5851,15 +5884,37 @@ pub fn get_chat_models() -> Result<Vec<ChatModelConfig>, String> {
         let mut cfg = config::load();
         for m in cfg.chat_models.iter_mut() {
             let t = m.model_type.trim();
-            if t.is_empty() || t == "chat" {
+            if t.is_empty() {
                 let guess = crate::chat::classify_model_type(if m.model.trim().is_empty() { &m.name } else { &m.model });
                 if guess != "chat" {
                     m.model_type = guess.to_string();
                 }
             }
         }
+        // 默认模型若被改成了向量 / 重排模型，把 is_default 转给第一个聊天模型
+        let is_chat = |m: &ChatModelConfig| {
+            let t = m.model_type.trim();
+            t.is_empty() || t == "chat"
+        };
+        if !cfg.chat_models.iter().any(|m| m.is_default && is_chat(m)) {
+            if let Some(i) = cfg.chat_models.iter().position(|m| is_chat(m)) {
+                for m in cfg.chat_models.iter_mut() {
+                    m.is_default = false;
+                }
+                cfg.chat_models[i].is_default = true;
+            }
+        }
         if let Err(e) = config::save(&cfg) {
             log::warn!("旧模型类型自动分类落盘失败（仅影响显示，下次保存会重试）：{e}");
+        }
+        // 本地 models 的默认标记同步转移，返回给前端的显示与落盘一致
+        if !models.iter().any(|m| m.is_default && is_chat(m)) {
+            if let Some(i) = models.iter().position(|m| is_chat(m)) {
+                for m in models.iter_mut() {
+                    m.is_default = false;
+                }
+                models[i].is_default = true;
+            }
         }
     }
     // 平台模型的 base_url 以内置服务端地址为准（见 chat::platform_base_url 注释）：
@@ -6417,7 +6472,7 @@ impl crate::agent::turn::ModelInvoke for AgentStreamInvoke {
         &mut self,
         msgs: Vec<crate::models::ChatMessage>,
         tools: Option<Vec<serde_json::Value>>,
-        _cb: crate::agent::turn::ChunkCb<'a>,
+        cb: crate::agent::turn::ChunkCb<'a>,
     ) -> crate::agent::turn::InvokeFuture<'a> {
         let model = self.model.clone();
         let turn_id = self.turn_id.clone();
@@ -6432,8 +6487,9 @@ impl crate::agent::turn::ModelInvoke for AgentStreamInvoke {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err("已中断".into());
                 }
-                ch.send(crate::chat::ChatStreamEvent::Chunk { content: delta })
-                    .map_err(|e| e.to_string())
+                // 正文经 turn 循环的 on_chunk 转发：既发 Chunk 事件，也让循环知道已流出正文
+                //（溢出重试要靠这个判断，不能再绕过 cb 直接 send）
+                cb(delta)
             };
             let cancelled_r = flag.clone();
             let ch_r = ch.clone();
@@ -6766,18 +6822,27 @@ async fn build_agent_history(
     };
     {
         let conn = state.0.lock().map_err(|e| e.to_string())?;
-        let note_id = match crate::repo::note::upsert_memory_note(&conn, session.memory_note_id, &memory_title, &summary) {
-            Ok(id) => id,
-            Err(e) => {
-                log::warn!("[agent:{turn_id}] 记忆笔记写入失败，仅保留 compacted_summary 副本：{e}");
-                0
+        let cur = chat::get_session(&conn, session_id).map_err(err_str)?;
+        if before_msg_id < cur.compacted_before_msg_id {
+            // 并发回合已把摘要边界推进得更远：本次摘要过期，不覆盖笔记与摘要
+            log::warn!(
+                "[agent:{turn_id}] 摘要边界已被并发回合推进（{before_msg_id} < {}），跳过写回",
+                cur.compacted_before_msg_id
+            );
+        } else {
+            let note_id = match crate::repo::note::upsert_memory_note(&conn, session.memory_note_id, &memory_title, &summary) {
+                Ok(id) => id,
+                Err(e) => {
+                    log::warn!("[agent:{turn_id}] 记忆笔记写入失败，仅保留 compacted_summary 副本：{e}");
+                    0
+                }
+            };
+            chat::set_compaction_with_note(&conn, session_id, &summary, before_msg_id, note_id).map_err(err_str)?;
+            if note_id != 0 {
+                // 记忆笔记已写入：广播速记刷新，否则已打开的速记视图看不到新摘要，还可能用旧内容覆盖
+                drop(conn);
+                let _ = app.emit("notes-changed", ());
             }
-        };
-        chat::set_compaction_with_note(&conn, session_id, &summary, before_msg_id, note_id).map_err(err_str)?;
-        if note_id != 0 {
-            // 记忆笔记已写入：广播速记刷新，否则已打开的速记视图看不到新摘要，还可能用旧内容覆盖
-            drop(conn);
-            let _ = app.emit("notes-changed", ());
         }
     }
     let _ = on_event.send(crate::chat::ChatStreamEvent::Compacted {
@@ -6928,15 +6993,24 @@ impl AgentCompactor<'_> {
         };
         {
             let conn = self.state.0.lock().map_err(|e| e.to_string())?;
-            let note_id = match note::upsert_memory_note(&conn, memory_note_id, &memory_title, &summary) {
-                Ok(id) => id,
-                Err(e) => {
-                    log::warn!("[agent:{}] 记忆笔记写入失败，仅保留 compacted_summary 副本：{e}", self.turn_id);
-                    0
-                }
-            };
-            chat::set_compaction_with_note(&conn, self.session_id, &summary, before_msg_id, note_id)
-                .map_err(err_str)?;
+            let cur = chat::get_session(&conn, self.session_id).map_err(err_str)?;
+            if before_msg_id < cur.compacted_before_msg_id {
+                // 并发回合已把摘要边界推进得更远：本次摘要过期，不覆盖笔记与摘要
+                log::warn!(
+                    "[agent:{}] 摘要边界已被并发回合推进（{before_msg_id} < {}），跳过写回",
+                    self.turn_id, cur.compacted_before_msg_id
+                );
+            } else {
+                let note_id = match note::upsert_memory_note(&conn, memory_note_id, &memory_title, &summary) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        log::warn!("[agent:{}] 记忆笔记写入失败，仅保留 compacted_summary 副本：{e}", self.turn_id);
+                        0
+                    }
+                };
+                chat::set_compaction_with_note(&conn, self.session_id, &summary, before_msg_id, note_id)
+                    .map_err(err_str)?;
+            }
         }
         let _ = self.on_event.send(crate::chat::ChatStreamEvent::Compacted {
             turn_id: self.turn_id.to_string(),
@@ -7044,6 +7118,7 @@ pub async fn send_agent_message(
     if attachments.len() > ATTACH_MAX_COUNT {
         return Err(format!("一条消息最多 {ATTACH_MAX_COUNT} 个附件"));
     }
+    validate_attachments(session_id, &attachments)?;
     if attachments.iter().any(|a| a.kind == "image") {
         let m0 = pick_chat_model(&config::load().chat_models, &session.model_name)?;
         if !m0.supports_vision {

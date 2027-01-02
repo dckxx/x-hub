@@ -79,7 +79,7 @@ pub fn view(cfg: &AppConfig) -> RerankSettingsView {
         base_url: cfg.rerank_base_url.clone(),
         model: cfg.rerank_model.clone(),
         has_api_key: get_api_key().is_some()
-            || crate::chat::api_key_for_base_url(&cfg.rerank_base_url).is_some(),
+            || crate::chat::api_key_for_provider(&cfg.rerank_provider_name, &cfg.rerank_base_url).is_some(),
         configured: is_configured(cfg),
     }
 }
@@ -176,7 +176,7 @@ pub async fn test_rerank(input: &RerankInput) -> RerankTestResult {
     }
     let key = if input.api_key.trim().is_empty() {
         // 先按 base_url 找供应商条目的 Key，找不到再回退 rerank 独立钥匙串
-        crate::chat::api_key_for_base_url(&base).or_else(get_api_key)
+        crate::chat::api_key_for_provider(&input.provider_name, &base).or_else(get_api_key)
     } else {
         Some(input.api_key.trim().to_string())
     };

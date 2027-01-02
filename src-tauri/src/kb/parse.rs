@@ -278,10 +278,19 @@ fn docx_heading_styles(styles_xml: Option<&str>) -> HashMap<String, u8> {
     map
 }
 
+/// DOCX 内部 XML 的解压上限：防压缩炸弹（100 MB 的 zip 解压出几 GB 的 XML 吃光内存）
+const MAX_DOCX_XML_BYTES: u64 = 64 * 1024 * 1024;
+
 fn zip_entry_string(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<String> {
     let mut f = zip.by_name(name).ok()?;
+    if f.size() > MAX_DOCX_XML_BYTES {
+        return None;
+    }
     let mut s = String::new();
-    f.read_to_string(&mut s).ok()?;
+    f.take(MAX_DOCX_XML_BYTES + 1).read_to_string(&mut s).ok()?;
+    if s.len() as u64 > MAX_DOCX_XML_BYTES {
+        return None;
+    }
     Some(s)
 }
 

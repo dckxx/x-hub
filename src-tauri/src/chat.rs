@@ -208,20 +208,31 @@ pub fn classify_model_type(name: &str) -> &'static str {
     "chat"
 }
 
-/// 按 base_url 从已保存的供应商模型条目里找 API Key（同一供应商的多个模型条目共享 Key）。
-/// embedding / rerank / 连通性探测这类只按 base_url 工作的功能用它兜底：供应商条目是 Key 的
-/// 真相源，用户在供应商里换了 Key 不必重新选择向量/重排模型。平台占位符不返回。
-pub fn api_key_for_base_url(base_url: &str) -> Option<String> {
+/// 按「供应商名称 + base_url」从已保存的供应商模型条目里找 API Key——与 `propagate_provider_keys`
+/// 的分组口径一致（同一 base_url 可能有多个账号，必须按名称区分）。embedding / rerank 这类
+/// 复用供应商配置的功能用它兜底：供应商条目是 Key 的真相源，用户换了 Key 不必重新选择模型。
+/// `provider_name` 为空时退化为只按 base_url 匹配（连通性探测等没有名称的场景）。
+/// 平台占位符不返回。
+pub fn api_key_for_provider(provider_name: &str, base_url: &str) -> Option<String> {
     let want = base_url.trim().trim_end_matches('/');
     if want.is_empty() {
         return None;
     }
+    let name = provider_name.trim();
     let cfg = config::load();
     cfg.chat_models
         .iter()
-        .filter(|m| m.base_url.trim().trim_end_matches('/') == want)
-        .find_map(|m| get_api_key(&m.id))
-        .filter(|k| k != PLATFORM_KEY_SENTINEL)
+        .filter(|m| {
+            m.base_url.trim().trim_end_matches('/') == want
+                && (name.is_empty() || m.provider_name.trim() == name)
+        })
+        .filter_map(|m| get_api_key(&m.id))
+        .find(|k| k != PLATFORM_KEY_SENTINEL)
+}
+
+/// 只按 base_url 兜底（无供应商名的场景，如设置页的连通性探测）
+pub fn api_key_for_base_url(base_url: &str) -> Option<String> {
+    api_key_for_provider("", base_url)
 }
 
 fn key_file_path() -> std::path::PathBuf {

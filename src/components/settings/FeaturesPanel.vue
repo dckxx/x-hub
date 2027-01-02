@@ -104,7 +104,7 @@ function providerLabel(m: ChatModelConfig): string {
 /** 配置值 → 自备模型条目：先按 id，再按模型名（老配置） */
 function findNoteModel(v: string): ChatModelConfig | undefined {
   const custom = noteModels.value.filter(
-    (m) => !isPlatformModel(m) && (m.model_type ?? 'chat') === 'chat',
+    (m) => !isPlatformModel(m) && (m.model_type || 'chat') === 'chat',
   )
   return custom.find((x) => x.id === v) ?? custom.find((x) => x.name === v)
 }
@@ -113,7 +113,7 @@ const noteSourceOptions = computed(() => {
   const providers: string[] = []
   for (const m of noteModels.value) {
     if (isPlatformModel(m)) continue
-    if ((m.model_type ?? 'chat') !== 'chat') continue
+    if ((m.model_type || 'chat') !== 'chat') continue
     const p = providerLabel(m)
     if (!providers.includes(p)) providers.push(p)
   }
@@ -142,7 +142,7 @@ const noteModelOptions = computed(() => {
   }
   if (src === 'auto') return []
   return noteModels.value
-    .filter((m) => !isPlatformModel(m) && (m.model_type ?? 'chat') === 'chat' && providerLabel(m) === src)
+    .filter((m) => !isPlatformModel(m) && (m.model_type || 'chat') === 'chat' && providerLabel(m) === src)
     .map((m) => ({ value: m.id, label: m.name }))
 })
 

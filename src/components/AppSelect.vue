@@ -58,7 +58,8 @@ function measureFit() {
     'position:fixed;left:-99999px;top:-99999px;visibility:hidden;white-space:nowrap;pointer-events:none;'
   probe.style.fontFamily = cs.fontFamily
   probe.style.fontSize = '0.8125rem'
-  probe.style.fontWeight = cs.fontWeight
+  // 选中项字重 600 是最宽情况，按它量才不会选中后溢出
+  probe.style.fontWeight = '600'
   probe.style.letterSpacing = cs.letterSpacing
   document.body.appendChild(probe)
   let maxLabel = 0
@@ -197,6 +198,7 @@ function onWindowClick() {
 }
 
 function onWindowResize() {
+  if (props.fitOptions) measureFit()
   if (open.value) positionMenu()
 }
 

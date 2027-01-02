@@ -56,7 +56,7 @@ function classifyModelType(id: string): 'chat' | 'embedding' | 'rerank' {
   return 'chat'
 }
 function modelTypeLabel(m: ChatModelConfig): string {
-  const t = (m.model_type ?? 'chat').trim()
+  const t = (m.model_type || 'chat').trim()
   return t === 'embedding' ? '向量' : t === 'rerank' ? '重排' : '聊天'
 }
 
@@ -681,7 +681,7 @@ function openGuide(url: string) {
                 :title="`${m.name}${m.is_default ? '（默认）' : ''}`"
               >
                 <span class="model-tag-name" :title="m.name">{{ m.name }}</span>
-                <span v-if="(m.model_type ?? 'chat') !== 'chat'" class="model-tag-type">{{ modelTypeLabel(m) }}</span>
+                <span v-if="(m.model_type || 'chat') !== 'chat'" class="model-tag-type">{{ modelTypeLabel(m) }}</span>
                 <button
                   class="model-tag-btn eye"
                   :class="{ on: !!m.supports_vision }"
@@ -692,7 +692,7 @@ function openGuide(url: string) {
                   <Eye :size="11" />
                 </button>
                 <button
-                  v-if="(m.model_type ?? 'chat') === 'chat'"
+                  v-if="(m.model_type || 'chat') === 'chat'"
                   class="model-tag-btn"
                   :class="{ on: !!(m.thinking_mode || m.extra_body) }"
                   :title="thinkingTitle(m)"
@@ -759,7 +759,7 @@ function openGuide(url: string) {
                 placeholder="如 128000；留空 / 0 = 使用全局压缩阈值"
               />
               <span class="ai-model-hint">
-                按模型真实窗口填写（如 128k 模型填 128000）。填写后自动压缩阈值 = 窗口 × 0.75 × 2 字符/token（留 25% 给输出与工具结果）；不填则用设置里的全局字符阈值。
+                按模型真实窗口填写（如 128k 模型填 128000）。填写后自动压缩阈值 = min(窗口 × 0.9, 窗口 − 32768) tokens × 2 字符/token（约 2 字符/token 估算；小于 32k 的窗口按 0.9 × 窗口）；不填则用设置里的全局字符阈值。
               </span>
             </div>
             <div class="ai-model-field">

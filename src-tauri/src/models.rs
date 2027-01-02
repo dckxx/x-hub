@@ -645,7 +645,9 @@ fn default_chat_kind() -> String {
 }
 
 fn default_model_type() -> String {
-    "chat".into()
+    // 空 = 旧数据 / 未显式分类（按聊天模型对待）；get_chat_models 首次读取时按名称自动分类并落盘。
+    // 显式的 "chat" 表示用户确认过的聊天模型，不再被自动分类覆盖。
+    String::new()
 }
 
 /// AI 对话会话

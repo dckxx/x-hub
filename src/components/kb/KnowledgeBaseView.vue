@@ -258,6 +258,10 @@ async function refreshCollections() {
     console.warn('读取知识库集合失败', e)
   }
 }
+const docsTruncated = ref(false)
+let disposed = false
+let detailSeq = 0
+
 async function refreshDocs() {
   if (!isTauri()) return
   const seq = ++docsSeq
@@ -270,10 +274,11 @@ async function refreshDocs() {
       kind: kind.value === 'all' ? null : kind.value,
       status: statusFilter.value,
       query: query.value.trim() || null,
-      limit: 500,
+      limit: 1000,
     })
     if (seq === docsSeq) {
       documents.value = list
+      docsTruncated.value = list.length >= 1000
       // 列表变化（筛选 / 搜索 / 删除）后，清掉已不在列表里的选择
       selectedDocIds.value = selectedDocIds.value.filter((id) => list.some((d) => d.id === id))
       moveMenuOpen.value = false
@@ -394,13 +399,15 @@ function scrollToChunk(ID: number | null) {
 }
 
 async function reloadDetail(id: number, scroll = false) {
+  const seq = ++detailSeq
   try {
     const d = await tauriApi.kbDocumentDetail(id)
-    if (detail.value?.document.id !== id && view.value === 'doc') return
+    if (seq !== detailSeq) return
     detail.value = d
     if (scroll) scrollToChunk(focusChunkId.value)
     if (!scroll && focusChunkId.value != null && !d.chunks.some((c) => c.id === focusChunkId.value)) focusChunkId.value = null
   } catch (e) {
+    if (seq !== detailSeq) return
     if (view.value === 'doc') {
       showToast(`读取资料详情失败：${String(e)}`)
       goBackToLibrary()
@@ -409,6 +416,7 @@ async function reloadDetail(id: number, scroll = false) {
 }
 
 async function openDocument(id: number, chunkId?: number | null) {
+  const seq = ++detailSeq
   view.value = 'doc'
   focusChunkId.value = chunkId ?? null
   detail.value = null
@@ -418,17 +426,21 @@ async function openDocument(id: number, chunkId?: number | null) {
     return
   }
   try {
-    detail.value = await tauriApi.kbDocumentDetail(id)
+    const d = await tauriApi.kbDocumentDetail(id)
+    if (seq !== detailSeq) return
+    detail.value = d
     await nextTick()
     if (chunkId != null) scrollToChunk(chunkId)
   } catch (e) {
+    if (seq !== detailSeq) return
     showToast(`读取资料详情失败：${String(e)}`)
     goBackToLibrary()
   } finally {
-    detailLoading.value = false
+    if (seq === detailSeq) detailLoading.value = false
   }
 }
 function goBackToLibrary() {
+  detailSeq++
   view.value = 'library'
   focusChunkId.value = null
   detail.value = null
@@ -833,15 +845,23 @@ function onGlobalKeydown(e: KeyboardEvent) {
 }
 
 onMounted(async () => {
+  disposed = false
   window.addEventListener('keydown', onGlobalKeydown, true)
   if (!isTauri()) {
     loadingInitial.value = false
     return
   }
   await refreshAll(false)
-  unlistenKb = await listen('kb-changed', () => scheduleRefresh())
+  if (disposed) return
+  // 注册在 await 之后：卸载可能已发生（切走视图），disposed 兜底把新监听立刻释放，避免泄漏
+  const unKb = await listen('kb-changed', () => scheduleRefresh())
+  if (disposed) {
+    unKb()
+    return
+  }
+  unlistenKb = unKb
   try {
-    unlistenDrop = await getCurrentWebview().onDragDropEvent((event) => {
+    const unDrop = await getCurrentWebview().onDragDropEvent((event) => {
       const ev = event.payload
       switch (ev.type) {
         case 'enter':
@@ -858,12 +878,15 @@ onMounted(async () => {
           break
       }
     })
+    if (disposed) unDrop()
+    else unlistenDrop = unDrop
   } catch {
     // 某些平台/预览环境不支持拖放事件
   }
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   window.removeEventListener('keydown', onGlobalKeydown, true)
   if (refreshTimer) window.clearTimeout(refreshTimer)
   if (searchTimer) window.clearTimeout(searchTimer)
@@ -998,6 +1021,7 @@ defineExpose({
           </div>
 
           <div class="kb-doc-list" :aria-busy="loadingDocs">
+            <div v-if="docsTruncated" class="kb-truncate-tip">资料较多，仅显示前 1000 份（可用搜索或筛选缩小范围）</div>
             <div v-if="loadingInitial" class="kb-empty">
               <Loader2 :size="22" class="kb-spin" />
               <p>正在加载知识库…</p>
@@ -1411,6 +1435,7 @@ defineExpose({
 .kb-clear-btn { border: none; background: transparent; color: var(--brand-500); font-size: 11.5px; cursor: pointer; padding: 2px 4px; }
 .kb-clear-btn:hover { text-decoration: underline; }
 .kb-doc-list { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 10px 8px; }
+.kb-truncate-tip { padding: 6px 10px; font-size: 11.5px; color: var(--text-3); }
 .kb-doc-row { display: flex; align-items: center; gap: 11px; min-height: 62px; padding: 9px 8px; border-radius: 10px; cursor: pointer; outline: none; }
 .kb-doc-row + .kb-doc-row { border-top: 1px solid color-mix(in srgb, var(--border-soft) 72%, transparent); }
 .kb-doc-row:hover, .kb-doc-row:focus-visible { background: var(--bg-card-soft); border-color: transparent; }

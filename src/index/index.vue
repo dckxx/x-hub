@@ -161,7 +161,10 @@ function onNavClick(id: ViewId) {
     return
   }
   // 用户主动从侧栏进入知识库 = 看资料库首页（不重放上一次引用跳转）
-  if (id === 'kb') kbOpenRequest.value = null
+  if (id === 'kb') {
+    kbOpenRequest.value = null
+    if (activeView.value === 'kb') kbViewRef.value?.goBackToLibrary()
+  }
   activeView.value = id
 }
 
@@ -182,6 +185,7 @@ function enterChatView() {
 // 入口一：知识库页「用 AI 助手提问」/「问这份资料」→ 切 AI 助手并设置本次会话的 scope。
 // 入口二：AI 回答里的引用 / 来源卡 → 切知识库并通过 openRequest（含 chunkId）定位高亮。
 const kbOpenRequest = ref<{ documentId: number; chunkId?: number | null; nonce: number } | null>(null)
+const kbViewRef = ref<{ goBackToLibrary: () => void } | null>(null)
 let kbOpenNonce = 0
 
 async function waitChatPanelReady(timeoutMs = 3000) {
@@ -1718,6 +1722,7 @@ provide('showToast', showToast)
         <!-- 知识库：资料库 / 文档详情 / 添加资料（问答统一在 AI 助手） -->
         <KnowledgeBaseView
           v-else-if="activeView === 'kb'"
+          ref="kbViewRef"
           class="view view-kb"
           :open-request="kbOpenRequest"
           @ask="onKbAsk"

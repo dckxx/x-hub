@@ -381,9 +381,13 @@ pub fn set_compaction(conn: &Connection, id: i64, summary: &str, before_msg_id: 
 
 /// 同 `set_compaction`，并记录记忆笔记 id（0 = 不改）
 pub fn set_compaction_with_note(conn: &Connection, id: i64, summary: &str, before_msg_id: i64, memory_note_id: i64) -> Result<()> {
+    // 并发保护：同一会话的两个回合可能各自基于旧快照压缩——边界只允许单调前进，
+    // 后写的旧摘要不能把边界回退、也不能覆盖更新的摘要（只在 ?2 >= 当前边界时更新）
     conn.execute(
-        "UPDATE chat_sessions SET compacted_summary = ?1, compacted_before_msg_id = ?2,
-            memory_note_id = CASE WHEN ?4 > 0 THEN ?4 ELSE memory_note_id END
+        "UPDATE chat_sessions SET
+            compacted_summary = CASE WHEN ?2 >= compacted_before_msg_id THEN ?1 ELSE compacted_summary END,
+            compacted_before_msg_id = MAX(compacted_before_msg_id, ?2),
+            memory_note_id = CASE WHEN ?4 > 0 AND ?2 >= compacted_before_msg_id THEN ?4 ELSE memory_note_id END
          WHERE id = ?3",
         params![summary, before_msg_id, id, memory_note_id],
     )?;

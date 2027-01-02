@@ -111,7 +111,7 @@ pub fn view(cfg: &AppConfig) -> EmbeddingSettingsView {
         model: cfg.embedding_model.clone(),
         dim: cfg.embedding_dim,
         has_api_key: get_api_key().is_some()
-            || crate::chat::api_key_for_base_url(&cfg.embedding_base_url).is_some(),
+            || crate::chat::api_key_for_provider(&cfg.embedding_provider_name, &cfg.embedding_base_url).is_some(),
         configured: is_configured(cfg),
         ready: is_ready(cfg),
     }
@@ -283,7 +283,7 @@ pub async fn test_embedding(input: &EmbeddingInput) -> EmbeddingTestResult {
     let key = if input.api_key.trim().is_empty() {
         // 先按 base_url 找供应商条目的 Key（供应商是 Key 的真相源，换 Key 后不必重选模型），
         // 找不到再回退 embedding 独立钥匙串
-        crate::chat::api_key_for_base_url(&base).or_else(get_api_key)
+        crate::chat::api_key_for_provider(&input.provider_name, &base).or_else(get_api_key)
     } else {
         Some(input.api_key.trim().to_string())
     };
@@ -308,7 +308,8 @@ pub async fn embed_for_config(
     if !is_ready(cfg) {
         return Err("Embedding 未配置或尚未测试出维度".into());
     }
-    let key = crate::chat::api_key_for_base_url(&cfg.embedding_base_url).or_else(get_api_key);
+    let key = crate::chat::api_key_for_provider(&cfg.embedding_provider_name, &cfg.embedding_base_url)
+        .or_else(get_api_key);
     embed_texts(
         &cfg.embedding_base_url,
         &cfg.embedding_model,

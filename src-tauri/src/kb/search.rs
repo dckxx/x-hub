@@ -559,7 +559,7 @@ fn prepare(conn: &Connection, req: SearchRequest, cfg: &AppConfig) -> Result<Pre
                 base_url: cfg.embedding_base_url.trim().to_string(),
                 model: cfg.embedding_model.trim().to_string(),
                 dim,
-                api_key: crate::chat::api_key_for_base_url(&cfg.embedding_base_url)
+                api_key: crate::chat::api_key_for_provider(&cfg.embedding_provider_name, &cfg.embedding_base_url)
                     .or_else(crate::embedding::get_api_key),
             });
             vector_rows = load_vectors(conn, &scope_info, key)?;
@@ -586,7 +586,7 @@ fn prepare(conn: &Connection, req: SearchRequest, cfg: &AppConfig) -> Result<Pre
         Some(RerankCfg {
             base_url: cfg.rerank_base_url.trim().to_string(),
             model: cfg.rerank_model.trim().to_string(),
-            api_key: crate::chat::api_key_for_base_url(&cfg.rerank_base_url)
+            api_key: crate::chat::api_key_for_provider(&cfg.rerank_provider_name, &cfg.rerank_base_url)
                 .or_else(crate::rerank::get_api_key),
         })
     } else {
@@ -692,7 +692,9 @@ async fn run_prepared(p: Prepared) -> Result<SearchOutcome, String> {
     if let Some(rc) = rerank_cfg.as_ref() {
         if !cands.is_empty() {
             let semantic_q = semantic_query.clone().unwrap_or_else(|| queries.first().cloned().unwrap_or_default());
-            let docs: Vec<String> = cands
+            // 先取到 meta 的候选再生成文档，并记录对应 id：rerank 返回的 index 是 docs 的下标，
+            // 不能用它去索引 cands（缺 meta 时 filter_map 会让下标整体错位、分数加给错片段）
+            let doc_pairs: Vec<(i64, String)> = cands
                 .iter()
                 .filter_map(|id| metas.get(id))
                 .map(|m| {
@@ -700,10 +702,12 @@ async fn run_prepared(p: Prepared) -> Result<SearchOutcome, String> {
                     if s.chars().count() > 4000 {
                         s = s.chars().take(4000).collect();
                     }
-                    s
+                    (m.chunk_id, s)
                 })
                 .collect();
-            let top_n = cands.len();
+            let doc_ids: Vec<i64> = doc_pairs.iter().map(|(id, _)| *id).collect();
+            let docs: Vec<String> = doc_pairs.into_iter().map(|(_, s)| s).collect();
+            let top_n = doc_ids.len();
             match crate::rerank::rerank(
                 &rc.base_url,
                 &rc.model,
@@ -721,7 +725,7 @@ async fn run_prepared(p: Prepared) -> Result<SearchOutcome, String> {
                         degraded.push("rerank_failed: Rerank 返回空结果".into());
                     } else {
                         for h in &hits {
-                            if let Some(id) = cands.get(h.index) {
+                            if let Some(id) = doc_ids.get(h.index) {
                                 rerank_scores.insert(*id, h.relevance_score);
                             }
                         }

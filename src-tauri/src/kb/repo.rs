@@ -788,12 +788,14 @@ pub fn context_stats(conn: &Connection) -> Result<KbContextStats> {
 
 /// 用户点「生成上下文前缀 / 开始生成 / 继续重试」：
 /// - 只排队，worker 才请求 LLM（不自动扣费）；
-/// - 对尚未就绪的文档清空旧 context_prefix（模型变更 / 失败重试时需重新生成），
-///   并清掉旧向量让 worker 用新前缀重新向量化。
+/// - 对 stale / failed / none 的文档清空旧 context_prefix（模型变更 / 失败重试时需重新生成），
+///   并清掉旧向量让 worker 用新前缀重新向量化；
+/// - **跳过 `pending`（正在生成中）的文档**：清空前缀会让在途 worker 的跳过判断失效、
+///   最终标 ready 却缺前缀；让 worker 自己按库里当前状态继续补齐。
 pub fn mark_context_pending(conn: &Connection) -> Result<usize> {
     let ids: Vec<i64> = {
         let mut stmt = conn.prepare(
-            "SELECT id FROM kb_documents WHERE status = 'ready' AND chunk_count > 0 AND context_state != 'ready'",
+            "SELECT id FROM kb_documents WHERE status = 'ready' AND chunk_count > 0 AND context_state NOT IN ('ready', 'pending')",
         )?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         rows.collect::<Result<Vec<_>>>()?

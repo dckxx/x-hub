@@ -123,12 +123,12 @@ pub(crate) fn shrink_messages_for_overflow(convo: &mut Vec<ChatMessage>) -> bool
     if changed {
         return true;
     }
-    // 第二层：没有可修剪的超长工具结果 → 丢弃较早历史，只保留最后一个完整步骤
-    //（从 assistant 开始，保证 tool_calls 与 tool 结果仍成对；没有 assistant 就保留最后一条 user）
+    // 第二层：没有可修剪的超长工具结果 → 丢弃较早历史，保留当前轮的用户提问及其后的步骤
+    //（最后一条真正的 user 消息；排除摘要 / 工作区记忆等 id=0、无 turn_id 的占位消息）。
+    // 不能从最后一条 assistant 切：当前轮已产生 assistant/tool 步骤时会把当前提问一起丢掉。
     let cut = convo
         .iter()
-        .rposition(|m| m.role == "assistant")
-        .or_else(|| convo.iter().rposition(|m| m.role == "user"))
+        .rposition(|m| m.role == "user" && !(m.id == 0 && m.turn_id.is_none()))
         .unwrap_or(1);
     if cut <= 1 {
         return false;
@@ -1824,6 +1824,21 @@ mod tests {
         assert!(convo2.iter().any(|m| m.content.contains("早前对话已省略")));
         assert_eq!(convo2.last().unwrap().content, "new task");
         assert!(!convo2.iter().any(|m| m.role == "tool"), "被丢弃步骤的工具结果不能孤立残留");
+
+        // 当前轮已产生 assistant/tool 步骤时溢出：必须保留当前轮的 user 提问及其后的步骤，
+        // 只丢更早的历史（不能从最后一条 assistant 切，否则把当前提问也丢掉）
+        let mut convo3 = vec![
+            wire_msg("system", "sys".into(), TURN, None, None, None, None),
+            wire_msg("user", "old task".into(), TURN, None, None, None, None),
+            wire_msg("assistant", "old answer".into(), TURN, None, None, None, None),
+            wire_msg("user", "current task".into(), TURN, None, None, None, None),
+            wire_msg("assistant", "".into(), TURN, Some("[{\"id\":\"c2\"}]".into()), None, None, None),
+            wire_msg("tool", "result".into(), TURN, None, Some("c2".into()), Some("read".into()), Some("ok".into())),
+        ];
+        assert!(super::shrink_messages_for_overflow(&mut convo3));
+        assert!(convo3.iter().any(|m| m.content == "current task"), "当前轮提问必须保留");
+        assert!(convo3.iter().any(|m| m.role == "tool"), "当前轮工具结果必须保留");
+        assert!(!convo3.iter().any(|m| m.content == "old task" || m.content == "old answer"), "更早历史被丢弃");
 
         // 没有可丢弃的历史 → 返回 false（不再重试，直接报错）
         let mut tiny = vec![

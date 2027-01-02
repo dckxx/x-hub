@@ -1381,7 +1381,9 @@ async function resolveAiModelLabel() {
       aiModelLabel.value = `${v.slice('platform:'.length)}（平台）`
     } else {
       // 配置存的是模型条目 id（老配置为模型名），与后端 resolve_note_ai_model 同口径：先 id 后名字
-      const custom = (await tauriApi.getChatModels()).filter((x) => !isPlatformModel(x))
+      const custom = (await tauriApi.getChatModels()).filter(
+        (x) => !isPlatformModel(x) && (x.model_type || 'chat') === 'chat',
+      )
       const m = custom.find((x) => x.id === v) ?? custom.find((x) => x.name === v)
       aiModelLabel.value = m ? `${m.name}（${m.provider_name || '未命名供应商'}）` : ''
     }

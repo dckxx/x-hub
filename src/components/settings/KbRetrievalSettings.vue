@@ -67,6 +67,7 @@ const busyAction = ref('')
 let unlistenKb: UnlistenFn | null = null
 let unlistenModels: UnlistenFn | null = null
 let refreshTimer: number | undefined
+let disposed = false
 
 function applyEmbeddingView(v: EmbeddingSettingsView) {
   embeddingView.value = v
@@ -79,7 +80,7 @@ function applyEmbeddingView(v: EmbeddingSettingsView) {
   const norm = (s: string) => s.trim().replace(/\/+$/, '')
   const match = chatModels.value.find(
     (m) =>
-      (m.model_type ?? 'chat') === 'embedding' &&
+      (m.model_type || 'chat') === 'embedding' &&
       norm(m.base_url) === norm(v.baseUrl) &&
       (m.model || m.name).trim() === v.model.trim(),
   )
@@ -96,7 +97,7 @@ function applyRerankView(v: RerankSettingsView) {
   const norm = (s: string) => s.trim().replace(/\/+$/, '')
   const match = chatModels.value.find(
     (m) =>
-      (m.model_type ?? 'chat') === 'rerank' &&
+      (m.model_type || 'chat') === 'rerank' &&
       norm(m.base_url) === norm(v.baseUrl) &&
       (m.model || m.name).trim() === v.model.trim(),
   )
@@ -152,17 +153,29 @@ async function refreshChatModels() {
 }
 
 onMounted(async () => {
+  disposed = false
   await loadAll()
-  if (!isTauri()) return
+  if (!isTauri() || disposed) return
   // 入库/向量化/生成前缀进度会发 kb-changed：防抖刷新状态卡（不动用户正在编辑的表单）
-  unlistenKb = await listen('kb-changed', () => {
+  const unKb = await listen('kb-changed', () => {
     if (refreshTimer) window.clearTimeout(refreshTimer)
     refreshTimer = window.setTimeout(() => void loadStatuses(), 400)
   })
-  unlistenModels = await listen('chat-models-changed', () => void refreshChatModels())
+  if (disposed) {
+    unKb()
+    return
+  }
+  unlistenKb = unKb
+  const unModels = await listen('chat-models-changed', () => void refreshChatModels())
+  if (disposed) {
+    unModels()
+    return
+  }
+  unlistenModels = unModels
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   if (refreshTimer) window.clearTimeout(refreshTimer)
   unlistenKb?.()
   unlistenModels?.()
@@ -188,7 +201,7 @@ async function doClearEmbedding() {
 const embeddingModelOptions = computed(() => [
   { value: '', label: '未选择', group: '' },
   ...chatModels.value
-    .filter((m) => (m.model_type ?? 'chat') === 'embedding')
+    .filter((m) => (m.model_type || 'chat') === 'embedding')
     .map((m) => ({
       value: m.id,
       label: `${m.provider_name || '供应商'} · ${m.model || m.name}`,
@@ -198,7 +211,7 @@ const embeddingModelOptions = computed(() => [
 const rerankModelOptions = computed(() => [
   { value: '', label: '未选择', group: '' },
   ...chatModels.value
-    .filter((m) => (m.model_type ?? 'chat') === 'rerank')
+    .filter((m) => (m.model_type || 'chat') === 'rerank')
     .map((m) => ({
       value: m.id,
       label: `${m.provider_name || '供应商'} · ${m.model || m.name}`,
@@ -417,7 +430,7 @@ const contextModelOptions = computed(() => {
   const opts = [{ value: '', label: '默认聊天模型（跟随当前对话模型）', group: '' }]
   for (const m of chatModels.value) {
     if (m.id.startsWith('platform:')) continue
-    if ((m.model_type ?? 'chat') !== 'chat') continue
+    if ((m.model_type || 'chat') !== 'chat') continue
     opts.push({ value: m.id, label: `${m.provider_name || m.name} · ${m.model || m.name}`, group: '聊天模型' })
   }
   return opts
@@ -431,7 +444,9 @@ const embeddingHintKind = computed<HintKind>(() => {
   if (eTestState.value === 'error') return 'warn-error'
   if (!embeddingView.value?.ready) return 'warn-untested'
   const vs = vectorStatus.value
-  if (vs?.lastError) return 'warn-error'
+  // 单份资料向量化失败不算 Embedding 不可用（失败明细在 warn-missing / warn-stale 的子行展示）；
+  // 只有一份都没就绪、混合检索不可用时才按「服务不可用」提示
+  if (vs && vs.lastError && vs.readyDocs === 0 && !vs.hybridAvailable) return 'warn-error'
   if ((vs?.staleDocs ?? 0) > 0) return 'warn-stale'
   if ((vs?.missingDocs ?? 0) > 0) return 'warn-missing'
   return 'ok'

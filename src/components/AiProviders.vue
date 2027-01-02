@@ -169,6 +169,10 @@ async function loadProviders(opts: { silent?: boolean } = {}) {
         keyVisible: old.keyVisible,
       }
     })
+    // 回读后：已保存 Key 但还没读到明文（savedKey 空）的展开卡片，补拉一次钥匙串 Key 供脱敏展示
+    for (const p of providers.value) {
+      if (p.expanded && p.hasApiKey && !p.savedKey) void loadSavedKey(p)
+    }
   } catch (e) {
     showToast(`加载失败：${String(e)}`)
   } finally {
@@ -480,6 +484,11 @@ async function saveAll() {
   }
   saving.value = true
   try {
+    // 保存前把刚输入的 Key 记到 savedKey：回读重建后卡片直接脱敏展示
+    // （否则 apiKey 被重建清空、savedKey 为空 → 显示「未读取到 Key」，看起来像 Key 丢了）
+    for (const p of providers.value) {
+      if (p.apiKey.trim()) p.savedKey = p.apiKey.trim()
+    }
     const saved = await tauriApi.saveChatModels(all)
     // 同步进内存快照：后续任意 saveConfig 都带着最新模型，不会被旧快照覆盖
     store.setChatModels(saved)

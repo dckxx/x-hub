@@ -230,6 +230,11 @@ const filterTitle = computed(() => {
 const isEmptyLibrary = computed(() => totalDocs.value === 0 && collections.value.length === 0 && !query.value && kind.value === 'all' && !statusFilter.value)
 const activeScope = computed<KbScope>(() => {
   if (activeFilter.value === 'collection' && activeCollectionId.value != null) return { kind: 'collection', id: activeCollectionId.value }
+  // 筛选 / 搜索状态下「用 AI 助手提问」按当前所见资料范围（而不是全部资料）
+  if (activeFilter.value !== 'all' || query.value.trim() || kind.value !== 'all' || statusFilter.value) {
+    const ids = documents.value.map((d) => d.id)
+    if (ids.length > 0) return { kind: 'documents', ids }
+  }
   return { kind: 'all' }
 })
 const addCollectionOptions = computed(() => [
@@ -1588,7 +1593,7 @@ defineExpose({
 
 /* ---- 弹窗 ---- */
 .kb-modal-mask { position: fixed; inset: 0; z-index: 170; background: var(--scrim); display: flex; align-items: flex-start; justify-content: center; padding: 6vh 18px 24px; overflow-y: auto; }
-.kb-modal { width: min(620px, 100%); max-height: 88vh; display: flex; flex-direction: column; background: var(--bg-card-solid, var(--bg-card)); border: 1px solid var(--border-soft); border-radius: 16px; box-shadow: var(--shadow-card), 0 22px 60px rgba(0, 0, 0, .18); overflow: hidden; }
+.kb-modal { width: min(620px, 100%); max-height: 88vh; display: flex; flex-direction: column; background: var(--popover-bg); border: 1px solid var(--popover-border); border-radius: var(--popover-radius); box-shadow: var(--popover-shadow); -webkit-backdrop-filter: var(--popover-filter); backdrop-filter: var(--popover-filter); overflow: hidden; }
 .kb-coll-modal { width: min(430px, 100%); }
 .kb-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px 12px; border-bottom: 1px solid var(--border-soft); }
 .kb-modal-head h2 { margin: 0; font-size: 16px; font-weight: 650; color: var(--text-1); }

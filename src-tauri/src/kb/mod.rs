@@ -31,29 +31,48 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "docx", "pd
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct KbScope {
-    /// all / collection / document
+    /// all / collection / document / documents
     pub kind: String,
     #[serde(default)]
     pub id: Option<i64>,
+    /// kind = documents 时的资料 id 列表（知识库页在筛选/搜索状态下「用 AI 助手提问」的范围）
+    #[serde(default)]
+    pub ids: Option<Vec<i64>>,
 }
 
 impl KbScope {
     pub fn all() -> Self {
-        Self { kind: "all".into(), id: None }
+        Self { kind: "all".into(), id: None, ids: None }
     }
 
-    /// 归一并校验（只允许三种形态；collection/document 必须带 id）。
+    /// 归一并校验（四种形态；collection/document 必须带 id，documents 必须带非空 ids）。
     pub fn normalized(mut self) -> Result<Self, String> {
         self.kind = self.kind.trim().to_ascii_lowercase();
         match self.kind.as_str() {
             "all" => {
                 self.id = None;
+                self.ids = None;
                 Ok(self)
             }
             "collection" | "document" => {
+                self.ids = None;
                 if self.id.is_none() {
                     return Err(format!("知识库范围 `{}` 缺少 id", self.kind));
                 }
+                Ok(self)
+            }
+            "documents" => {
+                self.id = None;
+                let ids = self.ids.take().unwrap_or_default();
+                let mut seen = std::collections::HashSet::new();
+                let mut clean: Vec<i64> =
+                    ids.into_iter().filter(|id| *id > 0 && seen.insert(*id)).collect();
+                if clean.is_empty() {
+                    return Err("知识库范围 `documents` 缺少资料 id".into());
+                }
+                // 限量：当前筛选范围最多保留 2000 份，避免超长 IN 子句
+                clean.truncate(2000);
+                self.ids = Some(clean);
                 Ok(self)
             }
             _ => Err(format!("未知的知识库范围：{}", self.kind)),
@@ -192,10 +211,10 @@ mod tests {
     #[test]
     fn scope_normalizes_and_rejects_bad_kinds() {
         assert_eq!(KbScope::all().normalized().unwrap(), KbScope::all());
-        let c = KbScope { kind: " Collection ".into(), id: Some(3) }.normalized().unwrap();
+        let c = KbScope { kind: " Collection ".into(), id: Some(3), ids: None }.normalized().unwrap();
         assert_eq!(c.kind, "collection");
-        assert!(KbScope { kind: "collection".into(), id: None }.normalized().is_err());
-        assert!(KbScope { kind: "everything".into(), id: None }.normalized().is_err());
+        assert!(KbScope { kind: "collection".into(), id: None, ids: None }.normalized().is_err());
+        assert!(KbScope { kind: "everything".into(), id: None, ids: None }.normalized().is_err());
         assert!(parse_scope(Some("")).is_none());
         assert!(parse_scope(Some("not json")).is_none());
         assert_eq!(parse_scope(Some(r#"{"kind":"all"}"#)), Some(KbScope::all()));

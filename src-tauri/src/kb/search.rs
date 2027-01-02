@@ -162,6 +162,18 @@ fn resolve_scope(conn: &Connection, scope: &KbScope, document_id: Option<i64>) -
             scope_values.push(SqlValue::Integer(id));
             label = format!("文档《{title}》");
         }
+        "documents" => {
+            let ids = scope.ids.clone().unwrap_or_default();
+            if ids.is_empty() {
+                return Err("知识库范围缺少资料 id".into());
+            }
+            let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            scope_clause = format!("d.id IN ({placeholders})");
+            for id in &ids {
+                scope_values.push(SqlValue::Integer(*id));
+            }
+            label = format!("当前筛选（{} 份资料）", ids.len());
+        }
         _ => return Err("未知的知识库范围".into()),
     }
 
@@ -191,6 +203,9 @@ fn resolve_scope(conn: &Connection, scope: &KbScope, document_id: Option<i64>) -
             }
             "document" if Some(did) != scope.id => {
                 return Err(format!("资料《{title}》不在当前文档范围内"));
+            }
+            "documents" if !scope.ids.as_deref().unwrap_or(&[]).contains(&did) => {
+                return Err(format!("资料《{title}》不在当前筛选范围内"));
             }
             _ => {}
         }
@@ -1064,14 +1079,14 @@ mod tests {
         conn.execute("UPDATE kb_documents SET collection_id = ?1 WHERE id = ?2", params![c.id, b]).unwrap();
         let all = run(&conn, SearchRequest { queries: vec!["年付".into()], ..Default::default() });
         assert_eq!(all.hits.len(), 2);
-        let col = run(&conn, SearchRequest { queries: vec!["年付".into()], scope: Some(KbScope { kind: "collection".into(), id: Some(c.id) }), ..Default::default() });
+        let col = run(&conn, SearchRequest { queries: vec!["年付".into()], scope: Some(KbScope { kind: "collection".into(), id: Some(c.id), ids: None }), ..Default::default() });
         assert_eq!(col.scope_total_docs, 1);
         assert!(col.hits.iter().all(|h| h.document_id == b));
-        let doc = run(&conn, SearchRequest { queries: vec!["年付".into()], scope: Some(KbScope { kind: "document".into(), id: Some(a) }), ..Default::default() });
+        let doc = run(&conn, SearchRequest { queries: vec!["年付".into()], scope: Some(KbScope { kind: "document".into(), id: Some(a), ids: None }), ..Default::default() });
         assert!(doc.hits.iter().all(|h| h.document_id == a));
         // document_id 不在当前范围内 → 报错
         let cfg = AppConfig::default();
-        let err = block_on_local(search_with_config(&conn, SearchRequest { queries: vec!["年付".into()], scope: Some(KbScope { kind: "collection".into(), id: Some(c.id) }), document_id: Some(a), ..Default::default() }, &cfg));
+        let err = block_on_local(search_with_config(&conn, SearchRequest { queries: vec!["年付".into()], scope: Some(KbScope { kind: "collection".into(), id: Some(c.id), ids: None }), document_id: Some(a), ..Default::default() }, &cfg));
         assert!(err.is_err());
     }
 

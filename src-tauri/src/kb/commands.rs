@@ -130,6 +130,7 @@ pub fn kb_collections_list(state: State<'_, DbState>) -> Result<Vec<KbCollection
 
 #[tauri::command]
 pub fn kb_collection_create(
+    app: tauri::AppHandle,
     state: State<'_, DbState>,
     name: String,
     color: Option<String>,
@@ -139,18 +140,23 @@ pub fn kb_collection_create(
         return Err("集合名不能为空".into());
     }
     let conn = state.0.lock().map_err(err_str)?;
-    repo::create_collection(&conn, name, color.as_deref().unwrap_or(""))
+    let created = repo::create_collection(&conn, name, color.as_deref().unwrap_or(""))
         .map_err(|e| {
             if e.to_string().to_lowercase().contains("unique") {
                 "已存在同名集合".to_string()
             } else {
                 format!("创建集合失败：{e}")
             }
-        })
+        })?;
+    drop(conn);
+    // 集合变化要通知其它窗口（知识库问答范围下拉依赖 kb-changed 刷新）
+    kb_changed(&app);
+    Ok(created)
 }
 
 #[tauri::command]
 pub fn kb_collection_update(
+    app: tauri::AppHandle,
     state: State<'_, DbState>,
     id: i64,
     name: String,
@@ -163,7 +169,7 @@ pub fn kb_collection_update(
     let conn = state.0.lock().map_err(err_str)?;
     let prev = repo::get_collection(&conn, id).map_err(err_str)?;
     let Some(prev) = prev else { return Err("集合不存在".into()) };
-    repo::update_collection(&conn, id, name, color.as_deref().unwrap_or(&prev.color))
+    let updated = repo::update_collection(&conn, id, name, color.as_deref().unwrap_or(&prev.color))
         .map_err(|e| {
             if e.to_string().to_lowercase().contains("unique") {
                 "已存在同名集合".to_string()
@@ -171,13 +177,18 @@ pub fn kb_collection_update(
                 format!("更新集合失败：{e}")
             }
         })?
-        .ok_or_else(|| "集合不存在".into())
+        .ok_or_else(|| "集合不存在".to_string())?;
+    drop(conn);
+    kb_changed(&app);
+    Ok(updated)
 }
 
 #[tauri::command]
-pub fn kb_collection_delete(state: State<'_, DbState>, id: i64) -> Result<(), String> {
+pub fn kb_collection_delete(app: tauri::AppHandle, state: State<'_, DbState>, id: i64) -> Result<(), String> {
     let conn = state.0.lock().map_err(err_str)?;
     repo::delete_collection(&conn, id).map_err(err_str)?;
+    drop(conn);
+    kb_changed(&app);
     Ok(())
 }
 

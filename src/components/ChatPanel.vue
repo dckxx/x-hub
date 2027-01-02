@@ -585,10 +585,14 @@ let kbHydrateSeq = 0
 function parseKbScope(raw?: string | null): KbScope | null {
   if (!raw) return null
   try {
-    const s = JSON.parse(raw) as { kind?: string; id?: unknown }
+    const s = JSON.parse(raw) as { kind?: string; id?: unknown; ids?: unknown }
     if (s?.kind === 'all') return { kind: 'all' }
     if ((s?.kind === 'collection' || s?.kind === 'document') && typeof s.id === 'number') {
       return { kind: s.kind, id: s.id }
+    }
+    if (s?.kind === 'documents' && Array.isArray(s.ids)) {
+      const ids = s.ids.filter((x): x is number => typeof x === 'number' && x > 0)
+      if (ids.length) return { kind: 'documents', ids }
     }
   } catch {
     // 坏值当作关闭（与后端 parse_scope 同口径）
@@ -602,10 +606,16 @@ const kbScopeValue = computed(() => {
   if (!s) return 'all'
   if (s.kind === 'collection') return `c:${s.id}`
   if (s.kind === 'document') return `d:${s.id}`
+  if (s.kind === 'documents') return 'documents'
   return 'all'
 })
 const kbScopeOptions = computed(() => {
   const opts: { value: string; label: string; group: string }[] = [{ value: 'all', label: '全部资料', group: '' }]
+  // 当前范围是知识库页筛选/搜索出的资料集合时，给下拉一个对应项（选中它 = 保持当前范围）
+  const curScope = kbScope.value
+  if (curScope?.kind === 'documents') {
+    opts.push({ value: 'documents', label: `当前筛选（${curScope.ids.length} 份资料）`, group: '' })
+  }
   for (const c of kbCollections.value) opts.push({ value: `c:${c.id}`, label: `集合：《${c.name}》`, group: '集合' })
   for (const d of kbDocuments.value) opts.push({ value: `d:${d.id}`, label: `文档：《${d.title}》`, group: '文档' })
   const cur = kbScope.value
@@ -622,6 +632,7 @@ const kbScopeLabel = computed(() => {
   if (!s) return ''
   if (s.kind === 'collection') return `集合《${kbCollections.value.find((c) => c.id === s.id)?.name ?? `#${s.id}`}》`
   if (s.kind === 'document') return `文档《${kbDocuments.value.find((d) => d.id === s.id)?.title ?? `#${s.id}`}》`
+  if (s.kind === 'documents') return `当前筛选（${s.ids.length} 份资料）`
   return '全部资料'
 })
 const kbModeLabel = computed(() => (kbVectorStatus.value?.hybridAvailable ? '混合检索' : '关键词检索'))
@@ -672,6 +683,8 @@ function toggleKb() {
 }
 function onKbScopeSelect(v: string) {
   if (sending.value) return
+  // 「当前筛选」项只用于展示当前范围；选中它不改变范围
+  if (v === 'documents') return
   let scope: KbScope = { kind: 'all' }
   if (v.startsWith('c:')) scope = { kind: 'collection', id: Number(v.slice(2)) }
   else if (v.startsWith('d:')) scope = { kind: 'document', id: Number(v.slice(2)) }
@@ -683,7 +696,11 @@ function onKbScopeSelect(v: string) {
 function sameKbScope(a: KbScope | null, b: KbScope): boolean {
   if (!a || a.kind !== b.kind) return false
   if (a.kind === 'all') return true
-  return a.id === (b as { id?: number }).id
+  if (a.kind === 'documents') {
+    return b.kind === 'documents' && a.ids.length === b.ids.length && a.ids.every((id, i) => id === b.ids[i])
+  }
+  if (b.kind === 'documents') return false
+  return a.id === b.id
 }
 async function startKbAsk(scope: KbScope) {
   if (!isTauri()) return

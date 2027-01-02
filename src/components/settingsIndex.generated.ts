@@ -18,6 +18,8 @@ export const SETTINGS_INDEX: SettingsIndexEntry[] = [
   { section: 'assistant', title: '危险操作仍需确认' },
   { section: 'assistant', title: '允许调用扩展提供的工具' },
   { section: 'assistant', title: '长对话自动压缩' },
+  { section: 'assistant', title: '单回合限制（超时 / token / 轮数）' },
+  { section: 'assistant', title: '超时与 token 预算' },
   { section: 'assistant', title: '关于我' },
   { section: 'ai', title: '以独立窗口打开 AI 对话' },
   { section: 'ai', title: 'AI 对话面板透明度' },

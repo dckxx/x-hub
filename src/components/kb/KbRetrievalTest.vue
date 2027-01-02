@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 检索测试 / 召回测试（知识库页头入口）：与 kb_search 共用同一套检索函数，
 // 不调用生成模型、不花 AI 额度，也不做 query 改写。用于看单条召回与调参。
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Loader2, Search, X } from '@lucide/vue'
 import AppSelect from '../AppSelect.vue'
 import { useFocusTrap } from '../../composables/useFocusTrap'
@@ -31,6 +31,16 @@ const scopeOptions = computed(() => [
   { value: 'all', label: '全部资料', group: '' },
   ...props.collections.map((c) => ({ value: `c:${c.id}`, label: `集合：《${c.name}》`, group: '集合' })),
 ])
+// 弹窗打开期间选中的集合被删除：回退到「全部资料」，不能用已删集合的 id 继续检索
+watch(
+  () => props.collections,
+  (list) => {
+    if (!scopeValue.value.startsWith('c:')) return
+    const id = Number(scopeValue.value.slice(2))
+    if (!list.some((c) => c.id === id)) scopeValue.value = 'all'
+  },
+  { deep: true },
+)
 const loading = ref(false)
 const error = ref('')
 const outcome = ref<KbSearchOutcome | null>(null)

@@ -1324,6 +1324,7 @@ export type KbScope =
   | { kind: 'all'; id?: number | null }
   | { kind: 'collection'; id: number }
   | { kind: 'document'; id: number }
+  | { kind: 'documents'; ids: number[] }
 
 export interface KbAskArgs {
   scope: KbScope

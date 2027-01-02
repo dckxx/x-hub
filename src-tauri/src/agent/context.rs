@@ -2,8 +2,11 @@ use crate::models::ChatMessage;
 
 /// 单次从库里读取的行数上限（0.9.0 审查优化：此前全量加载整个会话再分组，
 /// 长会话（数千行）每次发消息都全表读出；追加式历史（ADR 0018）下它只是防炸闸，
-/// 超过 500 行的会话靠压缩控制体积，更早的行不进上下文）
-pub const CONTEXT_ROW_LIMIT: i64 = 500;
+/// 超过上限的会话靠压缩控制体积，更早的行不进上下文）。
+/// 2027-01-02：500 → 2000——多工具会话很容易先于字符阈值（80k）触发 500 行截断，
+/// 截断会让头部每轮滑动、整段历史前缀失效（提示词缓存 miss）；调大让压缩先发生
+/// （压缩后只剩摘要 + 最近 keep 轮，行数骤降），避免滑动截断破坏缓存。
+pub const CONTEXT_ROW_LIMIT: i64 = 2000;
 
 /// 组装发送给模型的上下文：去掉已被摘要覆盖的消息（id ≤ 边界）→ 全部历史**追加式**进上下文
 /// → 已有压缩摘要置顶注入（计划 §4③）。纯函数版（测试 / 压缩后复用）；
@@ -54,8 +57,10 @@ pub fn workspace_memory_message(content: &str) -> ChatMessage {
     }
 }
 
-/// 同 `build_context_with_summary`，并在最前面再放一条工作区记忆（它比会话记忆稳定：不随压缩变化，
-/// 放最前让会话摘要的变化只从它之后开始 miss）。工作区记忆为空 / 全空白时不放
+/// 同 `build_context_with_summary`，并追加一条工作区记忆。工作区记忆每轮可能被后台重写
+/// （内容变化），所以放在历史之后、当前用户消息之前：它一变只影响当前用户消息及之后
+/// （本来就要新算），旧历史前缀保持命中（提示词缓存优化；动态事实不进 head）。
+/// 工作区记忆为空 / 全空白时不放
 pub fn build_context_with_memories(
     all: Vec<ChatMessage>,
     compacted_before_msg_id: i64,
@@ -64,7 +69,9 @@ pub fn build_context_with_memories(
 ) -> Vec<ChatMessage> {
     let mut out = build_context_with_summary(all, compacted_before_msg_id, session_summary);
     if let Some(ws) = workspace_memory.filter(|s| !s.trim().is_empty()) {
-        out.insert(0, workspace_memory_message(ws));
+        // 放在最后一条 user 消息（当前轮的提问）之前
+        let idx = out.iter().rposition(|m| m.role == "user").unwrap_or(out.len());
+        out.insert(idx, workspace_memory_message(ws));
     }
     out
 }
@@ -326,5 +333,32 @@ mod tests {
         let plain = build_context_with_summary(all, 0, "");
         assert_eq!(plain.len(), 5);
         assert!(!plain.iter().any(|m| m.content.contains("摘要")));
+    }
+
+    /// 缓存优化：工作区记忆每轮可能被后台重写，必须放在旧历史之后、当前用户消息之前——
+    /// 否则它一变就让整段历史前缀失效（缓存率骤降）
+    #[test]
+    fn workspace_memory_goes_before_current_user_message_not_head() {
+        let all = vec![
+            msg(1, Some("t1"), "user", "旧问题", None),
+            msg(2, Some("t1"), "assistant", "旧回答", None),
+            msg(3, Some("t2"), "user", "当前问题", None),
+        ];
+        let ctx = build_context_with_memories(all, 0, "", Some("工作区记忆内容"));
+        assert_eq!(ctx.len(), 4);
+        assert_eq!(ctx[0].content, "旧问题");
+        assert_eq!(ctx[1].content, "旧回答");
+        assert!(ctx[2].content.contains("工作区记忆内容"));
+        assert_eq!(ctx[3].content, "当前问题");
+        // 摘要 + 记忆：摘要置顶，记忆仍在当前 user 前
+        let ctx2 = build_context_with_memories(
+            vec![msg(3, Some("t2"), "user", "当前问题", None)],
+            0,
+            "摘要",
+            Some("工作区记忆内容"),
+        );
+        assert!(ctx2[0].content.contains("摘要"));
+        assert!(ctx2[1].content.contains("工作区记忆内容"));
+        assert_eq!(ctx2[2].content, "当前问题");
     }
 }

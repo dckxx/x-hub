@@ -5776,6 +5776,33 @@ fn pick_chat_model(
         .ok_or_else(|| "未配置任何对话模型，请先在对话设置中添加".to_string())
 }
 
+/// 平台额度会话粘性：同一会话固定使用同一个平台模型（跨轮换模型会让提示词前缀缓存全部失效）。
+/// 首次分配仍按 PLATFORM_RR 轮询（不同会话分散负载）；之后该会话复用同一模型条目。
+fn pick_chat_model_for_session(
+    models: &[ChatModelConfig],
+    session_model_name: &str,
+    session_id: i64,
+) -> Result<ChatModelConfig, String> {
+    let model = pick_chat_model(models, session_model_name)?;
+    if !crate::chat::is_platform_model(&model) {
+        return Ok(model);
+    }
+    static PLATFORM_SESSION_PICK: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<i64, String>>,
+    > = std::sync::OnceLock::new();
+    let mut map = PLATFORM_SESSION_PICK
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(id) = map.get(&session_id) {
+        if let Some(m) = models.iter().find(|m| m.id == *id && crate::chat::is_platform_model(m)) {
+            return Ok(m.clone());
+        }
+    }
+    map.insert(session_id, model.id.clone());
+    Ok(model)
+}
+
 /// 新会话默认用的模型键：默认模型是平台条目（或只有平台条目）时统一存**入口名**，
 /// 而不是某一个具体的平台模型——这样会话不会把「当时那一个模型」固化下来；
 /// 自备模型存条目 id（见 `pick_chat_model`）。
@@ -6219,7 +6246,7 @@ pub async fn send_chat_message(
 
     // 4) 解析模型配置：平台额度走「一个入口 + 多模型负载切换」，自备供应商精确命中（见 pick_chat_model）
     let models = config::load().chat_models;
-    let mut model = pick_chat_model(&models, &session.model_name)?;
+    let mut model = pick_chat_model_for_session(&models, &session.model_name, session_id)?;
     // 会话级推理等级覆盖模型配置（'' = 跟随模型配置）
     if !session.thinking_mode.trim().is_empty() {
         model.thinking_mode = session.thinking_mode.clone();
@@ -6755,7 +6782,7 @@ pub async fn send_agent_message(
     // 2) 模型配置 + 权限档：对话框快捷切换优先；未传时读持久默认档（非法值回落安全默认 ask）
     // 知识库问答固定只读档：只读工具可用、不触发审批弹窗（提示词不能替代这道权限闸）。
     let cfg = config::load();
-    let mut model = pick_chat_model(&cfg.chat_models, &session.model_name)?;
+    let mut model = pick_chat_model_for_session(&cfg.chat_models, &session.model_name, session_id)?;
     // 会话级推理等级覆盖模型配置（'' = 跟随模型配置）
     if !session.thinking_mode.trim().is_empty() {
         model.thinking_mode = session.thinking_mode.clone();

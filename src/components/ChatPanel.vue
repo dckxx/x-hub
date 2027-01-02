@@ -3561,6 +3561,9 @@ defineExpose({
   border-radius: var(--radius-md);
   background: var(--bg-card);
   box-shadow: var(--shadow-dock);
+  /* 背景口径与模型下拉（ModelSelector .ms-pop）一致：半透明底 + 毛玻璃模糊 */
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  backdrop-filter: blur(18px) saturate(160%);
 }
 .ctx-pop-head {
   display: flex;

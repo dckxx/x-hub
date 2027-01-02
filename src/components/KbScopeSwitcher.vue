@@ -25,7 +25,34 @@ const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>()
 const open = ref(false)
 const btnRef = ref<HTMLButtonElement | null>(null)
 const popRef = ref<HTMLElement | null>(null)
-const pos = ref({ x: 0, y: 0 })
+const pos = ref({ x: 0, y: 0, width: 280 })
+let btnObserver: ResizeObserver | null = null
+
+function stopObserveBtn() {
+  btnObserver?.disconnect()
+  btnObserver = null
+}
+
+/** 弹层打开期间按钮尺寸变化（窗口缩放 / 侧栏宽度变化）→ 同步弹层宽度与位置 */
+function observeBtn() {
+  stopObserveBtn()
+  const btn = btnRef.value
+  if (!btn || typeof ResizeObserver === 'undefined') return
+  btnObserver = new ResizeObserver(() => {
+    if (!open.value) return
+    const b = btn.getBoundingClientRect()
+    const width = b.width
+    const height = popRef.value?.offsetHeight ?? 0
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    let x = b.left
+    let y = b.bottom + 6
+    if (x + width > vw - 8) x = Math.max(8, vw - 8 - width)
+    if (height && y + height > vh - 8) y = Math.max(8, b.top - 6 - height)
+    pos.value = { x, y, width }
+  })
+  btnObserver.observe(btn)
+}
 
 /** 按 group 分组（保持出现顺序；空 group 的项归入无标题组） */
 const groups = computed(() => {
@@ -51,11 +78,15 @@ function toggle() {
 }
 
 async function openMenu() {
+  stopObserveBtn()
   open.value = true
   await nextTick()
   const b = btnRef.value?.getBoundingClientRect()
   if (!b) return
-  const width = popRef.value?.offsetWidth ?? 280
+  // 弹层宽度跟触发按钮（显示知识库的按钮）保持一致
+  const width = b.width
+  pos.value = { x: b.left, y: b.bottom + 6, width }
+  await nextTick()
   const height = popRef.value?.offsetHeight ?? 320
   let x = b.left
   let y = b.bottom + 6
@@ -63,7 +94,8 @@ async function openMenu() {
   const vh = window.innerHeight
   if (x + width > vw - 8) x = Math.max(8, vw - 8 - width)
   if (y + height > vh - 8) y = Math.max(8, b.top - 6 - height)
-  pos.value = { x, y }
+  pos.value = { x, y, width }
+  observeBtn()
 }
 
 /** 点击弹层与按钮之外关闭（mousedown 阶段：先于列表项 click 收到，不会误触选项） */
@@ -81,6 +113,7 @@ function pick(v: string) {
 
 onMounted(() => document.addEventListener('mousedown', onDocMouseDown))
 onBeforeUnmount(() => document.removeEventListener('mousedown', onDocMouseDown))
+onBeforeUnmount(stopObserveBtn)
 </script>
 
 <template>
@@ -105,7 +138,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocMouseDown))
           v-if="open"
           ref="popRef"
           class="kbsw-pop"
-          :style="{ left: pos.x + 'px', top: pos.y + 'px' }"
+          :style="{ left: pos.x + 'px', top: pos.y + 'px', width: pos.width + 'px' }"
           role="menu"
           aria-label="知识库"
         >
@@ -177,7 +210,8 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocMouseDown))
 .kbsw-pop {
   position: fixed;
   z-index: 330;
-  width: 280px;
+  min-width: 0;
+  max-width: 100vw;
   max-height: 360px;
   overflow-y: auto;
   padding: 6px;

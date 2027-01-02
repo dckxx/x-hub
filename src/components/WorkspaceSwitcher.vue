@@ -37,6 +37,33 @@ const renameDraft = ref('')
 // 删除两段式：第一击变「确认删除」，3s 内再击才删（速达小类删除同款口径，防误触）
 const confirmDeleteId = ref<number | null>(null)
 let confirmTimer: ReturnType<typeof setTimeout> | null = null
+let btnObserver: ResizeObserver | null = null
+
+function stopObserveBtn() {
+  btnObserver?.disconnect()
+  btnObserver = null
+}
+
+/** 弹层打开期间按钮尺寸变化（窗口缩放 / 侧栏宽度变化）→ 同步弹层宽度与位置 */
+function observeBtn() {
+  stopObserveBtn()
+  const btn = btnRef.value
+  if (!btn || typeof ResizeObserver === 'undefined') return
+  btnObserver = new ResizeObserver(() => {
+    if (!open.value) return
+    const b = btn.getBoundingClientRect()
+    const width = b.width
+    const height = popRef.value?.offsetHeight ?? 0
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    let x = b.left
+    let y = b.bottom + 6
+    if (x + width > vw - 8) x = Math.max(8, vw - 8 - width)
+    if (height && y + height > vh - 8) y = Math.max(8, b.top - 6 - height)
+    pos.value = { x, y, width }
+  })
+  btnObserver.observe(btn)
+}
 
 function toggle() {
   if (open.value) {
@@ -47,6 +74,7 @@ function toggle() {
 }
 
 async function openMenu() {
+  stopObserveBtn()
   open.value = true
   resetTransient()
   await nextTick()
@@ -65,6 +93,7 @@ async function openMenu() {
   if (x + width > vw - 8) x = Math.max(8, vw - 8 - width)
   if (y + height > vh - 8) y = Math.max(8, b.top - 6 - height)
   pos.value = { x, y, width }
+  observeBtn()
 }
 
 function resetTransient() {
@@ -115,6 +144,7 @@ function onDelete(w: Workspace) {
 onMounted(() => document.addEventListener('mousedown', onDocMouseDown))
 onBeforeUnmount(() => {
   document.removeEventListener('mousedown', onDocMouseDown)
+  stopObserveBtn()
   if (confirmTimer) clearTimeout(confirmTimer)
 })
 </script>

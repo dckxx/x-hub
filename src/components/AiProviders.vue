@@ -313,6 +313,7 @@ function addSelected(p: ProviderEdit) {
       api_key: '',
       is_default: false,
       has_api_key: p.hasApiKey,
+      supports_vision: false,
     })
   }
   if (p.models.length === 1) p.models[0].is_default = true
@@ -349,6 +350,7 @@ function addManualModel(p: ProviderEdit) {
     api_key: '',
     is_default: false,
     has_api_key: p.hasApiKey,
+    supports_vision: false,
   })
   if (p.models.length === 1) p.models[0].is_default = true
   p.manualModel = ''
@@ -603,6 +605,15 @@ function openGuide(url: string) {
                 :title="`${m.name}${m.is_default ? '（默认）' : ''}`"
               >
                 <span class="model-tag-name" :title="m.name">{{ m.name }}</span>
+                <button
+                  class="model-tag-btn eye"
+                  :class="{ on: !!m.supports_vision }"
+                  :title="m.supports_vision ? '已开启图片支持（识图模型），点击关闭' : '开启图片支持：识图模型收到图片附件时才会放行'"
+                  :aria-pressed="!!m.supports_vision"
+                  @click="m.supports_vision = !m.supports_vision"
+                >
+                  <Eye :size="11" />
+                </button>
                 <button class="model-tag-btn" title="复制模型名称" @click="copyModelName(m)">
                   <Copy :size="11" />
                 </button>
@@ -951,6 +962,13 @@ function openGuide(url: string) {
 .model-tag-btn.del:hover {
   background: var(--c-red-soft);
   color: var(--c-red-ink);
+}
+/* 「支持图片」开关（ADR 0018）：开启时眼睛常亮品牌色，一眼看出哪些模型能识图 */
+.model-tag-btn.eye.on {
+  color: var(--brand-500);
+}
+.model-tag-btn.eye.on:hover {
+  background: var(--brand-50);
 }
 
 /* ---- 底部操作 ---- */

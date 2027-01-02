@@ -37,7 +37,7 @@ const showToast = inject<(msg: string, action?: { label: string; onClick: () => 
   () => {},
 )
 
-const { frameRef, loading, error } = useExtensionFrame(
+const { frameRef, frameSandbox, loading, error } = useExtensionFrame(
   () => props.extId,
   () => props.surface ?? null,
   (msg) => showToast(`打开扩展失败：${msg}`),
@@ -86,7 +86,7 @@ const feedbackOpen = ref(false)
       ref="frameRef"
       class="ev-frame"
       title="扩展视图"
-      sandbox="allow-scripts allow-same-origin allow-downloads"
+      :sandbox="frameSandbox"
     />
 
     <!-- 出错态反馈：只拿得到 extId，扩展名/版本由弹窗按 id 现查；诊断默认勾选 -->

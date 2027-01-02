@@ -174,6 +174,8 @@ const agentPromptOnDangerous = ref(false)
 const agentAboutMe = ref('')
 const agentExtTools = ref(true)
 const agentSaving = ref(false)
+const agentCompactThreshold = ref(80000)
+const agentCompactKeep = ref(3)
 
 function normalizePermMode(v: string | undefined): AgentPermMode {
   return v === 'readonly' || v === 'full' ? v : 'ask'
@@ -197,6 +199,15 @@ async function saveAgentSettings(patch: Parameters<typeof store.setAgentSettings
   }
 }
 
+/** 长会话自动压缩两个数值（2026-12-30）：失焦/回车才落盘；非法值就地钳回合法区间再存 */
+function saveCompact() {
+  const t = Math.max(0, Math.floor(Number(agentCompactThreshold.value) || 0))
+  const k = Math.min(20, Math.max(1, Math.floor(Number(agentCompactKeep.value) || 1)))
+  agentCompactThreshold.value = t
+  agentCompactKeep.value = k
+  void saveAgentSettings({ agent_compact_threshold_chars: t, agent_compact_keep_turns: k })
+}
+
 // ---- 积分余额（自「账号」大类并入）：只读展示；兑换邀请码的入口仍在「账号」大类 ----
 const account = ref<AccountStatus | null>(null)
 const accountFailed = ref(false)
@@ -211,6 +222,8 @@ onMounted(async () => {
   agentPromptOnDangerous.value = !!store.state.config.agent_prompt_on_dangerous
   agentAboutMe.value = store.state.config.agent_about_me ?? ''
   agentExtTools.value = store.state.config.agent_ext_tools_enabled !== false
+  agentCompactThreshold.value = store.state.config.agent_compact_threshold_chars ?? 80000
+  agentCompactKeep.value = store.state.config.agent_compact_keep_turns ?? 3
   try {
     // 平台开关的初始状态与积分余额同源（getChatModels / accountStatus），挂载时一并拉取
     platformModels.value = (await tauriApi.getChatModels()).filter(isPlatformModel)
@@ -290,6 +303,41 @@ onBeforeUnmount(() => {
       >
         <span class="toggle-knob"></span>
       </button>
+    </div>
+    <div class="setting-row">
+      <div class="setting-info">
+        <span class="setting-name">长对话自动压缩</span>
+        <span class="setting-desc">发消息前估算上下文体积，超过阈值就把更早的对话交给当前模型摘要化（最近几轮原样保留），对话流顶部以分隔卡片标出。上下文窗口小的模型请调低阈值；阈值填 0 = 关闭</span>
+      </div>
+      <div class="ap-compact-inputs">
+        <div class="num-edit with-unit">
+          <input
+            v-model.number="agentCompactThreshold"
+            class="num-input"
+            type="number"
+            min="0"
+            step="5000"
+            aria-label="压缩阈值（字符）"
+            :disabled="agentSaving"
+            @change="saveCompact"
+          />
+          <span class="num-unit">字符</span>
+        </div>
+        <div class="num-edit with-unit">
+          <input
+            v-model.number="agentCompactKeep"
+            class="num-input"
+            type="number"
+            min="1"
+            max="20"
+            step="1"
+            aria-label="压缩时保留的最近轮数"
+            :disabled="agentSaving"
+            @change="saveCompact"
+          />
+          <span class="num-unit">轮保留</span>
+        </div>
+      </div>
     </div>
     <div class="setting-row">
       <div class="setting-info ap-about">
@@ -438,6 +486,13 @@ onBeforeUnmount(() => {
   min-height: 64px;
   font-size: 0.8125rem;
   line-height: 1.55;
+}
+/* 长对话自动压缩：阈值 + 保留轮数两个数值并排（复用 shared.css 的 num-edit / num-unit） */
+.ap-compact-inputs {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
 }
 /* 平台额度开关行（自 AiProviders 迁入）：与供应商卡片刻意区分——它不是供应商 */
 .ap-platform {

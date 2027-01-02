@@ -12,6 +12,7 @@
 |---|---|
 | `runtime.*`（`openExternal` 除外）、`storage.*`、`config.*`、`theme.*`、`service.request`、`xhub.openPermissions` | **无需权限** |
 | `xhub.openExternal`（打开外链，默认应用内浏览器） | `open-url` |
+| 扩展页 `<iframe src="http/https">` 嵌外部网页（不是桥 API） | `embed-web` |
 | `data.*` 读方法 | `data:read` |
 | `data.*` 写方法 | `data:write` |
 | `sharedStorage.*` | `shared-storage` |
@@ -20,6 +21,8 @@
 | `ui.notify`（推送右下角通知） | `notify` |
 | `titlebar.set` / `titlebar.clear`（主窗标题栏小部件） | `titlebar` |
 | `clipboard.readText` / `clipboard.writeText`（系统剪贴板） | `clipboard` |
+| `shortcut.set` / `shortcut.reset`（改 / 恢复扩展快捷键） | `shortcut` |
+| `shortcut.record`、`shortcut.list` | 无需权限 |
 | `events.on`、`xhub.expose` | 无需权限 |
 | `net.fetch`（**@planned 未实现**） | `network` |
 
@@ -70,6 +73,7 @@ await window.xhub.theme.get()             // { mode, preset, accent, wallpaper, 
 window.xhub.events.on('theme-changed', fn)  // 返回取消订阅函数
 window.xhub.events.on('xhub:variant-changed', fn)  // module 形态切换
 window.xhub.events.on('titlebar.action', fn)  // 标题栏小部件按钮点击（宿主定向回传，见 titlebar.* 节）
+window.xhub.events.on('shortcut', fn)         // 全局快捷键按下（宿主定向回传 { action, surface }，见 shortcut.* 节）
 window.xhub.events.on('my-event', fn)       // 订阅其它扩展广播的自定义事件
 window.xhub.events.emit('my-event', data)   // 广播给其它扩展（需 permissions: ["events"]）
 window.xhub.expose('getData', fn)           // 暴露方法给其它扩展（配合 manifest.expose）
@@ -88,6 +92,12 @@ const text = await window.xhub.clipboard.readText()
 // 标题栏小部件（需 permissions: ["titlebar"]；**仅常驻运行时展示**，详见下节）
 await window.xhub.titlebar.set({ kind: 'status', title: '同步中', progress: 0.6 })
 window.xhub.titlebar.clear()
+
+// 快捷键（record/list 无需权限；set/reset 需 permissions: ["shortcut"]，详见下节）
+const stop = window.xhub.shortcut.record((key) => { /* 归一化键串，Esc 取消回调 null */ })
+await window.xhub.shortcut.list()                      // 本扩展全部 action 的键与状态
+await window.xhub.shortcut.set('translate', 'Alt+Y')   // 改键（只能在 manifest 已声明的 action 内）
+await window.xhub.shortcut.reset('translate')          // 恢复 manifest 默认键
 
 await window.xhub.service.request('/api/x', { method, headers, body })  // 仅 service 扩展
 // → XHubHttpResult { status, headers, text(), json() }
@@ -160,6 +170,64 @@ await window.xhub.titlebar.set({ title: '同步中', progress: 0.6, actions: [{ 
 ```
 
 上限速记：文本 64 字 / 图标字形 8 字 / `segments` ≤8 / 按钮组 ≤3（`id` 截 24 字、`label` 截 8 字、缺 label 用 id）/ `cover` ≤64KB（dataURL）。结构错误（未知段类型、空必填字段、非数组）报 `INVALID_ARGUMENT`；纯超长的文本类字段自动截断不报错。
+
+### 快捷键 `shortcut.*`（需 manifest 声明 `shortcut` 权限 + action 带 `shortcut` 字段）
+
+扩展的**全局快捷键**由宿主持有：用户在任何应用里按键 → 宿主打开该 action 的形态 → 把 `shortcut` 事件投给扩展页面。扩展这边只做两件事：**接事件**、**（可选）让用户改键**。键的声明、上限、冲突规矩见 `manifest.md`「快捷键」节。
+
+| 方法 | 权限 | 说明 |
+|---|---|---|
+| `record(cb)` | 无需 | 录制助手：**纯页面内**监听 `keydown`、不碰宿主。回调收到归一化键串（`"Ctrl+Shift+K"`，mac 上 Meta → `CommandOrControl`，显示为 ⌘），Esc 取消并回调 `null`；返回停止函数 |
+| `list()` | 无需 | → `ExtensionShortcutInfo[]`，本扩展全部带 `shortcut` 字段的 action 的当前状态 |
+| `set(actionId, key)` | `shortcut` | 改键，→ `ExtensionShortcutInfo`。**只能在 manifest 已声明 `shortcut` 字段的 action 内改**，不能凭空加热键 |
+| `reset(actionId)` | `shortcut` | 恢复 manifest 默认键（只删 `key` 覆盖，保留该动作的启用/禁用状态），→ `ExtensionShortcutInfo` |
+
+`ExtensionShortcutInfo`（snake_case）：
+
+| 字段 | 说明 |
+|---|---|
+| `action_id` / `title` / `surface` | manifest 里那条 action 的原样 |
+| `shortcut` | 作者声明的原文（空槽位为 `""`） |
+| `effective_key` | **当前生效的键**：用户/扩展改过 = 改过的键，否则 = `shortcut`；`unbound` 时为 `""` |
+| `customized` | 是否被改过（true 时设置页会显示「恢复默认」） |
+| `state` | `active`（已注册生效）/ `unbound`（空槽位、还没设键）/ `conflict`（撞宿主键或扫描顺序靠前的扩展，让位未注册）/ `invalid`（键值非法 / 缺权限 / 超上限 / 被别的程序占用）/ `disabled`（用户关了这个动作，或用户关闭了该扩展的 `shortcut` 权限） |
+| `reason` | `conflict` / `invalid` 时的原因（如「与「截图」快捷键冲突」），设置页红字就是它；`disabled` 在快捷键权限被关闭时也有原因；其余为 `null` |
+
+**`set` / `reset` 的错误 `code`**：
+
+- `INVALID_ARGUMENT`：actionId 不在 manifest 内、该 action 没声明 `shortcut` 字段（不能给不绑键的动作加热键）、键值非法（裸字母 / 空格）。
+- `CONFLICT`：与宿主六个快捷键或**其它扩展正在生效**的键物理同键——`message` 点名是谁（「与「截图」快捷键冲突，请换一个组合」）。**冲突时不会保存**，用户当前的键保持原样。
+- `PERMISSION_DENIED`：没声明 `shortcut` 权限，或用户在设置里关掉了它。
+
+把 `message` 原样展示给用户即可，与宿主设置页同一文案。
+
+**触发事件**：`xhub.events.on('shortcut', ({ action, surface }) => { … })`——`action` 是 actionId。宿主**先打开该 action 的 surface、再投事件**：目标页面已打开则直接切过去、**不重载**（扩展里的未保存输入不会丢）；页面还没加载完时按下的事件，会在页面发出首条桥消息后补投，不会丢。`surface` 为 `window` 时事件投给独立窗口里的页面，其余形态投给主窗内的页面。
+
+`surface` 为 `background`（后台动作）时例外：**不打开任何界面、只投事件**，适合切换设置 / 切内容这类不弹窗的动作。分工是「扩展的独立窗存在就投独立窗里的页面，否则投主窗里的页面」，一条事件只投一处；**扩展一个页面都没有时事件丢弃**，宿主弹右下角通知「「X」未在运行」，不入队补投。所以 background 动作的回调不要假设界面可见——改完设置后 `list()` / `config.get()` 的状态要靠下次打开页面时自己回填。
+
+```js
+// 扩展自己的设置页：点「快捷键」框 → 录制 → 改键；冲突时把宿主的文案直接展示
+const keyBox = document.getElementById('shortcut-key')
+const stopRecord = window.xhub.shortcut.record((key) => {
+  stopRecord()
+  if (!key) return                       // Esc 取消
+  window.xhub.shortcut.set('translate', key)
+    .then((info) => { keyBox.textContent = info.effective_key || '未设置' })
+    .catch((err) => { showError(err.message) })   // 「与「截图」快捷键冲突，请换一个组合」
+})
+keyBox.addEventListener('click', () => { /* 重新 record */ })
+
+// 首次进入设置页：回填当前键与状态
+const list = await window.xhub.shortcut.list()
+for (const info of list) {
+  if (info.state === 'conflict' || info.state === 'invalid') showWarning(info.reason)
+}
+
+// 页面里接快捷键触发
+window.xhub.events.on('shortcut', ({ action, surface }) => {
+  if (action === 'translate') startTranslate()
+})
+```
 
 ### 宿主数据 `data.*`（读写两套都已实装）
 
@@ -236,6 +304,7 @@ await window.xhub.data.tags.setNoteTags({ noteId, tagIds })   // 全量替换语
 - `Sticky / DetachedSticky { id, slot, content, version }`（Detached 另有 `x` / `y`）
 - `Snippet { id, title, content, version }`
 - `Tag { id, name }`（笔记标签；待办标签见 `TodoTag`）
+- `ExtensionShortcutInfo { action_id, title, surface, shortcut, effective_key, customized, state, reason }`（扩展快捷键状态，见 `shortcut.*` 节）
 
 ## 未实现（planned，勿依赖）
 

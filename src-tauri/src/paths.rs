@@ -132,6 +132,19 @@ pub fn resolve_data_root() -> PathBuf {
     default
 }
 
+/// AI 助手默认工作区目录（ADR 0018）：标准版放用户文档目录 `<文档>\x-hub\workspace`——AI 写出来的
+/// 文件用户要能在资源管理器里找到，藏在 %APPDATA% 里没人会去翻；便携版数据本来就跟着 exe 走，
+/// 放 `<数据根>\workspace`；`document_dir()` 取不到（极少数受限账户）回退数据根。只算路径不建目录，
+/// 建目录由启动期 `repo::workspace::materialize_default` 做
+pub fn default_workspace_dir() -> PathBuf {
+    if is_portable() {
+        return data_root().join("workspace");
+    }
+    dirs::document_dir()
+        .map(|d| d.join("x-hub").join("workspace"))
+        .unwrap_or_else(|| data_root().join("workspace"))
+}
+
 /// 数据根（惰性解析并缓存，进程内只解析一次）
 pub fn data_root() -> &'static Path {
     DATA_ROOT.get_or_init(resolve_data_root).as_path()

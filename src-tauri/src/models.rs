@@ -39,6 +39,11 @@ pub struct Resource {
     /// 启动走系统 Shell（不是磁盘上的程序路径）。false = 普通本地程序。
     #[serde(default)]
     pub is_command: bool,
+    /// 允许多开（仅 App，issue #64）：true = 普通启动时不走「已运行则调度前台」，
+    /// 直接再拉起一次进程（能否真的多开取决于目标应用自身是否支持多实例）。
+    /// 默认 false：保留原行为——已运行且有可见窗口时调度前台。
+    #[serde(default)]
+    pub allow_multi: bool,
 }
 
 /// 速达小类（ADR 0012）：大类（resources.kind）下单归属的小类，单归属、非多选标签。
@@ -62,7 +67,7 @@ pub struct ResourceZone {
     /// 分区框宽度（卡片格数，吸附单元），新建默认 3
     #[serde(default = "default_zone_cols")]
     pub cols: i64,
-    /// 分区框高度（卡片行数，下限——内容超出按行自动膨胀），新建默认 2
+    /// 分区框高度（卡片行数，固定可见窗口——内容超出在分区内滚轮滚动，不再自动膨胀），新建默认 2
     #[serde(default = "default_zone_rows")]
     pub rows: i64,
     /// 分区内卡片/图标的缩放覆盖（null = 跟随全局 suda_icon_scale）。
@@ -612,11 +617,37 @@ pub struct Countdown {
     pub updated_at: String,
 }
 
+/// AI 助手工作区（ADR 0018）：一个用户指定的目录 + 归属于它的会话。会话创建时固定归属、不可移动；
+/// 默认工作区常驻不可删，删除其它工作区时会话归入它
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Workspace {
+    pub id: i64,
+    pub name: String,
+    /// canonicalize 后的绝对路径
+    pub path: String,
+    pub is_default: bool,
+    /// 目录当前是否存在：命令层现查填充，repo 层读出时恒 true（不是持久字段，别拿它做判断）
+    #[serde(default = "default_true")]
+    pub dir_exists: bool,
+    /// 工作区记忆笔记（2027-01-01，跨会话共享的项目级事实）在速记「AI 记忆」文件夹里的笔记 id；0 = 尚无
+    #[serde(default)]
+    pub memory_note_id: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// AI 对话会话
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSession {
     pub id: i64,
     pub title: String,
+    /// 所属工作区（ADR 0018）：创建时固定；0 仅出现在迁移前的老数据里，迁移会回填为默认工作区
+    #[serde(default)]
+    pub workspace_id: i64,
     /// 会话选中的模型键：平台入口名（`chat::PLATFORM_ENTRY_NAME`）或自备模型**条目 id**
     /// （老会话存的是模型名，`commands::pick_chat_model` 按 id → name 顺序解析）
     pub model_name: String,
@@ -638,6 +669,17 @@ pub struct ChatSession {
     /// {"kind":"collection","id":N} / {"kind":"document","id":N} = 开 + 范围
     #[serde(default)]
     pub kb_scope: Option<String>,
+    /// 长会话压缩（2026-12-30）：更早 turn 的结构化摘要（空 = 未压缩过）。注入模型上下文头部
+    /// 供其「回忆」，界面渲染为可展开的分隔卡片；历史消息完整保留在 chat_messages
+    #[serde(default)]
+    pub compacted_summary: String,
+    /// 已被摘要覆盖到的消息边界：id ≤ 它的消息不再进模型上下文（0 = 无）
+    #[serde(default)]
+    pub compacted_before_msg_id: i64,
+    /// 会话记忆笔记（2027-01-01）在速记「AI 记忆」文件夹里的笔记 id；0 = 尚无。注入与界面展示以笔记当前
+    /// 内容为准（`get_session` 读出时覆盖 `compacted_summary`），`compacted_summary` 列只是笔记被删后的降级副本
+    #[serde(default)]
+    pub memory_note_id: i64,
 }
 
 /// AI 对话消息（user / assistant / tool；tool 行携带 tool_call_id / tool_name / tool_status）
@@ -662,7 +704,30 @@ pub struct ChatMessage {
     /// tool 结果状态：ok / error / denied
     #[serde(default)]
     pub tool_status: Option<String>,
+    /// 隐藏消息（ADR 0018 缓存优化）：进模型上下文但界面不显示——每回合落一条时间 reminder
+    #[serde(default)]
+    pub hidden: bool,
+    /// 附件（ADR 0018）：JSON 数组文本 `[ChatAttachment]`（空串 = 无）。图片走 image_url 内联，文本拼进正文
+    #[serde(default)]
+    pub attachments: String,
+    /// 结构化附加数据（JSON；目前只有 tool 消息用）：写删工具的 `FileChange`——重开会话时按 turn
+    /// 还原「已编辑 N 个文件」产物卡片。不进模型上下文（wire_msg 不带它）。
+    #[serde(default)]
+    pub meta: Option<String>,
+    /// 推理模型的思维链（assistant 消息；界面渲染为「思考过程」折叠块）。不进模型上下文、不回传
+    #[serde(default)]
+    pub reasoning: Option<String>,
     pub created_at: String,
+}
+
+/// 对话附件（ADR 0018）：文件已复制到 `<数据根>/chat-attachments/<session_id>/`，path 是落盘绝对路径
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatAttachment {
+    pub name: String,
+    /// image（png / jpg / jpeg / webp / gif）或 text
+    pub kind: String,
+    pub size: i64,
+    pub path: String,
 }
 
 /// 自定义模型配置（不绑定厂商，统一 OpenAI 兼容协议）
@@ -681,4 +746,8 @@ pub struct ChatModelConfig {
     /// 供应商名称（如 DeepSeek / OpenAI），同一 base_url 下的模型归为一组
     #[serde(default)]
     pub provider_name: String,
+    /// 支持图片输入（ADR 0018）：识图模型由用户在设置里手动勾选（服务端清单暂无能力字段）。
+    /// 未开启的模型发图片附件会被拦下提示，不静默降级
+    #[serde(default)]
+    pub supports_vision: bool,
 }

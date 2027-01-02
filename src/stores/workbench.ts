@@ -219,6 +219,8 @@ const state = reactive<StoreState>({
     sys_monitor_metrics: [],
     suda_panel_toolbar: false,
     suda_icon_scale: 1,
+    suda_zone_cols: 3,
+    suda_zone_rows: 2,
     recent_manual_order: [],
     recent_manual_at: 0,
     clipboard_image_enabled: true,
@@ -264,6 +266,8 @@ const state = reactive<StoreState>({
     agent_prompt_on_dangerous: false,
     agent_ext_tools_enabled: true,
     agent_ext_tool_grants: {},
+    agent_compact_threshold_chars: 80000,
+    agent_compact_keep_turns: 3,
   },
   systemInfo: null,
   online: false,
@@ -466,6 +470,8 @@ export function useStore() {
     remarkLabel?: string | null
     /** 仅 kind=app：命令模式（issue #57） */
     isCommand?: boolean
+    /** 仅 kind=app：允许多开（issue #64） */
+    allowMulti?: boolean
   }) {
     const r = await tauriApi.createResource(payload)
     state.resources.push(r)
@@ -486,6 +492,8 @@ export function useStore() {
     remarkLabel?: string | null
     /** 仅 kind=app：命令模式；不传 = 后端保持原值 */
     isCommand?: boolean
+    /** 仅 kind=app：允许多开；不传 = 后端保持原值 */
+    allowMulti?: boolean
   }) {
     const r = await tauriApi.updateResource(payload)
     const idx = state.resources.findIndex((x) => x.id === r.id)
@@ -730,6 +738,22 @@ export function useStore() {
     if (isTauri()) await tauriApi.resizeZone(id, cols, rows)
   }
 
+  /** 统一设置全部分区尺寸（issue #62，顶部「分区尺寸」选择器）：
+   *  乐观更新所有分区 cols/rows + 记为新建分区默认（config）并落盘；之后仍可用把手单区覆盖 */
+  async function setSudaZoneSize(cols: number, rows: number) {
+    const c = Math.min(12, Math.max(1, Math.trunc(cols)))
+    const r = Math.min(12, Math.max(1, Math.trunc(rows)))
+    state.config.suda_zone_cols = c
+    state.config.suda_zone_rows = r
+    for (const z of state.zones) {
+      z.cols = c
+      z.rows = r
+    }
+    if (!isTauri()) return
+    await tauriApi.saveConfig(state.config)
+    await tauriApi.resizeAllZones(c, r)
+  }
+
   /** 分区级图标缩放覆盖（issue #37）：null = 清除覆盖、跟随全局 suda_icon_scale（乐观更新 + 持久化） */
   async function setZoneScale(id: number, scale: number | null) {
     const z = state.zones.find((x) => x.id === id)
@@ -825,7 +849,7 @@ export function useStore() {
     await tauriApi.saveConfig(state.config)
   }
 
-  /** 速达全局图标缩放档位（issue #37）：0.8 小 / 1.0 标准 / 1.2 大 / 1.4 特大（乐观更新 + 持久化） */
+  /** 速达全局图标缩放档位（issue #37）：0.6 特小 / 0.8 小 / 1.0 标准 / 1.2 大 / 1.4 特大（乐观更新 + 持久化） */
   async function setSudaIconScale(scale: number) {
     state.config.suda_icon_scale = scale
     if (!isTauri()) return
@@ -1899,6 +1923,8 @@ export function useStore() {
     agent_about_me?: string
     agent_prompt_on_dangerous?: boolean
     agent_ext_tools_enabled?: boolean
+    agent_compact_threshold_chars?: number
+    agent_compact_keep_turns?: number
   }) {
     if (patch.agent_permission_mode !== undefined) state.config.agent_permission_mode = patch.agent_permission_mode
     if (patch.agent_about_me !== undefined) state.config.agent_about_me = patch.agent_about_me
@@ -1906,6 +1932,10 @@ export function useStore() {
       state.config.agent_prompt_on_dangerous = patch.agent_prompt_on_dangerous
     if (patch.agent_ext_tools_enabled !== undefined)
       state.config.agent_ext_tools_enabled = patch.agent_ext_tools_enabled
+    if (patch.agent_compact_threshold_chars !== undefined)
+      state.config.agent_compact_threshold_chars = patch.agent_compact_threshold_chars
+    if (patch.agent_compact_keep_turns !== undefined)
+      state.config.agent_compact_keep_turns = patch.agent_compact_keep_turns
     if (!isTauri()) return
     await tauriApi.saveConfig(state.config)
   }
@@ -2383,6 +2413,7 @@ export function useStore() {
     removeZone,
     reorderZones,
     resizeZone,
+    setSudaZoneSize,
     setZoneScale,
     setResourcesZone,
     reorderResourcesZoned,

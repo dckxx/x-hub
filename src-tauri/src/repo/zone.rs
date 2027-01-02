@@ -40,7 +40,8 @@ pub fn is_name_free(
 }
 
 /// 新建分区：落到分区序列尾部（sort_order = max + 1），「未分区」恒在成员陈列的最后一块；
-/// 尺寸默认 3×2（宽度 3 卡格 × 高度 2 卡行，均为下限）
+/// 这里落库基准尺寸 3×2（固定可见窗口，2026-12-27 issue #62），`create_zone` 命令随后
+/// 按 config.suda_zone_cols/rows 的默认值 resize（顶部「分区尺寸」选择器写入）
 pub fn create(conn: &Connection, name: &str) -> rusqlite::Result<ResourceZone> {
     let max: i64 = conn.query_row(
         "SELECT COALESCE(MAX(sort_order), -1) FROM resource_zones",
@@ -123,7 +124,8 @@ pub fn reorder(conn: &Connection, ids: &[i64]) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// 调整分区框尺寸（卡片格数；前端拖拽缩放已按格吸附，这里只做存在性与范围兜底）
+/// 调整单个分区框尺寸（卡片格数；前端拖拽缩放已按格吸附，这里只做存在性与范围兜底）。
+/// 2026-12-27 issue #62：cols/rows 从「下限语义」改为**固定可见窗口**（超出滚轮滚动）。
 pub fn resize(conn: &Connection, id: i64, cols: i64, rows: i64) -> Result<(), String> {
     if !exists(conn, id).map_err(|e| e.to_string())? {
         return Err(format!("NOT_FOUND: 分区 {id} 不存在"));
@@ -133,6 +135,15 @@ pub fn resize(conn: &Connection, id: i64, cols: i64, rows: i64) -> Result<(), St
         params![cols, rows, id],
     )
     .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 统一设置全部分区的可见尺寸（issue #62，顶部「分区尺寸」选择器）：单条 UPDATE，全部行一起改。
+pub fn resize_all(conn: &Connection, cols: i64, rows: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE resource_zones SET cols = ?1, rows = ?2",
+        params![cols, rows],
+    )?;
     Ok(())
 }
 
@@ -233,6 +244,19 @@ mod tests {
         let after = list(&conn).unwrap().into_iter().find(|x| x.id == z.id).unwrap();
         assert_eq!((after.cols, after.rows), (5, 1));
         assert!(resize(&conn, 9999, 3, 3).is_err());
+    }
+
+    #[test]
+    fn resize_all_sets_every_zone_to_the_same_fixed_window() {
+        let conn = init_in_memory().unwrap();
+        create(&conn, "A").unwrap();
+        create(&conn, "B").unwrap();
+        resize_all(&conn, 5, 4).unwrap();
+        let zones = list(&conn).unwrap();
+        assert_eq!(zones.len(), 2);
+        for z in zones {
+            assert_eq!((z.cols, z.rows), (5, 4));
+        }
     }
 
     #[test]

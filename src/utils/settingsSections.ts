@@ -9,6 +9,7 @@ import { Bot, CircleHelp, Database, Info, LayoutGrid, Palette, Puzzle, Settings,
 /** 各大类下的分区（左栏子项由此 + SECTION_GROUP 自动派生） */
 export const SECTIONS = [
   { id: 'general', label: '常规' },
+  { id: 'lock', label: '启动密码' },
   { id: 'ball', label: '悬浮球' },
   // macOS 系统权限（辅助功能 / 屏幕录制）：只在 macOS 上渲染（GeneralPanel 的 section 带 v-if="IS_MAC"），
   // Windows 的左栏与搜索不能出现这个空分区——消费方用 MAC_ONLY_SECTION_IDS 过滤
@@ -68,6 +69,7 @@ export type GroupId = (typeof GROUPS)[number]['id']
 /** 分区 → 大类（Record 的键类型是 SectionId，漏一个分区编译期就报错） */
 export const SECTION_GROUP: Record<SectionId, GroupId> = {
   general: 'general',
+  lock: 'general',
   ball: 'general',
   permissions: 'general',
   shortcut: 'general',

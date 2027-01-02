@@ -155,6 +155,56 @@ pub fn extract_icon_png(path: &str) -> Option<Vec<u8>> {
     out
 }
 
+/// 提取图片 / 视频等文件的 Shell 缩略图（`SIIGBF_THUMBNAILONLY`）为 PNG 字节（issue #63）。
+///
+/// 与 `extract_icon_png` 走同一条 `IShellItemImageFactory::GetImage` 链路，只是要的是
+/// **内容缩略图**（图片预览 / 视频封面）而不是文件关联图标。`size` 是方形包围盒最长边
+/// （Shell 保持画面比例）。失败 / 无缩略图处理器（txt、cfg 等）返回 None，调用方回退
+/// 文件类型图标。仅 Windows：macOS 侧暂未实现 QuickLook 缩略图。
+#[cfg(target_os = "windows")]
+pub fn extract_thumbnail_png(path: &str, size: i32) -> Option<Vec<u8>> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::DeleteObject;
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_THUMBNAILONLY,
+    };
+
+    if size <= 0 {
+        return None;
+    }
+    let entered = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    let out = (|| {
+        let factory: IShellItemImageFactory =
+            unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()? };
+        let hbm = unsafe {
+            factory.GetImage(SIZE { cx: size, cy: size }, SIIGBF_THUMBNAILONLY)
+        }
+        .ok()?;
+        let chosen = unsafe { hbitmap_to_dib(hbm) };
+        let _ = unsafe { DeleteObject(hbm.into()) };
+        let (mut buf, w, h) = chosen?;
+        bgra_premul_to_rgba(&mut buf);
+        let img = image::RgbaImage::from_raw(w, h, buf)?;
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .ok()?;
+        Some(png)
+    })();
+    if entered {
+        unsafe { CoUninitialize() };
+    }
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn extract_thumbnail_png(_path: &str, _size: i32) -> Option<Vec<u8>> {
+    None
+}
+
 /// 解析 `.lnk` 快捷方式的目标路径（IShellLink COM，替代 PowerShell WScript.Shell）。
 /// UWP 等无路径目标的快捷方式目标为空 → Err（与旧链路口径一致，调用方拒收）。
 #[cfg(target_os = "windows")]
@@ -562,6 +612,35 @@ mod tests {
         assert!(
             target.to_ascii_lowercase().ends_with(r"notepad.exe"),
             "解析出的目标不对: {target}"
+        );
+    }
+
+    /// 真机链路验证（issue #63）：Shell 内容缩略图（SIIGBF_THUMBNAILONLY）对普通图片
+    /// 必须返回可解码、最长边不超过请求值、保持宽高比的 PNG（不是拿文件图标冒充）。
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn extracts_real_thumbnail_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("thumb-sample.png");
+        let mut img = image::RgbaImage::new(640, 360);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgba([(x % 256) as u8, (y % 256) as u8, 160, 255]);
+        }
+        img.save(&p).unwrap();
+        let png = extract_thumbnail_png(&p.to_string_lossy(), 256).expect("图片缩略图提取失败");
+        let out = image::load_from_memory(&png).expect("缩略图不是合法 PNG");
+        assert!(
+            out.width() <= 256 && out.height() <= 256 && out.width() >= 128,
+            "缩略图尺寸不合理: {}x{}",
+            out.width(),
+            out.height()
+        );
+        // 宽高比保持 16:9（640x360 → 约 256x144）
+        assert!(
+            (out.width() as f64 / out.height() as f64 - 640.0 / 360.0).abs() < 0.05,
+            "缩略图没有保持原始宽高比: {}x{}",
+            out.width(),
+            out.height()
         );
     }
 }

@@ -15,6 +15,12 @@ pub enum Level {
     Write,
     /// 危险：删除类与 launch_resource
     Dangerous,
+    /// 工作区内的新建 / 编辑（ADR 0018）：授权锚点 = 工作区——Ask 档**免确认**，只读档仍禁，
+    /// Full 档直跑。现有三档表达不了「免审批但只读档仍禁」，故单列
+    WorkspaceWrite,
+    /// 工作区内的不可逆操作与 bash（ADR 0018）：Ask 档确认（可「本会话内允许」），
+    /// Full 档**全免且不受 `prompt_on_dangerous` 影响**
+    WorkspaceDangerous,
 }
 
 impl Level {
@@ -22,8 +28,8 @@ impl Level {
     pub fn as_str(&self) -> &'static str {
         match self {
             Level::Read => "read",
-            Level::Write => "write",
-            Level::Dangerous => "dangerous",
+            Level::Write | Level::WorkspaceWrite => "write",
+            Level::Dangerous | Level::WorkspaceDangerous => "dangerous",
         }
     }
 }
@@ -119,11 +125,12 @@ impl SessionGrants {
     }
 }
 
-/// 权限判定（循环里对每个工具调用先过这里，计划 §5 三档口径）：
-/// - ReadOnly：写/危险一律 Denied（兜底防御——它们本不该进 tools 列表）
-/// - Ask：Read 直跑；Write/Dangerous → 会话级授权命中直跑，否则 NeedApproval
-/// - Full：全部直跑；「不可逆操作仍提示」子开关（默认关）开启时 Dangerous 仍需确认，
-///   但「本会话内允许」同样生效（卡片上点了不再反复弹）
+/// 权限判定（循环里对每个工具调用先过这里，计划 §5 三档口径 + ADR 0018 工作区两档）：
+/// - ReadOnly：写/危险/工作区写删一律 Denied（兜底防御——它们本不该进 tools 列表）
+/// - Ask：Read 直跑；WorkspaceWrite（工作区内新建 / 编辑）**直跑**；Write/Dangerous/
+///   WorkspaceDangerous → 会话级授权命中直跑，否则 NeedApproval
+/// - Full：全部直跑；「不可逆操作仍提示」子开关（默认关）开启时**原 Dangerous** 仍需确认
+///   （「本会话内允许」同样生效）；工作区的 WorkspaceDangerous **不受该开关影响**（Q21：Full = 全免）
 pub fn decide(
     mode: PermissionMode,
     level: Level,
@@ -135,11 +142,13 @@ pub fn decide(
     match mode {
         PermissionMode::ReadOnly => match level {
             Level::Read => Decision::Execute,
-            Level::Write | Level::Dangerous => Decision::Denied,
+            Level::Write | Level::Dangerous | Level::WorkspaceWrite | Level::WorkspaceDangerous => {
+                Decision::Denied
+            }
         },
         PermissionMode::Ask => match level {
-            Level::Read => Decision::Execute,
-            Level::Write | Level::Dangerous => {
+            Level::Read | Level::WorkspaceWrite => Decision::Execute,
+            Level::Write | Level::Dangerous | Level::WorkspaceDangerous => {
                 if grants.is_granted(session_id, tool) {
                     Decision::Execute
                 } else {
@@ -148,7 +157,9 @@ pub fn decide(
             }
         },
         PermissionMode::Full => match level {
-            Level::Read | Level::Write => Decision::Execute,
+            Level::Read | Level::Write | Level::WorkspaceWrite | Level::WorkspaceDangerous => {
+                Decision::Execute
+            }
             Level::Dangerous => {
                 if !prompt_on_dangerous_in_full || grants.is_granted(session_id, tool) {
                     Decision::Execute
@@ -163,6 +174,23 @@ pub fn decide(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_levels_matrix() {
+        // ADR 0018 §3.1：WorkspaceWrite 在 Ask 档免确认、只读档仍禁；WorkspaceDangerous 在 Ask 档确认、
+        // Full 档全免且不受 prompt_on_dangerous 影响
+        let g = SessionGrants::default();
+        assert_eq!(decide(PermissionMode::ReadOnly, Level::WorkspaceWrite, "write_file", 1, &g, false), Decision::Denied);
+        assert_eq!(decide(PermissionMode::ReadOnly, Level::WorkspaceDangerous, "bash:git", 1, &g, false), Decision::Denied);
+        assert_eq!(decide(PermissionMode::Ask, Level::WorkspaceWrite, "write_file", 1, &g, false), Decision::Execute);
+        assert_eq!(decide(PermissionMode::Ask, Level::WorkspaceDangerous, "bash:git", 1, &g, false), Decision::NeedApproval);
+        assert_eq!(decide(PermissionMode::Full, Level::WorkspaceWrite, "write_file", 1, &g, false), Decision::Execute);
+        // prompt_on_dangerous=true 时原 Dangerous 仍确认，WorkspaceDangerous 照样直跑
+        assert_eq!(decide(PermissionMode::Full, Level::Dangerous, "launch_resource", 1, &g, true), Decision::NeedApproval);
+        assert_eq!(decide(PermissionMode::Full, Level::WorkspaceDangerous, "bash:git", 1, &g, true), Decision::Execute);
+        assert_eq!(Level::WorkspaceWrite.as_str(), "write");
+        assert_eq!(Level::WorkspaceDangerous.as_str(), "dangerous");
+    }
 
     #[test]
     fn readonly_denies_writes_even_if_granted() {

@@ -22,7 +22,7 @@ import {
   Wrench,
   X,
 } from '@lucide/vue'
-import { isTauri, tauriApi, type InstalledBrowser, type Resource, type ResourceZone } from '../api/tauri'
+import { isTauri, tauriApi, type Resource, type ResourceZone } from '../api/tauri'
 import { categorize } from '../utils/categories'
 import { useStore } from '../stores/workbench'
 import { reportClientError } from '../utils/error-report'
@@ -31,9 +31,11 @@ import { accentOf, fileAccentOf, iconSrc, useResourceIcon } from '../composables
 import { useAdaptivePolling } from '../composables/useAdaptivePolling'
 import { useSudaDrag } from '../composables/useSudaDrag'
 import { useSudaZoneDrag } from '../composables/useSudaZoneDrag'
+import { canPreviewFileThumb, useSudaFileThumbs } from '../composables/useSudaFileThumbs'
 import { isHttpWebTarget } from '../utils/web'
-import { isTargetMissingError } from '../utils/launchError'
+import { autoSudaScale, effectiveSudaScale, normalizeSudaScale } from '../utils/sudaIconScale'
 import { buildSubcategoryTree, categoryMatchesPath, subcatLeaf } from '../utils/subcategoryTree'
+import { useSudaContextMenu } from '../composables/useSudaContextMenu'
 import ContextMenu, { type ContextMenuItem } from './ContextMenu.vue'
 import ConfirmDialog from './ConfirmDialog.vue'
 import SubcatCascadeMenu from './SubcatCascadeMenu.vue'
@@ -97,7 +99,7 @@ function dropZoneIdAtPosition(p: { x: number; y: number }): number | null {
 }
 
 onMounted(async () => {
-  void installedBrowsers() // 预热浏览器列表，右键菜单即开即用
+  warmupBrowsers() // 预热浏览器列表，右键菜单即开即用
   if (!isTauri()) return
   const webview = getCurrentWebview()
   unlistenDrop = await webview.onDragDropEvent((event) => {
@@ -376,6 +378,10 @@ const visibleResources = computed<Resource[]>(() => {
   return []
 })
 
+// 文件卡片缩略图（issue #63）：懒加载（IntersectionObserver）+ 按需向 Shell 取图。
+// 只在当前展示的卡片上生效；失败/无缩略图自动回退扩展名或类型图标。
+const { thumbUrlOf, onThumbError } = useSudaFileThumbs(rootRef, visibleResources)
+
 const FILTER_TABS: FilterKey[] = ['全部', '常用', '应用', '网页', '文件']
 
 const emptyTitle = computed(() => {
@@ -437,30 +443,71 @@ function zkeyOf(b: ZoneBlock): string {
   return b.key == null ? '' : String(b.key)
 }
 
-// ---- 图标/卡片大小（issue #37）：全局 4 档离散缩放，分区可覆盖；档位经 CSS 变量
+// ---- 图标/卡片大小（issue #37）：全局 5 档离散缩放，分区可覆盖；档位经 CSS 变量
 // （--suda-scale）乘到卡片宽/行高/图标/内距上，缩放把手的吸附常量同步乘系数 ----
 const ICON_SCALE_OPTIONS: AppSelectOption[] = [
+  { value: '0.6', label: '特小' },
   { value: '0.8', label: '小' },
   { value: '1', label: '标准' },
   { value: '1.2', label: '大' },
   { value: '1.4', label: '特大' },
 ]
-/** 全局档位（config.suda_icon_scale）：缺省/异常值回退 1，范围钳到 0.5–2.0（与后端
+/** 手动全局档位（config.suda_icon_scale）：缺省/异常值回退 1，范围钳到 0.5–2.0（与后端
  *  分区级 set_scale 校验同口径）——手改配置写入离谱值不再把界面尺寸撑爆 */
-const globalIconScale = computed(() => {
-  const s = store.state.config.suda_icon_scale
-  return typeof s === 'number' && Number.isFinite(s) ? Math.min(2, Math.max(0.5, s)) : 1
-})
+const manualGlobalScale = computed(() => normalizeSudaScale(store.state.config.suda_icon_scale))
 const iconScaleValue = computed<string>({
-  get: () => String(globalIconScale.value),
+  get: () => String(manualGlobalScale.value),
   set: (v) => void store.setSudaIconScale(Number(v)),
 })
 function scaleLabel(s: number): string {
   return ICON_SCALE_OPTIONS.find((o) => Number(o.value) === s)?.label ?? '标准'
 }
-/** 分区实际生效的缩放：分区覆盖优先，未覆盖（null）跟随全局 */
+
+// ---- 分区尺寸（issue #62）：顶部「分区尺寸」统一设置所有分区 + 作为新建默认；单区仍可把手覆盖 ----
+/** 档位 = 卡片格数（3×2 ~ 5×4，全组合）；可选值序列即默认 3×2 在最前 */
+const ZONE_SIZE_OPTIONS: AppSelectOption[] = [3, 4, 5].flatMap((cols) =>
+  [2, 3, 4].map((rows) => ({ value: `${cols}x${rows}`, label: `${cols}×${rows}` })),
+)
+function zoneDim(v: unknown, fallback: number): number {
+  const n = Number(v)
+  return Number.isFinite(n) ? Math.min(12, Math.max(1, Math.trunc(n))) : fallback
+}
+const zoneSizeValue = computed<string>({
+  get: () =>
+    `${zoneDim(store.state.config.suda_zone_cols, 3)}x${zoneDim(store.state.config.suda_zone_rows, 2)}`,
+  set: (v) => {
+    const m = /^(\d+)x(\d+)$/.exec(v || '')
+    if (!m) return
+    void store
+      .setSudaZoneSize(Number(m[1]), Number(m[2]))
+      .catch((e) => showToast(String(e)))
+  },
+})
+
+// ---- 窗口自适应缩放：按速达视图内容区宽度换算倍率（口径见 utils/sudaIconScale.ts）。
+// 五档手动选择 / 分区覆盖仍保留，作为相对倍率乘在自适应倍率上。
+const viewWidth = ref(0)
+const autoScale = computed(() => autoSudaScale(viewWidth.value))
+let sudaResizeObserver: ResizeObserver | null = null
+onMounted(() => {
+  const el = rootRef.value
+  if (!el || typeof ResizeObserver === 'undefined') return
+  sudaResizeObserver = new ResizeObserver((entries) => {
+    const w = entries[entries.length - 1]?.contentRect.width ?? 0
+    if (w > 0) viewWidth.value = w
+  })
+  sudaResizeObserver.observe(el)
+})
+onBeforeUnmount(() => {
+  sudaResizeObserver?.disconnect()
+  sudaResizeObserver = null
+})
+
+/** 全局生效缩放 = 手动档位 × 窗口自适应倍率（再钳 0.5–2.0） */
+const globalIconScale = computed(() => effectiveSudaScale(manualGlobalScale.value, autoScale.value))
+/** 分区实际生效的缩放：分区覆盖优先，未覆盖（null）跟随全局；都乘窗口自适应倍率 */
 function effectiveScale(zone: ResourceZone | null): number {
-  return zone?.scale ?? globalIconScale.value
+  return effectiveSudaScale(zone?.scale ?? manualGlobalScale.value, autoScale.value)
 }
 
 // ---- 分区模式拖拽：跨区拖 = 改归属 + 插入序，reorder_resources_zoned 单命令原子落盘 ----
@@ -557,7 +604,8 @@ function onZoneHeadPointerDown(e: PointerEvent, zoneId: number) {
 }
 
 // ---- 分区框缩放：右下角把手拖动，尺寸以卡片格为吸附单元（宽度只会是整卡数，不会出现两卡半）；
-// cols/rows 是**下限**——空框保持设定占位，内容超出按行自动膨胀（grid-auto-rows 天然生长） ----
+// cols/rows 是**固定可见窗口**（issue #62）：空框保持设定占位，内容超出在分区内滚轮滚动、
+// 不再把卡片撑高（原先 min-height + grid-auto-rows 自动膨胀会把整行分区顶下去） ----
 const zoneResizing = ref<{ id: number; cols: number; rows: number } | null>(null)
 
 /** 分区当前尺寸：缩放中用预览值，否则用库值；未分区块无尺寸（整行宽自适应） */
@@ -567,6 +615,77 @@ function zoneSizeOf(b: ZoneBlock): { cols: number; rows: number } {
   if (pv && pv.id === b.zone.id) return { cols: pv.cols, rows: pv.rows }
   return { cols: b.zone.cols, rows: b.zone.rows }
 }
+
+/** 超出固定可见窗口（cols×rows）的成员数——>0 时头部显示 +N（issue #62）。
+ *  成员不再把卡片撑高，改为分区内滚轮滚动；缩放拖动预览时同步按预览尺寸算。 */
+function zoneOverflowCount(b: ZoneBlock): number {
+  if (!b.zone) return 0
+  const { cols, rows } = zoneSizeOf(b)
+  return Math.max(0, b.items.length - cols * rows)
+}
+
+// ---- 按行铺满判定（2026-12-27 最终口径） ----
+/** 行内剩余宽度 ≥ 一个「默认尺寸分区」的宽度 → 空着不拉伸；
+ *  剩余宽度 < 一个默认分区 → 这一行 flex-grow 铺满（卡片列 1fr 同步放宽）。
+ *  CSS 没法按 flex 行做条件判断，这里按 DOM top 把分区归行后算出该行是否铺满。 */
+const zoneFillKeys = ref<Set<string>>(new Set())
+/** 分区自然宽度（未拉伸）：cols×卡宽 + 列间距 + 区内边距 10×2 + 边框 1×2 */
+function zoneNaturalWidth(cols: number, scale: number): number {
+  return cols * 124 * scale + Math.max(0, cols - 1) * 10 + 22
+}
+function refreshZoneFill() {
+  if (!zoneMode.value) {
+    if (zoneFillKeys.value.size) zoneFillKeys.value = new Set()
+    return
+  }
+  const flow = bodyRef.value?.querySelector<HTMLElement>('.suda-zone-flow')
+  if (!flow) return
+  const blocks = new Map<string, ZoneBlock>()
+  for (const b of gridBlocks.value) if (b.zone) blocks.set(zkeyOf(b), b)
+  const rows: { top: number; els: HTMLElement[] }[] = []
+  for (const el of Array.from(flow.querySelectorAll<HTMLElement>(':scope > .suda-zone'))) {
+    if (el.dataset.zkey === '') continue // 未分区整行块不参与
+    const top = Math.round(el.getBoundingClientRect().top)
+    const row = rows.find((r) => Math.abs(r.top - top) <= 1)
+    if (row) row.els.push(el)
+    else rows.push({ top, els: [el] })
+  }
+  // 一个「默认大小的分区」= 顶部「分区」下拉选定的 cols（按全局缩放档算自然宽）
+  const defaultW = zoneNaturalWidth(
+    zoneDim(store.state.config.suda_zone_cols, 3),
+    effectiveScale(null),
+  )
+  const next = new Set<string>()
+  for (const row of rows) {
+    let used = 0
+    for (const el of row.els) {
+      const b = blocks.get(el.dataset.zkey ?? '')
+      if (b) used += zoneNaturalWidth(zoneSizeOf(b).cols, effectiveScale(b.zone))
+    }
+    used += Math.max(0, row.els.length - 1) * 14
+    // 余量够放一个（或更多）默认分区 → 留空不拉伸；不够放一个 → 本行铺满
+    if (flow.clientWidth - used < defaultW) {
+      for (const el of row.els) next.add(el.dataset.zkey ?? '')
+    }
+  }
+  const prev = zoneFillKeys.value
+  if (next.size !== prev.size || [...next].some((k) => !prev.has(k))) zoneFillKeys.value = next
+}
+// 分区增删/改尺寸/缩放/拖拽预览/窗口宽度变化后，等 DOM 更新完重新量行
+watch(
+  [
+    viewWidth,
+    manualGlobalScale,
+    zoneMode,
+    zoneResizing,
+    () => store.state.config.suda_zone_cols,
+    () => store.state.config.suda_zone_rows,
+    () => store.state.zones.map((z) => `${z.id}:${z.cols}:${z.rows}:${z.scale ?? ''}`).join('|'),
+  ],
+  () => void nextTick(refreshZoneFill),
+  { flush: 'post', deep: true },
+)
+onMounted(() => void nextTick(refreshZoneFill))
 
 function zoneStyleOf(b: ZoneBlock): Record<string, string> {
   // 未分区块/平铺块跟随全局；分区块用其覆盖值（无覆盖即全局）
@@ -587,7 +706,6 @@ function onZoneResizeDown(e: PointerEvent, zone: ResourceZone) {
     ?.querySelector<HTMLElement>('.suda-zone-grid')
   const body = bodyRef.value
   if (!grid || !body) return
-  const rect = grid.getBoundingClientRect()
   // 与 CSS 常量同步：卡宽 124 / 行高 100 / 间距 10（.suda-card 与 .suda-zone-grid 的 --suda-row-h）；
   // 卡宽/行高随分区图标缩放档位等比放大，间距固定
   const scale = effectiveScale(zone)
@@ -598,16 +716,25 @@ function onZoneResizeDown(e: PointerEvent, zone: ResourceZone) {
   const maxCols = Math.max(1, Math.floor((body.clientWidth - 22 + GAP) / (CELL_W + GAP)))
   const clampCols = (n: number) => Math.max(1, Math.min(12, n, maxCols))
   const clampRows = (n: number) => Math.max(1, Math.min(12, n))
-  zoneResizing.value = { id: zone.id, cols: zone.cols, rows: zone.rows }
+  // 以按下点为起点按**位移**吸附（2026-12-27 分区框 flex-grow 铺满后把手在分区框右下角，
+  // 不再等于卡片网格右下角；用绝对坐标会把「框比网格宽」的那段直接算成多出来的列 → 一拖就跳）
+  const startX = e.clientX
+  const startY = e.clientY
+  const startCols = zone.cols
+  const startRows = zone.rows
+  // 分区框铺满后实际列宽比 --suda-cell-w 大（1fr 列）：按当前渲染出来的实际列宽算位移吸附
+  const actualCellW =
+    startCols > 0 ? (grid.clientWidth - (startCols - 1) * GAP) / startCols : CELL_W
+  zoneResizing.value = { id: zone.id, cols: startCols, rows: startRows }
 
   const onMove = (ev: PointerEvent) => {
     if (ev.buttons === 0) {
       onUp()
       return
     }
-    // 吸附：宽度 n 格 = n*124+(n-1)*10 → n = round((px + 10) / 134)，行同式
-    const cols = clampCols(Math.round((ev.clientX - rect.left + GAP) / (CELL_W + GAP)))
-    const rows = clampRows(Math.round((ev.clientY - rect.top + GAP) / (CELL_H + GAP)))
+    // 吸附：每移动 (卡宽 + gap) 增减一列/一行（宽度只可能是整卡数）
+    const cols = clampCols(startCols + Math.round((ev.clientX - startX) / (actualCellW + GAP)))
+    const rows = clampRows(startRows + Math.round((ev.clientY - startY) / (CELL_H + GAP)))
     if (zoneResizing.value) zoneResizing.value = { id: zone.id, cols, rows }
   }
 
@@ -749,30 +876,6 @@ function onZoneMore(e: MouseEvent, zone: ResourceZone) {
   openMenu(e, zoneMenuItems(zone, e))
 }
 
-// ---- 右键「移动到分区」：点开二级列表（分区 + 未分区；当前归属不出现） ----
-function moveResourceToZone(r: Resource, zoneId: number | null) {
-  if (r.zone_id === zoneId) return
-  void store
-    .setResourcesZone([r.id], zoneId)
-    .then(() => {
-      const name = store.state.zones.find((z) => z.id === zoneId)?.name
-      showToast(zoneId == null ? '已移入未分区' : `已移入「${name}」`)
-    })
-    .catch((e) => showToast(String(e)))
-}
-
-/** 二级菜单沿用原右键坐标（ContextMenu 单实例换内容，视觉等同子菜单展开） */
-function openZoneMoveMenu(anchor: { clientX: number; clientY: number }, r: Resource) {
-  const items: ContextMenuItem[] = store.state.zones
-    .filter((z) => z.id !== r.zone_id)
-    .map((z) => ({ label: `移入「${z.name}」`, onClick: () => moveResourceToZone(r, z.id) }))
-  if (r.zone_id != null) {
-    items.push({ label: '移入「未分区」', onClick: () => moveResourceToZone(r, null) })
-  }
-  if (!items.length) return
-  openMenu({ clientX: anchor.clientX, clientY: anchor.clientY } as MouseEvent, items)
-}
-
 /** 被拖卡片跟手飞行的位移；非拖拽态不给 inline 样式，让位给 hover 位移。
  *  卡片拖拽时是 absolute（脱离流，见 .suda-card.is-dragging），所以要先平移到原位再叠加位移。
  *  这里刻意用独立的 `translate` 属性而不是 `transform`：位移必须即时跟手（不能进过渡列表），
@@ -804,37 +907,22 @@ function onCardClick(r: Resource) {
   void onOpen(r)
 }
 
-// ---- 右键菜单 ----
-const menu = ref({ visible: false, x: 0, y: 0, items: [] as ContextMenuItem[] })
+// ---- 右键菜单：资源菜单与分区菜单共用一个 ContextMenu 单实例。
+//      资源菜单的构造与动作（打开 / 提权 / 所在位置 / 网页多开 / 移动到分区 / 编辑 / 删除）
+//      在 useSudaContextMenu，与工作台「自定义速达」卡片是同一份实现；分区菜单仍在本组件内构造 ----
+const {
+  menu,
+  openMenu,
+  openResourceMenu,
+  openResource: onOpen,
+  deleteResource: onDeleteResource,
+  warmupBrowsers,
+} = useSudaContextMenu({ onEdit: startEditResource })
 
-function openMenu(e: MouseEvent, items: ContextMenuItem[]) {
-  // 必须延迟到当前事件派发结束后再置位：ContextMenu 在 window 上监听 contextmenu/click
-  // 用于点击别处关闭菜单，若在同一事件派发内同步置位，紧跟的全局关闭监听会在
-  // props 更新后立即把菜单关掉（表现为右键无反应）；已开时右键另一资源也无法重定位
-  setTimeout(() => {
-    menu.value = { visible: true, x: e.clientX, y: e.clientY, items }
-  }, 0)
-}
-
-async function onDeleteResource(r: Resource) {
-  await store.removeResource(r.id)
-  showToast(`已删除「${r.name}」`, {
-    label: '撤销',
-    onClick: async () => {
-      await store.addResource({
-        kind: r.kind,
-        name: r.name,
-        target: r.target,
-        category: r.category,
-        icon: r.icon,
-        args: r.args,
-        // 所属分区可能已被删除：按现存分区兜底，避免恢复时因分区不存在而失败
-        zoneId: store.state.zones.some((z) => z.id === r.zone_id) ? r.zone_id : null,
-        isCommand: r.is_command,
-      })
-      showToast('已恢复')
-    },
-  })
+/** 右键「编辑」：打开资源表单弹窗（editing 非空 = 编辑态） */
+function startEditResource(r: Resource) {
+  editing.value = r
+  formVisible.value = true
 }
 
 // ---- 批量管理：勾选 + 批量删除（配合大类/小类筛选形成「筛出一类 → 全选 → 删」的清理流）----
@@ -903,7 +991,10 @@ async function doBatchDelete() {
             icon: r.icon,
             args: r.args,
             zoneId: store.state.zones.some((z) => z.id === r.zone_id) ? r.zone_id : null,
+            description: r.description,
+            remarkLabel: r.remark_label,
             isCommand: r.is_command,
+            allowMulti: r.allow_multi,
           })
           restored++
         } catch {
@@ -929,127 +1020,18 @@ function onCardPointer(r: Resource, e: PointerEvent) {
   else onCardPointerDown(r, e)
 }
 
-// ---- 指定浏览器打开（网页资源）：列表来自本机已安装浏览器（Rust 注册表枚举） ----
-let browserCache: InstalledBrowser[] | null = null
-
-async function installedBrowsers(): Promise<InstalledBrowser[]> {
-  if (browserCache === null) {
-    try {
-      browserCache = isTauri() ? await tauriApi.listInstalledBrowsers() : []
-    } catch {
-      browserCache = []
-    }
+function onResourceContext(e: MouseEvent, r: Resource) {
+  // 批量管理模式下不弹单条菜单（避免「打开/编辑」在勾选语境里误触），也不放行原生菜单
+  if (batchMode.value) {
+    e.preventDefault()
+    return
   }
-  return browserCache
-}
-
-async function onOpenWithBrowser(r: Resource, b: InstalledBrowser) {
-  try {
-    await store.openResourceInBrowser(r.id, b.exe)
-  } catch (e) {
-    showToast(`无法用「${b.name}」打开：${String(e)}`)
-  }
-}
-
-async function onOpenInWindow(r: Resource) {
-  try {
-    await store.openResourceInWindow(r.id)
-  } catch (e) {
-    showToast(String(e))
-  }
-}
-
-/** 以管理员身份运行（UAC 确认）：仅「程序」资源有提权语义 */
-async function onOpenAsAdmin(r: Resource) {
-  try {
-    await store.launchResourceAsAdmin(r.id)
-  } catch (e) {
-    showToast(`无法以管理员身份运行「${r.name}」：${String(e)}`)
-  }
-}
-
-/** 在资源管理器中打开该资源所在位置并选中它 */
-async function onRevealInExplorer(r: Resource) {
-  try {
-    await store.revealResourceInExplorer(r.id)
-  } catch (e) {
-    showToast(`无法打开「${r.name}」所在位置：${String(e)}`)
-  }
-}
-
-async function onResourceContext(e: MouseEvent, r: Resource) {
-  e.preventDefault()
-  // 批量管理模式下不弹单条菜单（避免「打开/编辑」在勾选语境里误触）
-  if (batchMode.value) return
-  const items: ContextMenuItem[] = [{ label: '打开', onClick: () => onOpen(r) }]
-  const isApp = r.kind === 'app'
-  // UAC 提权是 Windows 专属（PowerShell Start-Process -Verb RunAs）；macOS 无对应语义，不显示。
-  // 命令模式（issue #57）不走「程序 + shell 参数」的提权链路，不显示。
-  if (isApp && !r.is_command && !IS_MAC) {
-    items.push({ label: '以管理员身份运行', onClick: () => void onOpenAsAdmin(r) })
-  }
-  // 「打开文件所在位置」只对本地路径型资源有意义（程序/文件），网页与命令没有所在目录
-  if (r.kind !== 'web' && !r.is_command) {
-    // 平台用语：Windows 是资源管理器的「打开文件所在位置」，macOS 是访达的「在访达中显示」
-    items.push({ label: IS_MAC ? '在访达中显示' : '打开文件所在位置', onClick: () => void onRevealInExplorer(r) })
-  }
-  // smb/ftp 等远程协议只有系统能打开：内嵌面板/独立窗口/指定浏览器入口只对 http(s) 出
-  let isWeb = false
-  if (r.kind === 'web') {
-    isWeb = true
-    if (isHttpWebTarget(r.target)) {
-      // 显式覆盖默认打开方式（默认方式见 设置 → 功能 → 速达）
-      items.push({ label: '在内嵌面板打开', dividerBefore: true, onClick: () => store.openWebPanel(r.id) })
-      items.push({ label: '在独立窗口打开', onClick: () => void onOpenInWindow(r) })
-      const browsers = await installedBrowsers()
-      for (const b of browsers) {
-        items.push({ label: `用 ${b.name} 打开`, onClick: () => void onOpenWithBrowser(r, b) })
-      }
-    }
-  }
-  // 移动到分区：只在建了分区后出现（当前归属不进列表；点开二级菜单沿用本坐标）
-  if (store.state.zones.length > 0) {
-    items.push({
-      label: '移动到分区',
-      dividerBefore: isWeb,
-      onClick: () => openZoneMoveMenu(e, r),
-    })
-  }
-  items.push({
-    label: '编辑',
-    dividerBefore: isWeb && store.state.zones.length === 0,
-    onClick: () => {
-      editing.value = r
-      formVisible.value = true
-    },
-  })
-  items.push({
-    label: '删除',
-    danger: true,
-    onClick: () => void onDeleteResource(r),
-  })
-  openMenu(e, items)
+  void openResourceMenu(e, r)
 }
 
 // ---- 弹窗 ----
 const formVisible = ref(false)
 const editing = ref<Resource | null>(null)
-
-async function onOpen(r: Resource) {
-  try {
-    await store.launchResource(r.id)
-  } catch (e) {
-    // 应用已卸载/移动：给一条能直接清理的出口，而不是只留一句看不清的路径报错
-    if (isTargetMissingError(e)) {
-      showToast(`找不到「${r.name}」对应的应用（可能已卸载或移动），可以删除这个条目`, {
-        label: '删除',
-        onClick: () => void onDeleteResource(r),
-      })
-      return
-    }
-    showToast(`无法打开「${r.name}」：${String(e)}`)
-  }
-}
 
 /** 后台抓取网页图标（favicon）并回填资源：导入书签 / 新增网页后自动补齐站点图标。
  *  抓取不阻塞导入（可能几十个域名、每个最长 8s）；回填前先确认资源还在且仍无图标，
@@ -1123,6 +1105,8 @@ async function onFormSubmit(payload: {
   remark?: string | null
   remarkLabel?: string | null
   isCommand?: boolean
+  /** 仅本地程序：允许多开（issue #64） */
+  allowMulti?: boolean
 }) {
   try {
     if (payload.id != null) {
@@ -1270,6 +1254,17 @@ function kindLabel(r: Resource): string {
         : '文件'
 }
 
+/** 文件卡片的扩展名徽标（issue #63）：没有内容缩略图时显示 TXT/XML/CFG… 代替通用文档图标。
+ *  文件夹 / 无扩展名 / 超长扩展名（>4 字符）返回空串，回退通用类型图标。 */
+function fileExtBadge(r: Resource): string {
+  if (r.kind !== 'file' || r.category === '文件夹') return ''
+  const name = r.target.split(/[\\/]/).pop() ?? ''
+  const i = name.lastIndexOf('.')
+  if (i <= 0) return ''
+  const ext = name.slice(i + 1).toUpperCase()
+  return /^[A-Z0-9]{1,4}$/.test(ext) ? ext : ''
+}
+
 function cardAccentStyle(r: Resource) {
   if (r.kind === 'file') {
     const a = fileAccentOf(r.category ?? '其他')
@@ -1317,7 +1312,20 @@ function cardAccentStyle(r: Resource) {
           </button>
         </template>
         <template v-else>
-          <span class="suda-size-select" title="卡片与图标大小（分区可单独覆盖）">
+          <span
+            v-if="zoneMode"
+            class="suda-size-select suda-zone-size-select"
+            title="分区尺寸：统一设置所有分区的可见格数（超出可在分区内滚轮查看）；单个分区仍可拖动右下角把手单独调整"
+          >
+            <span class="suda-zone-size-label">分区</span>
+            <AppSelect
+              v-model="zoneSizeValue"
+              compact
+              :options="ZONE_SIZE_OPTIONS"
+              aria-label="分区尺寸"
+            />
+          </span>
+          <span class="suda-size-select" title="卡片与图标大小（随窗口自适应；五档为相对大小，分区可单独覆盖）">
             <AppSelect
               v-model="iconScaleValue"
               compact
@@ -1520,6 +1528,7 @@ function cardAccentStyle(r: Resource) {
               'is-drop-hover': zoneMode && dropZoneKey === zkeyOf(g),
               'is-zone-dragging': zoneDragKey === g.key,
               'is-resizing': zoneResizing != null && zoneResizing.id === g.zone?.id,
+              'is-fill': zoneMode && zoneFillKeys.has(zkeyOf(g)),
             }"
             :style="zoneStyleOf(g)"
             :data-zkey="zkeyOf(g)"
@@ -1561,6 +1570,11 @@ function cardAccentStyle(r: Resource) {
                   {{ g.zone.name }}
                 </span>
                 <span class="suda-zone-count">{{ g.items.length }}</span>
+                <span
+                  v-if="zoneOverflowCount(g) > 0"
+                  class="suda-zone-overflow"
+                  :title="`还有 ${zoneOverflowCount(g)} 个，鼠标滚轮在分区内查看`"
+                >+{{ zoneOverflowCount(g) }}</span>
                 <button
                   v-if="!batchMode"
                   class="suda-zone-more"
@@ -1577,7 +1591,15 @@ function cardAccentStyle(r: Resource) {
                 <span class="suda-zone-count">{{ g.items.length }}</span>
               </template>
             </header>
-            <div :ref="setGridRef" class="suda-grid" :class="{ 'suda-zone-grid': zoneMode }">
+            <div
+              :ref="setGridRef"
+              class="suda-grid"
+              :class="{
+                'suda-zone-grid': zoneMode,
+                'is-overflowing': zoneMode && zoneOverflowCount(g) > 0,
+                'is-card-dragging': draggingCardId != null,
+              }"
+            >
               <template v-for="r in g.items" :key="r.id">
                 <div
                   v-if="!zoneMode && dropBeforeId === r.id"
@@ -1597,6 +1619,7 @@ function cardAccentStyle(r: Resource) {
                     selected: batchMode && batchChecked.has(r.id),
                   }"
                   :data-id="r.id"
+                  :data-file-thumb-id="canPreviewFileThumb(r) ? r.id : null"
                   :title="r.description ? `${r.name}\n${r.description}\n${r.target}` : r.target"
                   role="button"
                   tabindex="0"
@@ -1637,7 +1660,7 @@ function cardAccentStyle(r: Resource) {
                     class="suda-icon"
                     :class="{ 'web-default': showWebFallbackIcon(r) }"
                     :style="
-                      showImageIcon(r)
+                      showImageIcon(r) || thumbUrlOf(r)
                         ? {}
                         : { background: 'var(--suda-accent-soft)' }
                     "
@@ -1650,6 +1673,15 @@ function cardAccentStyle(r: Resource) {
                       draggable="false"
                       @error="onIconError(r)"
                     />
+                    <!-- 文件内容缩略图（issue #63）：图片预览 / 视频封面；失败时 @error 回退图标 -->
+                    <img
+                      v-else-if="thumbUrlOf(r)"
+                      class="suda-thumb"
+                      :src="thumbUrlOf(r)"
+                      alt=""
+                      draggable="false"
+                      @error="onThumbError(r)"
+                    />
                     <Globe
                       v-else-if="showWebFallbackIcon(r)"
                       class="suda-file-icon"
@@ -1657,14 +1689,24 @@ function cardAccentStyle(r: Resource) {
                       :stroke-width="1.7"
                       :style="{ color: 'var(--c-green-ink)' }"
                     />
-                    <component
-                      v-else-if="r.kind === 'file'"
-                      :is="fileIconOf(r)"
-                      class="suda-file-icon"
-                      :size="25"
-                      :stroke-width="1.7"
-                      :style="{ color: 'var(--suda-accent)' }"
-                    />
+                    <template v-else-if="r.kind === 'file'">
+                      <span
+                        v-if="fileExtBadge(r)"
+                        class="suda-file-ext"
+                        :style="{ color: 'var(--suda-accent-ink)' }"
+                        :title="`文件类型：${fileExtBadge(r)}`"
+                      >
+                        {{ fileExtBadge(r) }}
+                      </span>
+                      <component
+                        v-else
+                        :is="fileIconOf(r)"
+                        class="suda-file-icon"
+                        :size="25"
+                        :stroke-width="1.7"
+                        :style="{ color: 'var(--suda-accent)' }"
+                      />
+                    </template>
                     <span
                       v-else
                       class="suda-letter"
@@ -1685,7 +1727,8 @@ function cardAccentStyle(r: Resource) {
             <p v-if="zoneMode && g.items.length === 0" class="suda-zone-empty">
               {{ g.zone ? '拖动资源到这里' : '未分区的资源会显示在这里' }}
             </p>
-            <!-- 尺寸把手：拖动按整卡格吸附（宽度只会是整卡数）；cols/rows 为下限，内容超出自动按行膨胀 -->
+            <!-- 尺寸把手：拖动按整卡格吸附（宽度只会是整卡数）；cols/rows 为固定可见窗口，
+                 内容超出在分区内滚轮滚动（头部 +N 提示），不再自动长高 -->
             <span
               v-if="g.zone && !batchMode && zoneMode"
               class="suda-zone-resize"
@@ -1819,6 +1862,17 @@ function cardAccentStyle(r: Resource) {
 .suda-size-select {
   display: inline-flex;
 }
+/* 分区尺寸选择器（issue #62）：文字标签 + 与图标尺寸同款的 30px 紧凑下拉 */
+.suda-zone-size-select {
+  align-items: center;
+  gap: 5px;
+}
+.suda-zone-size-label {
+  flex-shrink: 0;
+  font-size: 0.72rem;
+  color: var(--text-4);
+  white-space: nowrap;
+}
 .suda-size-select :deep(.app-select-trigger) {
   min-height: 30px;
   padding: 0 8px;
@@ -1868,7 +1922,7 @@ function cardAccentStyle(r: Resource) {
         未分区与平铺块占满整行；flat = 平铺模式的无框单块 ---- */
 .suda {
   /* 分区网格的行高单元（卡片自然高度 98px 上取整留 2px 余量）：行数尺寸以它为基准；
-     卡宽/行高/图标随图标缩放档位 --suda-scale（小 0.8 / 标准 1 / 大 1.2 / 特大 1.4）等比换算 */
+     卡宽/行高/图标随图标缩放档位 --suda-scale（特小 0.6 / 小 0.8 / 标准 1 / 大 1.2 / 特大 1.4）等比换算 */
   --suda-scale: 1;
   --suda-cell-w: calc(124px * var(--suda-scale));
   --suda-row-h: calc(100px * var(--suda-scale));
@@ -1878,6 +1932,11 @@ function cardAccentStyle(r: Resource) {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
+  /* 分区横向流式并排（2026-12-27 最终口径）：gap 恒 14px，是否铺满按行由 refreshZoneFill() 决定——
+     行内余量够放一个「默认尺寸分区」就留空（本类 flex-start 左对齐）；不够放一个才给该行加
+     .is-fill 让分区按 cols 权重 flex-grow 吃掉余量、框内卡片列 1fr 同步放宽。
+     不再用 space-between（大空洞）/ space-evenly（间距忽大忽小）。 */
+  justify-content: flex-start;
   gap: 14px;
 }
 .suda-zone {
@@ -1891,10 +1950,24 @@ function cardAccentStyle(r: Resource) {
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-lg);
   padding: 8px 10px 10px;
-  /* 框宽贴合 cols 列内容（不会整行铺满留一片空框）；未分区块另行放开为整行宽 */
+  /* 框宽基准 = cols 列内容；未分区块另行放开为整行宽 */
   width: fit-content;
   max-width: 100%;
   transition: border-color 0.15s, background 0.15s, opacity 0.15s;
+}
+/* 分区按行决定是否铺满（2026-12-27 最终口径）：
+   - 行内余量 ≥ 一个「默认尺寸分区」的宽度 → 留空，分区保持自然宽度（flex-basis 固定，不拉伸）；
+   - 余量 < 一个默认分区 → 该行分区加 `.is-fill`（flex-grow 按 cols 权重吃掉余量），
+     同时 .suda-zone-grid 的列换 1fr、卡片 width:100% 同步放宽铺满。
+   flex-basis 始终是自然宽度（cols×卡宽 + 间距 + 内边距/边框），换行判断不受铺满影响。
+   是否 is-fill 由 refreshZoneFill() 按 DOM 行分组 + 实际宽度算出。 */
+.suda-zone:not(.unzoned-block):not(.flat) {
+  flex-basis: calc(
+    var(--zone-cols, 3) * var(--suda-cell-w) + (var(--zone-cols, 3) - 1) * 10px + 22px
+  );
+}
+.suda-zone.is-fill {
+  flex-grow: var(--zone-cols, 1);
 }
 /* 拖拽导入时落点命中的分区（issue #38）：品牌描边 + 底色提示「松手落这里」 */
 .suda-zone.is-drop-hover {
@@ -1924,13 +1997,46 @@ function cardAccentStyle(r: Resource) {
   background: transparent;
   border: 1px solid var(--border-soft);
 }
-/* 分区网格按格定宽定行：cols 列 × rows 行为**下限**占位（min-height 兜底空框），
-   内容超出时 grid-auto-rows 自然生长 = 自动膨胀；吸附单元见 onZoneResizeDown 常量 */
+/* 分区网格按格定宽定行：cols 列 × rows 行为**固定可见窗口**（issue #62）——
+   内容超出时分区内纵向滚动（滚轮），不再用 min-height + grid-auto-rows 自动长高把整行分区顶下去；
+   吸附单元见 onZoneResizeDown 常量。滚动条隐藏：铺满后列宽随分区框变化，滚动条会挤压/裁切网格，
+   溢出数量由头部 +N 徽标提示（title 说明滚轮查看）。
+   注意：height 按 rows 行 × (行高 + 10px gap) − 10px 算，与 .suda-grid 的 gap:10px 同步。 */
 .suda-zone:not(.unzoned-block):not(.flat) .suda-zone-grid {
   grid-template-columns: repeat(var(--zone-cols, 3), var(--suda-cell-w));
   grid-auto-rows: var(--suda-row-h);
-  min-height: calc(var(--zone-rows, 2) * (var(--suda-row-h) + 10px) - 10px);
+  height: calc(var(--zone-rows, 2) * (var(--suda-row-h) + 10px) - 10px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
   justify-content: start;
+}
+/* 铺满行（is-fill）：分区框被 flex-grow 拉宽后卡片列同步 1fr 等比放宽，不再留内部空白。
+   ⚠️ 必须带 :not(.unzoned-block):not(.flat) —— 基础规则 `.suda-zone:not(...):not(...) .suda-zone-grid`
+   有 4 个类选择器（特异性 0,4,0），只写 `.suda-zone.is-fill .suda-zone-grid`（0,3,0）会被压住，
+   表现就是分区框拉宽了但列还是固定卡宽 → 分区内右侧空一块。 */
+.suda-zone.is-fill:not(.unzoned-block):not(.flat) .suda-zone-grid {
+  grid-template-columns: repeat(var(--zone-cols, 3), minmax(0, 1fr));
+}
+.suda-zone:not(.unzoned-block):not(.flat) .suda-zone-grid::-webkit-scrollbar {
+  display: none;
+}
+/* 拖拽中的卡片是网格内 absolute 跟手元素（会跨区飞行）——固定高度新增的 overflow 裁剪
+   不能把它裁掉：拖拽期间临时放开滚动裁剪，松手恢复。 */
+.suda-zone:not(.unzoned-block):not(.flat) .suda-zone-grid.is-card-dragging {
+  overflow: visible;
+}
+/* 铺满行（is-fill）里卡片宽度随 1fr 列走；未铺满的行仍是 --suda-cell-w 固定卡宽。
+   拖拽态是 position:absolute（脱离流）：100% 会变成整张网格宽，必须按当前列数算回一格宽；
+   占位 .suda-drop-slot 同样从固定卡宽改成自适应列宽（否则它比卡片窄会错位）。 */
+.suda-zone.is-fill .suda-zone-grid > .suda-card {
+  width: 100%;
+}
+.suda-zone.is-fill .suda-zone-grid > .suda-card.is-dragging {
+  width: calc((100% - (var(--zone-cols, 3) - 1) * 10px) / var(--zone-cols, 3));
+}
+.suda-zone.is-fill .suda-zone-grid > .suda-drop-slot {
+  width: auto;
 }
 /* 缩放进行中不做过渡，尺寸跟手即时 */
 .suda-zone.is-resizing {
@@ -2010,6 +2116,17 @@ function cardAccentStyle(r: Resource) {
   background: var(--bg-card-solid);
   border-radius: var(--radius-pill);
   padding: 1px 8px;
+}
+/* 超出固定窗口的成员数（issue #62）：+N 提示可在分区内滚轮查看 */
+.suda-zone-overflow {
+  flex-shrink: 0;
+  font-size: 0.65rem;
+  font-weight: 600;
+  color: var(--brand-500);
+  background: var(--brand-50);
+  border-radius: var(--radius-pill);
+  padding: 1px 6px;
+  white-space: nowrap;
 }
 .suda-zone-more {
   margin-left: auto;
@@ -2245,6 +2362,26 @@ function cardAccentStyle(r: Resource) {
   height: var(--suda-icon-size);
   border-radius: calc(14px * var(--suda-scale, 1));
   object-fit: contain;
+}
+/* 文件内容缩略图（issue #63）：铺满图标格并按比例裁切；与 .suda-img（应用图标 contain）区分 */
+.suda-thumb {
+  display: block;
+  width: var(--suda-icon-size);
+  height: var(--suda-icon-size);
+  border-radius: calc(14px * var(--suda-scale, 1));
+  object-fit: cover;
+}
+/* 文档类文件没有缩略图时显示扩展名（TXT / XML / CFG…），比通用文档图标更有信息量 */
+.suda-file-ext {
+  max-width: 100%;
+  padding: 0 3px;
+  font-size: calc(0.75rem * var(--suda-scale, 1));
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  user-select: none;
 }
 .suda-name {
   display: inline-flex;

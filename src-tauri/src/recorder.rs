@@ -9,9 +9,10 @@
 //! - 录制帧写 PNG 临时文件（比裸 RGBA 省 90%+ 磁盘），内存只留帧路径表和有上限的调色板采样；
 //! - 仅依赖 xcap/gif/color_quant 三个新增 crate，不捆绑 ffmpeg。
 //!
-//! 窗口约定（AGENTS.md 约定 41）：两窗启动期 init 预创建隐藏常驻，运行期只重定位 + 显隐，
-//! 绝不运行期 build/destroy；快捷键与命令都必须经 async 命令或 app.listen 回调进入
-//! （同步命令跑在主线程，现场建窗/操作窗口会互相阻塞死锁，与倒计时浮窗同一坑）。
+//! 窗口约定（AGENTS.md 约定 41）：选区层启动期 init 预创建隐藏常驻（F1 要即时弹出）；
+//! 控制条启动不预创建，首次开始录制时在后台线程（async 命令）按需建窗，建好后隐藏常驻复用
+//! （2026-12-27 内存优化，隐藏 renderer 实测 ~11MB）。快捷键与命令都必须经 async 命令或
+//! app.listen 回调进入（同步命令跑在主线程，现场建窗/操作窗口会互相阻塞死锁，与倒计时浮窗同一坑）。
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -203,10 +204,12 @@ fn captures_dir() -> Result<PathBuf, String> {
 const SAMPLE_PIXEL_CAP: usize = 2_000_000;
 
 // ---------------------------------------------------------------------------
-// 窗口生命周期：启动预创建，运行期只重定位 + 显隐
+// 窗口生命周期：选区层启动预创建；控制条首次录制时按需建（隐藏常驻复用）
 // ---------------------------------------------------------------------------
 
-/// 预创建选区层与控制条（lib.rs setup 调用，隐藏常驻；运行期绝不建窗，见约定 41）
+/// 启动期只预创建选区层（lib.rs setup 调用，隐藏常驻；F1 必须即时弹出）。
+/// 控制条不再预创建（2026-12-27 内存优化）：首次开始录制时由 `ensure_control_window`
+/// 在后台线程按需建窗，建好后隐藏常驻复用。
 pub fn init(app: &AppHandle) {
     if app.get_webview_window(RECORDER_OVERLAY_LABEL).is_none() {
         match tauri::WebviewWindowBuilder::new(
@@ -238,37 +241,8 @@ pub fn init(app: &AppHandle) {
             Err(e) => log::warn!("[截图/录屏] 预创建选区层失败: {e}"),
         }
     }
-    if app.get_webview_window(RECORDER_CONTROL_LABEL).is_none() {
-        match tauri::WebviewWindowBuilder::new(
-            app,
-            RECORDER_CONTROL_LABEL,
-            tauri::WebviewUrl::App("recorder.html".into()),
-        )
-        .title("GIF 录制")
-        .inner_size(200.0, 64.0)
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .visible(false)
-        .shadow(false)
-        .additional_browser_args(crate::ADDITIONAL_BROWSER_ARGS)
-        // 关浏览器加速键（F5 / Ctrl+R / Ctrl+P…）：tauri 2.13 官方开关，建窗时生效；
-        // 右键菜单 / DevTools 仍由 lockdown_webview 走 COM
-        .browser_accelerator_keys(false)
-        .build()
-        {
-            Ok(win) => {
-                crate::lockdown_webview(&win);
-                crate::win_taskbar::apply(&win);
-            }
-            Err(e) => log::warn!("[截图/录屏] 预创建控制条失败: {e}"),
-        }
-    }
-    // 贴图窗口不预创建：每次钉屏都按需建（ensure_pin_window），隐藏 renderer
-    // 每个约 20–40MB，而多数会话可能一次都不钉。钉屏本身是截图后的主动动作，
-    // 首次建窗多花一两百毫秒无感；建好之后隐藏常驻复用。
+    // 控制条与贴图窗口不预创建：控制条只在真正开始 GIF 录制时才需要（多数会话不录）；
+    // 贴图窗口每次钉屏按需建（ensure_pin_window）。建好之后都隐藏常驻复用。
 }
 
 /// 按需创建 / 复用贴图窗口（pin-shot-{i}）。
@@ -993,6 +967,14 @@ pub async fn recorder_start(
         )
     };
 
+    // ---- 控制条按需建窗（2026-12-27 内存优化）----
+    // 启动不再预创建控制条；首次录制开始时在 async 命令的后台线程建窗（约定 41①），
+    // 建完等页面加载完成，后面紧接着 emit recorder-control-start 才不会丢事件。
+    if let Err(e) = ensure_control_window(&app) {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(e);
+    }
+
     // ---- 通知前端切录制态（红框外置 4px 显示，屏幕可见、GIF 不入画）----
     // 选区层**保持显示**（用户要始终看得到录制范围）+ 点击穿透（不挡被录应用）；
     // 遮罩/把手/面板由前端 recording=true 隐藏。等 120ms 让红框外置渲染完成 +
@@ -1070,7 +1052,7 @@ pub async fn recorder_start(
         *guard = Some(rec);
     }
 
-    // 控制条（预创建复用）：重定位到选区外侧后显示，并下发新会话重置事件
+    // 控制条（按需建好后复用）：重定位到选区外侧后显示，并下发新会话重置事件
     // （含 max_seconds，控制条据此在到达时长上限时自动停止——旧实现只 break 不收尾，
     // 计时器继续走、状态停在录制中，用户还得手点一次停止）
     show_control_window(&app, &region);
@@ -2260,6 +2242,79 @@ fn draw_cursor(_rgba: &mut [u8], _width: u32, _height: u32, _origin_x: i32, _ori
 // 悬浮控制条窗口
 // ---------------------------------------------------------------------------
 
+/// 控制条按需建窗单飞锁：防并发 recorder_start 重复建同名窗口（后到者等锁后直接复用）。
+static CONTROL_BUILD_LOCK: Mutex<()> = Mutex::new(());
+/// 控制条前端监听就绪标志：RecorderControl onMounted 注册完全部 listen 后调
+/// `recorder_control_ready` 置位。按需建窗后首次开录必须等它，否则 `recorder-control-start`
+/// 会在监听注册前发出而丢失（窗口预创建时代监听早已就绪，不需要这个握手）。
+static CONTROL_READY: AtomicBool = AtomicBool::new(false);
+
+/// 控制条前端监听就绪（RecorderControl onMounted 末尾调用）。
+#[tauri::command]
+pub fn recorder_control_ready() {
+    CONTROL_READY.store(true, Ordering::SeqCst);
+}
+
+/// 按需创建（或复用）录制控制条窗口。
+/// 2026-12-27 内存优化：启动不再预创建；首次开始录制时由 async 命令线程（后台线程）调用，
+/// 符合约定 41①。建完等页面加载 + 前端监听就绪（`CONTROL_READY`）再返回——调用方紧接着
+/// emit `recorder-control-start`，监听没注册就发会丢事件（同 ensure_pin_window 口径）。
+fn ensure_control_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
+    let _guard = CONTROL_BUILD_LOCK.lock().map_err(|e| e.to_string())?;
+    if let Some(win) = app.get_webview_window(RECORDER_CONTROL_LABEL) {
+        return Ok(win);
+    }
+    CONTROL_READY.store(false, Ordering::SeqCst);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let tx = Mutex::new(Some(tx));
+    let win = tauri::WebviewWindowBuilder::new(
+        app,
+        RECORDER_CONTROL_LABEL,
+        tauri::WebviewUrl::App("recorder.html".into()),
+    )
+    .title("GIF 录制")
+    .inner_size(200.0, 64.0)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .visible(false)
+    .shadow(false)
+    .additional_browser_args(crate::ADDITIONAL_BROWSER_ARGS)
+    // 关浏览器加速键（F5 / Ctrl+R / Ctrl+P…）：tauri 2.13 官方开关，建窗时生效；
+    // 右键菜单 / DevTools 仍由 lockdown_webview 走 COM
+    .browser_accelerator_keys(false)
+    .on_page_load(move |_win, payload| {
+        if payload.event() == tauri::webview::PageLoadEvent::Finished {
+            if let Ok(mut guard) = tx.lock() {
+                if let Some(tx) = guard.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+    })
+    .build()
+    .map_err(|e| format!("创建录制控制条窗口失败: {e}"))?;
+    crate::lockdown_webview(&win);
+    crate::win_taskbar::apply(&win);
+    // 页面很轻，3s 兜底足够；超时也照常返回，最多丢一次控制条事件（与 ensure_pin_window 同款）
+    let _ = rx.recv_timeout(Duration::from_secs(3));
+    // 再等前端把 listen 注册完（RecorderControl onMounted 末尾调 recorder_control_ready）——
+    // 页面加载完不等于 listen 的 IPC 往返已完成，不等就可能把 recorder-control-start 发丢。
+    for _ in 0..100 {
+        if CONTROL_READY.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !CONTROL_READY.load(Ordering::SeqCst) {
+        log::warn!("[截图/录屏] 控制条前端监听就绪超时，继续（可能丢一次开始事件）");
+    }
+    log::info!("[截图/录屏] 控制条窗口已按需创建（隐藏常驻）");
+    Ok(win)
+}
+
 fn show_control_window(app: &AppHandle, region: &RecRegion) {
     // 放到选区外侧：优先右侧，其次下侧；放不下就放屏幕左上角
     let (mut cx, mut cy) = (region.x + region.width as i32 + 8, region.y);
@@ -2283,7 +2338,7 @@ fn show_control_window(app: &AppHandle, region: &RecRegion) {
         log::warn!("[截图/录屏] 控制条窗口未就绪");
         return;
     };
-    // 物理坐标定位（HiDPI 安全）；尺寸在 init 时已固定，无需重设
+    // 物理坐标定位（HiDPI 安全）；尺寸在建窗时已固定，无需重设
     let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(cx, cy)));
     // 不抢焦点：录制的是用户正在操作的应用，控制条点按无需焦点
     crate::webview_mem::on_shown(app, RECORDER_CONTROL_LABEL);

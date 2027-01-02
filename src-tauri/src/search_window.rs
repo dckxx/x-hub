@@ -525,7 +525,9 @@ fn open_resource_without_main(
         }
         // 程序 / 文件：走与 launch_resource 完全一致的既有路径（含「已在运行则调度到前台」）
         _ => {
-            crate::commands::launch_resource_inner(state, id)?;
+            // 内核已改成接收 AppHandle（不再持有 DB 锁做外部调用）；这里在异步运行时线程上，
+            // 不是 UI 主线程，和 launch_resource 的 spawn_blocking 同一条安全路径。
+            crate::commands::launch_resource_inner(app, id)?;
             Ok(true)
         }
     }

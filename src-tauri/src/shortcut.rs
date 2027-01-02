@@ -100,6 +100,17 @@ pub fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                         let _ = app.emit("notes-shortcut", ());
                     } else if same_hotkey(&cfg.shot_shortcut, &pressed) {
                         let _ = app.emit("shot-shortcut", ());
+                    } else if let Some(entry) = crate::ext_shortcut::lookup(shortcut.id()) {
+                        // 扩展快捷键（ext_shortcut.rs）。plan 已保证扩展键不与宿主键同键，
+                        // 放在兜底之前是防御：注册表若残留与宿主同键的项，宁可走扩展分支
+                        // 并落日志，也不能被当成「主窗显隐」
+                        log::info!(
+                            "[快捷键] 扩展 {} 的「{}」触发: {}",
+                            entry.ext_id,
+                            entry.title,
+                            entry.key
+                        );
+                        crate::ext_shortcut::emit_fired(app, &entry);
                     } else {
                         let _ = app.emit("global-shortcut-toggle", ());
                     }
@@ -154,6 +165,14 @@ pub fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         log::info!("[快捷键] 已注册截图快捷键: {}", config.shot_shortcut);
     }
     // GIF 录制入口已并入截图工具栏（issue #51），旧配置里的 recorder_shortcut 不再注册。
+    // 扩展快捷键：宿主六键注册完之后再同步——冲突裁定以宿主键为准（plan 比对的是配置值）。
+    // 必须进 async runtime：register 要等热键线程回话，不能在 setup 的同步上下文里等
+    let h = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = crate::ext_shortcut::sync(h).await {
+            log::warn!("[快捷键] 扩展快捷键启动同步失败: {e}");
+        }
+    });
     Ok(())
 }
 
@@ -187,6 +206,14 @@ pub fn rebind_shortcut(app: &AppHandle, previous: &str, next: &str) -> Result<()
         }
         return Err(format_shortcut_error(&e));
     }
+    // 宿主键改走后，原先因与它冲突而让位的扩展键有机会生效——重新裁定。
+    // 本函数从同步命令上下文进来，sync 内部要 register，必须 spawn
+    let h = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = crate::ext_shortcut::sync(h).await {
+            log::warn!("[快捷键] 宿主键改绑后同步扩展快捷键失败: {e}");
+        }
+    });
     Ok(())
 }
 

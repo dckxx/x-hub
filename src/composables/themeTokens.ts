@@ -70,11 +70,21 @@ export function collectThemeTokens(): XHubThemeTokens {
   return { mode, preset, accent, wallpaper, tokens }
 }
 
-/** 活动扩展 iframe 注册表：frame → 扩展 id（主题广播 + 扩展间事件路由共用） */
-const activeFrames = new Map<HTMLIFrameElement, { extId: string; origin: string }>()
+/** 活动扩展 iframe 注册表：frame → 扩展 id / origin / 形态（主题广播 + 事件路由 + 快捷键投递共用）。
+ *  origin 在入口 URL 解析后才非空，因此「origin 非空」即「帧已真正加载过入口」 */
+const activeFrames = new Map<HTMLIFrameElement, { extId: string; origin: string; surface: string }>()
 
-export function registerExtensionFrame(el: HTMLIFrameElement | null, extId: string, origin = '') {
-  if (el) activeFrames.set(el, { extId, origin })
+export function registerExtensionFrame(
+  el: HTMLIFrameElement | null,
+  extId: string,
+  origin = '',
+  surface = '',
+) {
+  if (el) {
+    // 重注册时保留已解析的 origin（切扩展 / 切形态会先 unregister 再 register，origin 此刻可能还没算出来）
+    const prev = activeFrames.get(el)
+    activeFrames.set(el, { extId, origin: origin || prev?.origin || '', surface })
+  }
 }
 
 export function unregisterExtensionFrame(el: HTMLIFrameElement | null) {
@@ -116,12 +126,58 @@ export function broadcastExtensionEvent(fromExtId: string, event: string, payloa
  * 与广播 broadcastExtensionEvent 的区别：只发给目标扩展、跳过白名单校验——
  * 调用侧（宿主 UI）自己把关。
  */
-export function sendEventToExtension(extId: string, event: string, payload: unknown) {
+export function sendEventToExtension(extId: string, event: string, payload: unknown, surface?: string) {
   for (const [frame, meta] of activeFrames) {
-    if (meta.extId === extId && meta.origin) {
-      frame.contentWindow?.postMessage({ __xhub: true, type: 'event', event, payload }, meta.origin)
-    }
+    if (meta.extId !== extId || !meta.origin) continue
+    // 指定 surface 时只投给对应形态的 iframe（多形态并存不串）；background 只投一处
+    if (surface !== undefined && surface !== 'background' && meta.surface !== surface) continue
+    frame.contentWindow?.postMessage({ __xhub: true, type: 'event', event, payload }, meta.origin)
+    if (surface === 'background') break
   }
+}
+
+/** 某个 iframe 注册时的 surface（flush 待投递队列时按 extId+surface 精确取） */
+export function extensionFrameSurface(frame: HTMLIFrameElement): string | undefined {
+  return activeFrames.get(frame)?.surface
+}
+
+/**
+ * 某扩展某形态的 iframe 是否已真正加载（入口已解析、桥脚本能收消息）。
+ * 快捷键触发时据此决定「只切视图 + 投递」还是「走完整打开流程 + 入队补投」——
+ * 已打开的扩展不能因快捷键重载（会丢扩展内未保存的状态）。
+ */
+export function hasLiveExtensionFrame(extId: string, surface?: string): boolean {
+  for (const meta of activeFrames.values()) {
+    if (meta.extId !== extId || !meta.origin) continue
+    if (surface === undefined || meta.surface === surface) return true
+  }
+  return false
+}
+
+/**
+ * 宿主 → 扩展的待投递队列：iframe 还没加载完时 postMessage 没有监听者会被直接丢弃，
+ * 先记下来，等该扩展任一 iframe 发出首条桥消息（证明桥脚本已在跑）再由
+ * useExtensionFrame 取走投递。与「首帧补发 variant」同一模式。
+ */
+const pendingEvents = new Map<string, Array<{ event: string; payload: unknown }>>()
+/** 每个 (extId, surface) 最多保留的待投递事件数：避免 iframe 一直没加载时无限堆积 */
+const PENDING_EVENTS_MAX = 32
+const queueKey = (extId: string, surface?: string) => `${extId}\u0000${surface ?? ''}`
+
+export function queueExtensionEvent(extId: string, event: string, payload: unknown, surface?: string) {
+  const key = queueKey(extId, surface)
+  const list = pendingEvents.get(key) ?? []
+  list.push({ event, payload })
+  if (list.length > PENDING_EVENTS_MAX) list.splice(0, list.length - PENDING_EVENTS_MAX)
+  pendingEvents.set(key, list)
+}
+
+/** 取走（并清空）某扩展某形态的待投递事件（surface 缺省 = 未指定形态的那一桶） */
+export function takeQueuedExtensionEvents(extId: string, surface?: string): Array<{ event: string; payload: unknown }> {
+  const key = queueKey(extId, surface)
+  const list = pendingEvents.get(key)
+  pendingEvents.delete(key)
+  return list ?? []
 }
 
 // ---------------------------------------------------------------------------

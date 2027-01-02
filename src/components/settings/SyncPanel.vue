@@ -20,6 +20,8 @@ import { isTauri, tauriApi } from '../../api/tauri';
 import type { SyncCloudStats, SyncDeviceInfo, SyncStatus } from '../../api/tauri';
 import { useStore } from '../../stores/workbench';
 import { useFocusTrap } from '../../composables/useFocusTrap';
+import PasswordInput from '../PasswordInput.vue';
+import miniprogramQr from '../../assets/miniprogram-qr.jpg';
 
 const store = useStore();
 const showToast = inject<(msg: string) => void>('showToast', () => {});
@@ -235,8 +237,8 @@ const rebuildStage = ref('')
 // 焦点陷阱：与其它弹窗同一口径（Tab 循环留在弹窗内、打开即聚焦口令框、关闭归还焦点）。
 // useFocusTrap 只管 Tab，Esc 关闭要自己监听；重建中不可关，走 cancelRebuild 同一道守卫。
 const rebuildCardRef = ref<HTMLElement | null>(null)
-const rebuildPwRef = ref<HTMLElement | null>(null)
-useFocusTrap(rebuildOpen, rebuildCardRef, rebuildPwRef)
+// 初始焦点交给 focus trap 的默认行为：弹窗里第一个可聚焦元素 = 第一个口令输入框
+useFocusTrap(rebuildOpen, rebuildCardRef)
 
 function onRebuildKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape' && rebuildOpen.value) cancelRebuild()
@@ -554,39 +556,59 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <!-- 未开启：口令录入（身份与密钥分离的第一步——口令只在本机派生） -->
-    <div v-if="showEnable && !status?.paired" class="sync-enable">
-      <p class="sync-hint warn">
-        设置同步口令（至少 8 位）。口令是唯一的解密根，只在本机派生、不经任何传输；
-        <strong>忘记口令且没有任何已配对设备时，云端数据不可恢复</strong>。
-      </p>
-      <div class="sync-field">
-        <input
-          v-model="passphrase"
-          class="sync-input"
-          type="password"
-          placeholder="同步口令"
-          autocomplete="new-password"
-          @keydown.enter="enable"
-        />
-        <span v-if="strengthHint" class="sync-strength">{{ strengthHint }}</span>
+    <!-- 未开启：口令录入（身份与密钥分离的第一步——口令只在本机派生）+ 小程序码使用说明 -->
+    <div v-if="showEnable && !status?.paired" class="sync-enable sync-enable--guide">
+      <div class="sync-enable-main">
+        <p class="sync-hint warn">
+          设置同步口令（至少 8 位）。口令是唯一的解密根，只在本机派生、不经任何传输；
+          <strong>忘记口令且没有任何已配对设备时，云端数据不可恢复</strong>。
+        </p>
+        <div class="sync-field">
+          <PasswordInput
+            v-model="passphrase"
+            variant="sync"
+            class="sync-password"
+            placeholder="同步口令"
+            autocomplete="new-password"
+            aria-label="同步口令"
+            @keydown.enter="enable"
+          />
+          <span v-if="strengthHint" class="sync-strength">{{ strengthHint }}</span>
+        </div>
+        <div class="sync-field">
+          <PasswordInput
+            v-model="passphrase2"
+            variant="sync"
+            class="sync-password"
+            placeholder="再输一遍"
+            autocomplete="new-password"
+            aria-label="再输一遍同步口令"
+            @keydown.enter="enable"
+          />
+        </div>
+        <div class="sync-actions">
+          <button class="ghost-btn" type="button" @click="showEnable = false">取消</button>
+          <button class="pill-btn" type="button" :disabled="enabling" @click="enable">
+            {{ enabling ? '正在派生密钥…' : '开启云同步' }}
+          </button>
+        </div>
       </div>
-      <div class="sync-field">
-        <input
-          v-model="passphrase2"
-          class="sync-input"
-          type="password"
-          placeholder="再输一遍"
-          autocomplete="new-password"
-          @keydown.enter="enable"
-        />
-      </div>
-      <div class="sync-actions">
-        <button class="ghost-btn" type="button" @click="showEnable = false">取消</button>
-        <button class="pill-btn" type="button" :disabled="enabling" @click="enable">
-          {{ enabling ? '正在派生密钥…' : '开启云同步' }}
-        </button>
-      </div>
+
+      <aside class="sync-guide" aria-label="云同步使用说明">
+        <img class="sync-guide-qr" :src="miniprogramQr" alt="x-hub 小程序码" draggable="false" />
+        <div class="sync-guide-copy">
+          <h4 class="sync-guide-title">怎么用云同步</h4>
+          <ol class="sync-guide-steps">
+            <li>在上方设置同步口令（至少 8 位）并点「开启云同步」。</li>
+            <li>用微信扫本页的小程序码，打开手机端 x-hub 小程序。</li>
+            <li>开启后点本页的「显示配对二维码」，在小程序里扫码配对（5 分钟内有效）。</li>
+            <li>配对后本机数据会自动推送；手机打开小程序即自动拉取，桌面也可点「立即同步」。</li>
+          </ol>
+          <p class="sync-guide-note">
+            口令只在本机用来派生密钥，服务端只存密文。忘记口令且没有任何已配对设备时，云端数据不可恢复。
+          </p>
+        </div>
+      </aside>
     </div>
 
     <!-- 已开启：状态 + 配对 + 设备 -->
@@ -725,23 +747,25 @@ onBeforeUnmount(() => {
             中途失败不会改动任何数据；成功后其它设备需要重新输入新口令才能继续同步。
           </p>
           <div class="sync-field">
-            <input
+            <PasswordInput
               v-model="newPassphrase"
-              class="sync-input"
-              type="password"
+              variant="sync"
+              class="sync-password"
               autocomplete="new-password"
               placeholder="新同步口令（至少 8 位）"
+              aria-label="新同步口令"
               :disabled="rotating"
               @keydown.enter="changePassphrase"
             />
           </div>
           <div class="sync-field">
-            <input
+            <PasswordInput
               v-model="newPassphrase2"
-              class="sync-input"
-              type="password"
+              variant="sync"
+              class="sync-password"
               autocomplete="new-password"
               placeholder="再输一次确认"
+              aria-label="再输一次新同步口令"
               :disabled="rotating"
               @keydown.enter="changePassphrase"
             />
@@ -799,23 +823,24 @@ onBeforeUnmount(() => {
                 <li>其它设备尚未同步到本机的改动会丢失（确认时会先尽力拉取一轮）</li>
               </ul>
               <div class="sync-field">
-                <input
-                  ref="rebuildPwRef"
+                <PasswordInput
                   v-model="rebuildPw"
-                  class="sync-input"
-                  type="password"
+                  variant="sync"
+                  class="sync-password"
                   autocomplete="new-password"
                   placeholder="重建后的同步口令（至少 8 位）"
+                  aria-label="重建后的同步口令"
                   :disabled="rebuilding"
                 />
               </div>
               <div class="sync-field">
-                <input
+                <PasswordInput
                   v-model="rebuildPw2"
-                  class="sync-input"
-                  type="password"
+                  variant="sync"
+                  class="sync-password"
                   autocomplete="new-password"
                   placeholder="再输一次确认"
+                  aria-label="再输一次重建后的同步口令"
                   :disabled="rebuilding"
                   @keydown.enter="confirmRebuild"
                 />
@@ -916,6 +941,62 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-md);
   background: var(--bg-card-soft);
 }
+/* 首次开启：左边口令表单 + 右边小程序码使用说明（窄窗口自动叠成上下两段） */
+.sync-enable--guide {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 440px);
+  gap: 16px;
+  align-items: start;
+}
+.sync-enable-main {
+  min-width: 0;
+}
+.sync-guide {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+}
+.sync-guide-qr {
+  flex-shrink: 0;
+  width: 140px;
+  height: 140px;
+  display: block;
+  border-radius: 10px;
+}
+.sync-guide-copy {
+  min-width: 0;
+}
+.sync-guide-title {
+  margin: 0 0 6px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.sync-guide-steps {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 0.75rem;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+.sync-guide-steps li + li {
+  margin-top: 3px;
+}
+.sync-guide-note {
+  margin: 6px 0 0;
+  font-size: 0.7rem;
+  line-height: 1.5;
+  color: var(--text-3);
+}
+@media (max-width: 1180px) {
+  .sync-enable--guide {
+    grid-template-columns: 1fr;
+  }
+}
 .sync-hint {
   margin: 0 0 10px;
   font-size: 0.75rem;
@@ -930,6 +1011,12 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   margin-bottom: 8px;
+}
+/* PasswordInput（带眼睛）根元素：撑满 .sync-field，宽度上限与旧 .sync-input 一致 */
+.sync-password {
+  flex: 1;
+  min-width: 0;
+  max-width: 280px;
 }
 .sync-input {
   flex: 1;

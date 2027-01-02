@@ -15,6 +15,8 @@ import PromptFloat from './components/PromptFloat.vue'
 import TodoFloat from './components/TodoFloat.vue'
 import UpdateCheckDialog from './components/UpdateCheckDialog.vue'
 import WindowResizeEdges from './components/WindowResizeEdges.vue'
+import AppLockScreen from './components/AppLockScreen.vue'
+import { requestAppLock, syncPendingRestoreLock } from './composables/useAppLock'
 
 // 内存优化（2026-11）：这些窗口各自有独立轻量入口（clipboard.html / chat.html /
 // pin.html / recorder.html / notice.html / ball.html / chrome.html），index.html
@@ -93,6 +95,7 @@ if (isTauri()) {
 // 不依赖窗口激活/焦点时序——WebView2 内恢复焦点后再注入 Ctrl+V 并不可靠。
 let lastEditable: HTMLElement | null = null
 let unlistenPasteRequest: (() => void) | null = null
+let unlistenLockRequest: (() => void) | null = null
 
 function onFocusIn(e: FocusEvent) {
   const t = e.target as HTMLElement
@@ -141,11 +144,18 @@ onMounted(async () => {
       insertTextAtCaret(target, payload.content)
     }
   })
+  // 启动密码：主窗从隐藏/最小化恢复时，后端按「恢复时需要密码」开关发这个事件
+  unlistenLockRequest = await listen('app-lock-requested', () => {
+    requestAppLock()
+  })
+  // 监听挂上后补读一次后端锁存位：恢复事件早于本监听（或页面重载）时也能补上锁屏
+  void syncPendingRestoreLock()
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('focusin', onFocusIn)
   unlistenPasteRequest?.()
+  unlistenLockRequest?.()
 })
 </script>
 
@@ -165,6 +175,8 @@ onBeforeUnmount(() => {
   <BrowserChrome v-else-if="isSudaBrowserChrome" />
   <div v-else-if="isSudaBrowserContent" class="suda-content-blank" />
   <Index v-else />
+  <!-- 启动密码 / 主窗锁屏：只挂主窗，盖住主窗全部内容（不锁 AI 对话/便签等独立窗） -->
+  <AppLockScreen v-if="isMainWindow" />
   <!-- 主窗 8 方向隐形缩放边缘：0.8.1 起 shadow=false 后宿主收不到边缘命中，拖边调大小失效， -->
   <!-- 用透明覆盖条 + startResizeDragging 补回（最大化/全屏自动隐藏，见组件注释） -->
   <WindowResizeEdges v-if="isMainWindow" />

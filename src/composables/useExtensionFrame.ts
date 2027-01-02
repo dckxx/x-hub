@@ -3,9 +3,11 @@ import { isTauri, tauriApi } from '../api/tauri'
 import {
   broadcastExtensionEvent,
   collectThemeTokens,
+  extensionFrameSurface,
   registerExtensionFrame,
   routeExtensionCall,
   routeExtensionCallResult,
+  takeQueuedExtensionEvents,
   unregisterExtensionFrame,
 } from './themeTokens'
 
@@ -13,6 +15,7 @@ const ERROR_CODES = [
   'PERMISSION_DENIED',
   'NOT_FOUND',
   'INVALID_ARGUMENT',
+  'CONFLICT',
   'IO_ERROR',
   'NETWORK_ERROR',
   'INTERNAL',
@@ -29,6 +32,11 @@ const EXT_LOAD_TIMEOUT_MS = 8000
  * 避免丢扩展内未提交的输入状态。
  */
 const RESUME_RELOAD_AFTER_MS = 60_000
+
+/** 扩展 iframe 的默认 sandbox（脚本 / 同源 / 下载）。 */
+const BASE_FRAME_SANDBOX = 'allow-scripts allow-same-origin allow-downloads'
+/** 声明并获批 `embed-web` 的扩展额外放开：嵌外部网页时表单、alert/confirm、弹窗可用（#65）。 */
+const EMBED_FRAME_SANDBOX = `${BASE_FRAME_SANDBOX} allow-forms allow-modals allow-popups`
 
 /** 解析 Tauri invoke 拒绝字符串为 XHubError 的 code/message（后端约定 CODE: message 前缀） */
 export function parseXHubError(err: unknown): { code: string; message: string } {
@@ -94,6 +102,9 @@ export function useExtensionFrame(
   getVariant?: () => string | null,
 ) {
   const frameRef = ref<HTMLIFrameElement | null>(null)
+  // iframe sandbox：默认收紧；embed-web 授权时放开表单/模态/弹窗（模板 `:sandbox="frameSandbox"`）。
+  // sandbox 属性只有在下一次导航建新文档时生效，所以 load() 里先按权限算好再设 src。
+  const frameSandbox = ref(BASE_FRAME_SANDBOX)
   const loading = ref(true)
   const error = ref<string | null>(null)
   // 只信任后端返回的入口来源，不随 iframe 自行导航改变。
@@ -128,6 +139,15 @@ export function useExtensionFrame(
     const elapsed = Date.now() - hiddenAt
     hiddenAt = undefined
     if (elapsed >= RESUME_RELOAD_AFTER_MS) void load()
+  }
+
+  /** 把宿主排队给本扩展的事件投进 iframe（桥脚本按 type:'event' 派发到 xhub.events.on 的监听器） */
+  function flushQueuedEvents() {
+    const frame = frameRef.value
+    if (!frame?.contentWindow || !expectedOrigin) return
+    for (const q of takeQueuedExtensionEvents(getExtId(), extensionFrameSurface(frame))) {
+      frame.contentWindow.postMessage({ __xhub: true, type: 'event', event: q.event, payload: q.payload }, expectedOrigin)
+    }
   }
 
   /** 处理扩展 iframe 发来的 xhub RPC：转发到宿主 xhub_call，回传结果 */
@@ -174,6 +194,9 @@ export function useExtensionFrame(
     // 首条桥消息时补发当前形态：iframe 加载完成前 postMessage 无监听者会被丢弃，
     // URL query 又固化为加载时的旧形态——不补发则扩展停留在旧形态直到下次重载
     if (firstAlive && getVariant) broadcastVariant()
+    // 首条桥消息时补投宿主在 iframe 加载前排队的事件（典型：快捷键触发时该形态刚被打开，
+    // 事件入队等桥脚本跑起来；与「首帧补发 variant」同一模式——加载完成前 postMessage 无监听者会被丢弃）
+    if (firstAlive) flushQueuedEvents()
 
     // 扩展 module 请求打开自身某个形态（view/window/drawer）：通用能力，任何扩展 module 均可使用
     if (m.type === 'open') {
@@ -284,6 +307,8 @@ export function useExtensionFrame(
     unregisterExtensionFrame(frameRef.value)
     // 先销毁旧页面，权限撤销后不得让隐藏 iframe 继续按旧 CSP 联网。
     if (frameRef.value) frameRef.value.src = 'about:blank'
+    // 权限可能刚被撤销：先收回 sandbox，随后按最新授权结果决定是否放开（新文档导航前生效）
+    frameSandbox.value = BASE_FRAME_SANDBOX
     loading.value = true
     error.value = null
     frameAlive = false
@@ -299,6 +324,17 @@ export function useExtensionFrame(
     try {
       const entryUrl = await tauriApi.readExtensionEntry(getExtId(), getSurface())
       if (generation !== loadGeneration || disposed) return
+      // embed-web（#65）：读已授权限决定 iframe sandbox 是否放开表单/模态/弹窗。
+      // 取权限失败按未授权处理（保守）；权限切换事件会触发 load() 重新计算。
+      let embedWeb = false
+      try {
+        const perms = await tauriApi.getExtensionPermissions(getExtId())
+        embedWeb = perms['embed-web'] === true
+      } catch {
+        /* 取权限失败按未授权处理 */
+      }
+      if (generation !== loadGeneration || disposed) return
+      frameSandbox.value = embedWeb ? EMBED_FRAME_SANDBOX : BASE_FRAME_SANDBOX
       if (frameRef.value) {
         const parsed = new URL(entryUrl)
         expectedOrigin = parsed.origin === 'null' ? `${parsed.protocol}//${parsed.host}` : parsed.origin
@@ -308,7 +344,7 @@ export function useExtensionFrame(
         const url = variant
           ? `${entryUrl}?xhub-variant=${encodeURIComponent(variant)}`
           : entryUrl
-        registerExtensionFrame(frameRef.value, getExtId(), expectedOrigin)
+        registerExtensionFrame(frameRef.value, getExtId(), expectedOrigin, getSurface() ?? '')
         // 看门狗：入口 HTML 已返回但 iframe 在超时内没有任何桥消息（桥脚本未运行）
         // → 判定白屏，落日志并给出友好提示，而不是永远停在空白页
         watchdogTimer = window.setTimeout(() => {
@@ -386,7 +422,7 @@ export function useExtensionFrame(
     }
     window.addEventListener('message', onMessage)
     document.addEventListener('visibilitychange', onVisibilityChange)
-    registerExtensionFrame(frameRef.value, getExtId())
+    registerExtensionFrame(frameRef.value, getExtId(), '', getSurface() ?? '')
     if (frameRef.value) frameRef.value.addEventListener('error', onFrameError)
     void load()
     devPollTimer = window.setInterval(() => void devPollTick(), DEV_POLL_MS)
@@ -409,7 +445,7 @@ export function useExtensionFrame(
   // 否则 iframe 停留在上一个扩展或已丢失的旧内容，表现为“切换没反应”或空白
   watch([getExtId, getSurface, getReloadKey ?? (() => 0)], () => {
     unregisterExtensionFrame(frameRef.value)
-    registerExtensionFrame(frameRef.value, getExtId())
+    registerExtensionFrame(frameRef.value, getExtId(), '', getSurface() ?? '')
     void load()
   })
 
@@ -418,5 +454,5 @@ export function useExtensionFrame(
     watch(getVariant, () => broadcastVariant())
   }
 
-  return { frameRef, loading, error }
+  return { frameRef, frameSandbox, loading, error }
 }

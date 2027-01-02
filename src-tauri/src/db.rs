@@ -69,6 +69,7 @@ fn migrate(conn: &Connection) -> Result<()> {
           icon TEXT,
           args TEXT,
           is_command INTEGER NOT NULL DEFAULT 0,
+          allow_multi INTEGER NOT NULL DEFAULT 0,
           description TEXT,
           remark TEXT,
           remark_label TEXT,
@@ -241,6 +242,19 @@ fn migrate(conn: &Connection) -> Result<()> {
           updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now'))
         );
 
+        -- AI 助手工作区（ADR 0018）：一个用户指定的目录 + 归属它的会话；path 存 canonicalize 后的绝对路径。
+        -- 默认工作区（is_default=1）由迁移保证存在且唯一（升为默认的同路径行也算），常驻不可删
+        CREATE TABLE IF NOT EXISTS workspaces (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          path TEXT NOT NULL UNIQUE,
+          is_default INTEGER NOT NULL DEFAULT 0,
+          -- 工作区记忆笔记 id（速记「AI 记忆」文件夹，跨会话共享；0 = 尚无）
+          memory_note_id INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+          updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now'))
+        );
+
         CREATE TABLE IF NOT EXISTS chat_sessions (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           title TEXT NOT NULL DEFAULT '新对话',
@@ -256,7 +270,15 @@ fn migrate(conn: &Connection) -> Result<()> {
           elapsed_ms INTEGER NOT NULL DEFAULT 0,
           -- 知识库问答范围 JSON（null=普通对话；kind=all /
           -- kind=collection 带 id / kind=document 带 id）
-          kb_scope TEXT
+          kb_scope TEXT,
+          -- 长会话自动压缩（2026-12-30）：更早 turn 的结构化摘要（空 = 未压缩）+
+          -- 已被摘要覆盖到的消息边界（id ≤ 它的消息不再进模型上下文，库里完整保留供界面显示）
+          compacted_summary TEXT NOT NULL DEFAULT '',
+          compacted_before_msg_id INTEGER NOT NULL DEFAULT 0,
+          -- 会话记忆笔记 id（速记「AI 记忆」文件夹；0 = 尚无）。compacted_summary 是它的降级副本
+          memory_note_id INTEGER NOT NULL DEFAULT 0,
+          -- 所属工作区（ADR 0018）：创建时固定；0 只出现在迁移前的老数据里，迁移回填为默认工作区
+          workspace_id INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS chat_messages (
@@ -272,6 +294,14 @@ fn migrate(conn: &Connection) -> Result<()> {
           tool_call_id TEXT,
           tool_name TEXT,
           tool_status TEXT,
+          -- 隐藏消息（ADR 0018 缓存优化）：进模型上下文但界面不显示——每回合的时间 <system-reminder>
+          hidden INTEGER NOT NULL DEFAULT 0,
+          -- 附件（ADR 0018）：JSON 数组 [{name, kind: image|text, size, path}]，文件存 chat-attachments/<session>/
+          attachments TEXT NOT NULL DEFAULT '',
+          -- 结构化附加数据（JSON）：tool 消息携带写删工具的 FileChange，重开会话按 turn 还原产物卡片
+          meta TEXT,
+          -- 推理模型的思维链（assistant 消息；界面「思考过程」折叠块），不进模型上下文
+          reasoning TEXT,
           created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now'))
         );
 
@@ -534,6 +564,9 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("remark", "TEXT"),
         ("remark_label", "TEXT"),
         ("is_command", "INTEGER NOT NULL DEFAULT 0"),
+        // 允许多开（issue #64，仅 app）：true = 点击时不再把已运行窗口调度前台，直接再起一个实例。
+        // 旧库默认 0（保持原「单开/已运行则前台」行为）。
+        ("allow_multi", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         if !cols.iter().any(|c| c == col) {
             conn.execute(&format!("ALTER TABLE resources ADD COLUMN {col} {def}"), [])?;
@@ -552,6 +585,11 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("tokens_reasoning", "INTEGER NOT NULL DEFAULT 0"),
         ("elapsed_ms", "INTEGER NOT NULL DEFAULT 0"),
         ("kb_scope", "TEXT"),
+        // 长会话压缩（2026-12-30）：摘要 + 已覆盖的消息边界
+        ("compacted_summary", "TEXT NOT NULL DEFAULT ''"),
+        ("compacted_before_msg_id", "INTEGER NOT NULL DEFAULT 0"),
+        // 所属工作区（ADR 0018）：老库补列后由 ensure_default 回填为默认工作区
+        ("workspace_id", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         if !chat_cols.iter().any(|c| c == col) {
             conn.execute(
@@ -586,6 +624,10 @@ fn migrate(conn: &Connection) -> Result<()> {
               tool_call_id TEXT,
               tool_name TEXT,
               tool_status TEXT,
+              hidden INTEGER NOT NULL DEFAULT 0,
+              attachments TEXT NOT NULL DEFAULT '',
+              meta TEXT,
+              reasoning TEXT,
               created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now'))
             );
             INSERT INTO chat_messages (id, session_id, turn_id, role, content, created_at)
@@ -616,6 +658,96 @@ fn migrate(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_chat_messages_turn ON chat_messages(session_id, turn_id, id);
         ",
     )?;
+    // 已有 turn_id 列（未触发重建）的库补 hidden 列（ADR 0018 缓存优化：时间 reminder 不显示）
+    let msg_cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(chat_messages)")?
+        .query_map([], |row| row.get(1))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    if !msg_cols.iter().any(|c| c == "hidden") {
+        conn.execute(
+            "ALTER TABLE chat_messages ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    // 附件列（ADR 0018）：同上幂等补齐
+    if !msg_cols.iter().any(|c| c == "attachments") {
+        conn.execute(
+            "ALTER TABLE chat_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    // meta 列（回合产物卡片）：tool 消息的文件改动记录；NULL = 无
+    if !msg_cols.iter().any(|c| c == "meta") {
+        conn.execute("ALTER TABLE chat_messages ADD COLUMN meta TEXT", [])?;
+    }
+    // reasoning 列（思维链）：assistant 消息的思考过程；NULL = 无 / 非推理模型
+    if !msg_cols.iter().any(|c| c == "reasoning") {
+        conn.execute("ALTER TABLE chat_messages ADD COLUMN reasoning TEXT", [])?;
+    }
+    // 记忆笔记 id（2027-01-01）：会话与工作区各自指向速记「AI 记忆」里的那篇笔记；幂等补列
+    let sess_cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(chat_sessions)")?
+        .query_map([], |row| row.get(1))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    if !sess_cols.iter().any(|c| c == "memory_note_id") {
+        conn.execute("ALTER TABLE chat_sessions ADD COLUMN memory_note_id INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    let ws_cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(workspaces)")?
+        .query_map([], |row| row.get(1))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    if !ws_cols.iter().any(|c| c == "memory_note_id") {
+        conn.execute("ALTER TABLE workspaces ADD COLUMN memory_note_id INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+
+    // ---- 工作区路径归一（2026-12-31）：早期把 canonicalize 结果连 `\\?\` verbatim 前缀一起落了库，
+// 前缀跟着漏到工作区切换器 / system prompt / 工具摘要里；现在落库前已剥（commands::canonical_workspace_path），
+// 这里把存量一并归一。剥完与另一条撞 UNIQUE（同一目录两种形态各一条）时保留后者、跳过本条 ----
+    {
+        let rows: Vec<(i64, String)> = conn
+            .prepare("SELECT id, path FROM workspaces")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, path) in rows {
+            let plain = crate::paths::simplify_path(std::path::Path::new(&path)).to_string_lossy().into_owned();
+            if plain != path {
+                match conn.execute("UPDATE OR IGNORE workspaces SET path = ?1 WHERE id = ?2", rusqlite::params![plain, id]) {
+                    Ok(0) => {
+                        // 撞 UNIQUE：同一目录已有 plain 形态的行 → 把本条会话迁过去、合并默认标记，删掉重复行
+                        let target: Option<i64> = conn
+                            .query_row(
+                                "SELECT id FROM workspaces WHERE path = ?1 AND id != ?2 LIMIT 1",
+                                rusqlite::params![plain, id],
+                                |r| r.get(0),
+                            )
+                            .ok();
+                        if let Some(tid) = target {
+                            let _ = conn.execute(
+                                "UPDATE chat_sessions SET workspace_id = ?1 WHERE workspace_id = ?2",
+                                rusqlite::params![tid, id],
+                            );
+                            let is_def: i64 = conn
+                                .query_row("SELECT is_default FROM workspaces WHERE id = ?1", rusqlite::params![id], |r| r.get(0))
+                                .unwrap_or(0);
+                            if is_def != 0 {
+                                let _ = conn.execute("UPDATE workspaces SET is_default = 0 WHERE id = ?1", rusqlite::params![id]);
+                                let _ = conn.execute("UPDATE workspaces SET is_default = 1 WHERE id = ?1", rusqlite::params![tid]);
+                            }
+                            let _ = conn.execute("DELETE FROM workspaces WHERE id = ?1", rusqlite::params![id]);
+                            log::info!("工作区 #{id} 与 #{tid} 指向同一目录，已合并（会话迁移、重复行删除）");
+                        } else {
+                            log::warn!("工作区 #{id} 路径归一撞 UNIQUE 且找不到已有行：{path}");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::warn!("工作区 #{id} 路径归一失败：{e}"),
+                }
+            }
+        }
+    }
+
+    // ---- AI 助手工作区（ADR 0018）：保证默认工作区存在，老会话归入它（幂等；只写行不建目录）----
+    crate::repo::workspace::ensure_default(conn)?;
 
     // 剪贴板历史从「纯文本」升级为「文本/图片/文件」三类型：逐列补齐（ALTER TABLE ADD COLUMN 幂等）
     let clip_cols: Vec<String> = conn
@@ -879,14 +1011,19 @@ fn migrate(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
-    // 内置项种子（幂等）：「剪藏」文件夹（树根）+「剪藏」标签。
+    // 内置项种子（幂等）：「剪藏」文件夹（树根）+「剪藏」标签 +「AI 记忆」文件夹（2027-01-01：
+    // 会话 / 工作区记忆笔记的归宿，用户可读可编辑，文件夹本身受保护）。
     // 标签种子必须先认领同名再插入：tags.name UNIQUE，老用户手动建过「剪藏」时
-    // 只查 builtin 会撞 UNIQUE → 迁移失败 → 启动死循环。
+    // 只查 builtin 会撞 UNIQUE → 迁移失败 → 启动死循环。「AI 记忆」同理按名字判重。
     conn.execute_batch(
         "
         INSERT INTO note_folders (name, parent_id, sort_order, builtin)
         SELECT '剪藏', NULL, 0, 1
         WHERE NOT EXISTS (SELECT 1 FROM note_folders WHERE builtin = 1);
+        UPDATE note_folders SET builtin = 1, sort_order = 1 WHERE name = 'AI 记忆' AND builtin = 0 AND parent_id IS NULL;
+        INSERT INTO note_folders (name, parent_id, sort_order, builtin)
+        SELECT 'AI 记忆', NULL, 1, 1
+        WHERE NOT EXISTS (SELECT 1 FROM note_folders WHERE name = 'AI 记忆' AND builtin = 1);
         UPDATE tags SET builtin = 1 WHERE name = '剪藏' AND builtin = 0;
         INSERT INTO tags (name, builtin)
         SELECT '剪藏', 1
@@ -1013,6 +1150,7 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
         DROP TRIGGER IF EXISTS trg_note_sync_retire;
         DROP TRIGGER IF EXISTS trg_note_sync_ts;
         DROP TRIGGER IF EXISTS trg_note_sync_del;
+        DROP TRIGGER IF EXISTS trg_note_sync_leave;
 
         CREATE TRIGGER trg_todo_sync_ins AFTER INSERT ON todos
         WHEN NOT EXISTS (SELECT 1 FROM sync_guard)
@@ -1054,9 +1192,20 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
            本机 notes/files/ 下，对端既没有那个文件也没有协议处理器（协议 §12/§8.5 明确
            排除）。不过滤的后果是表格笔记被推上云，手机点开只得到「表格文档读取失败」。
 
+           ⚠️ 「AI 记忆」内置文件夹（含子文件夹）里的笔记是 AI 内部记忆，**不参与云同步**
+           （2027-01-01 用户要求）：ins / upd / 标签触发器都按 sync::NOTE_SYNC_FILTER 的等价
+           递归子树条件排除；移入该文件夹由 trg_note_sync_leave 发 delete 清理云端副本，
+           移出由 upd 重新标脏（引擎在 build 时清墓碑并提升戳，见 engine.rs）。
            谓词必须与 sync::row_filter_of 的 note 分支一致（那边是首推标脏用的）。 */
         CREATE TRIGGER trg_note_sync_ins AFTER INSERT ON notes
         WHEN NEW.kind = 'text' AND NOT EXISTS (SELECT 1 FROM sync_guard)
+          AND NOT EXISTS (
+            WITH RECURSIVE mem(id) AS (
+              SELECT id FROM note_folders WHERE builtin = 1 AND name = 'AI 记忆'
+              UNION ALL
+              SELECT f.id FROM note_folders f JOIN mem ON f.parent_id = mem.id
+            ) SELECT 1 FROM mem WHERE mem.id = NEW.folder_id
+          )
         BEGIN
           INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('note', NEW.id, 'upsert', NULL)
             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
@@ -1064,9 +1213,44 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
 
         CREATE TRIGGER trg_note_sync_upd AFTER UPDATE OF title, content, created_at, updated_at, folder_id, source_url, deleted_at, icon, sort_order ON notes
         WHEN NEW.kind = 'text' AND NOT EXISTS (SELECT 1 FROM sync_guard)
+          AND NOT EXISTS (
+            WITH RECURSIVE mem(id) AS (
+              SELECT id FROM note_folders WHERE builtin = 1 AND name = 'AI 记忆'
+              UNION ALL
+              SELECT f.id FROM note_folders f JOIN mem ON f.parent_id = mem.id
+            ) SELECT 1 FROM mem WHERE mem.id = NEW.folder_id
+          )
         BEGIN
           INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('note', NEW.id, 'upsert', NULL)
             ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
+        END;
+
+        /* 移入「AI 记忆」子树（folder_id 从普通文件夹变成记忆文件夹或其子文件夹）：
+           笔记退出同步范围——若它曾同步过（sync_uid 非空），发 delete + 墓碑清掉云端副本；
+           本地笔记保留。移出（记忆 → 普通）由 upd 重新标脏 upsert（引擎在 build 时清墓碑、
+           把 sync_updated_at 提到墓碑之后，保证 LWW 能覆盖云端墓碑）。 */
+        CREATE TRIGGER trg_note_sync_leave AFTER UPDATE OF folder_id ON notes
+        WHEN OLD.kind = 'text' AND OLD.sync_uid IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sync_guard)
+          AND NOT EXISTS (
+            WITH RECURSIVE mem(id) AS (
+              SELECT id FROM note_folders WHERE builtin = 1 AND name = 'AI 记忆'
+              UNION ALL
+              SELECT f.id FROM note_folders f JOIN mem ON f.parent_id = mem.id
+            ) SELECT 1 FROM mem WHERE mem.id = OLD.folder_id
+          )
+          AND EXISTS (
+            WITH RECURSIVE mem(id) AS (
+              SELECT id FROM note_folders WHERE builtin = 1 AND name = 'AI 记忆'
+              UNION ALL
+              SELECT f.id FROM note_folders f JOIN mem ON f.parent_id = mem.id
+            ) SELECT 1 FROM mem WHERE mem.id = NEW.folder_id
+          )
+        BEGIN
+          INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('note', OLD.id, 'delete', OLD.sync_uid)
+            ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'delete', uid = excluded.uid;
+          INSERT OR REPLACE INTO sync_tombstones(entity, uid, deleted_at_ms)
+            SELECT 'note', OLD.sync_uid, CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER);
+          DELETE FROM sync_schema_rev WHERE entity = 'note' AND uid = OLD.sync_uid;
         END;
 
         /* text → sheet：这条笔记退出了同步范围，当成删除发墓碑（已上过云的才需要）。
@@ -1150,8 +1334,8 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
            只有 web 参与：resources 同时装 app / file，小程序书签只对应网页；
            非 web 行全程不进 outbox（触发器 WHEN 条件掐掉）。
            UPDATE 时如果 kind 从 web 改成别的，要当成删除（发墓碑）。
-           icon / args / zone_id / last_launched_at / sort_order / remark / is_command 是本机
-           布局与展示属性、不在载荷里，不在列清单内。 */
+           icon / args / zone_id / last_launched_at / sort_order / remark / is_command / allow_multi
+           是本机布局与展示属性、不在载荷里，不在列清单内。 */
         CREATE TRIGGER trg_bookmark_sync_ins AFTER INSERT ON resources
         WHEN NEW.kind = 'web' AND NOT EXISTS (SELECT 1 FROM sync_guard)
         BEGIN
@@ -1296,13 +1480,27 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
             SELECT 'note', n.id, 'upsert', n.sync_uid FROM notes n
              WHERE n.sync_uid IS NOT NULL AND n.kind = 'text'
                AND n.id IN (SELECT note_id FROM note_tags WHERE tag_id = NEW.id)
+               AND NOT EXISTS (
+                 WITH RECURSIVE mem(id) AS (
+                   SELECT id FROM note_folders WHERE builtin = 1 AND name = 'AI 记忆'
+                   UNION ALL
+                   SELECT f.id FROM note_folders f JOIN mem ON f.parent_id = mem.id
+                 ) SELECT 1 FROM mem WHERE mem.id = n.folder_id
+               )
              ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
           UPDATE notes
              SET sync_updated_at = MAX(CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER),
                                        COALESCE(sync_updated_at, 0) + 1)
            WHERE sync_uid IS NOT NULL
              AND kind = 'text'
-             AND id IN (SELECT note_id FROM note_tags WHERE tag_id = NEW.id);
+             AND id IN (SELECT note_id FROM note_tags WHERE tag_id = NEW.id)
+             AND NOT EXISTS (
+               WITH RECURSIVE mem(id) AS (
+                 SELECT id FROM note_folders WHERE builtin = 1 AND name = 'AI 记忆'
+                 UNION ALL
+                 SELECT f.id FROM note_folders f JOIN mem ON f.parent_id = mem.id
+               ) SELECT 1 FROM mem WHERE mem.id = notes.folder_id
+             );
         END;
 
         CREATE TRIGGER trg_note_tag_sync_ins AFTER INSERT ON note_tags
@@ -1311,11 +1509,25 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
           INSERT INTO sync_outbox (entity, rowid_ref, op, uid)
             SELECT 'note', n.id, 'upsert', n.sync_uid FROM notes n
              WHERE n.id = NEW.note_id AND n.sync_uid IS NOT NULL AND n.kind = 'text'
+               AND NOT EXISTS (
+                 WITH RECURSIVE mem(id) AS (
+                   SELECT id FROM note_folders WHERE builtin = 1 AND name = 'AI 记忆'
+                   UNION ALL
+                   SELECT f.id FROM note_folders f JOIN mem ON f.parent_id = mem.id
+                 ) SELECT 1 FROM mem WHERE mem.id = n.folder_id
+               )
              ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
           UPDATE notes
              SET sync_updated_at = MAX(CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER),
                                        COALESCE(sync_updated_at, 0) + 1)
-           WHERE id = NEW.note_id AND sync_uid IS NOT NULL AND kind = 'text';
+           WHERE id = NEW.note_id AND sync_uid IS NOT NULL AND kind = 'text'
+             AND NOT EXISTS (
+               WITH RECURSIVE mem(id) AS (
+                 SELECT id FROM note_folders WHERE builtin = 1 AND name = 'AI 记忆'
+                 UNION ALL
+                 SELECT f.id FROM note_folders f JOIN mem ON f.parent_id = mem.id
+               ) SELECT 1 FROM mem WHERE mem.id = notes.folder_id
+             );
         END;
 
         CREATE TRIGGER trg_note_tag_sync_del AFTER DELETE ON note_tags
@@ -1324,11 +1536,25 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
           INSERT INTO sync_outbox (entity, rowid_ref, op, uid)
             SELECT 'note', n.id, 'upsert', n.sync_uid FROM notes n
              WHERE n.id = OLD.note_id AND n.sync_uid IS NOT NULL AND n.kind = 'text'
+               AND NOT EXISTS (
+                 WITH RECURSIVE mem(id) AS (
+                   SELECT id FROM note_folders WHERE builtin = 1 AND name = 'AI 记忆'
+                   UNION ALL
+                   SELECT f.id FROM note_folders f JOIN mem ON f.parent_id = mem.id
+                 ) SELECT 1 FROM mem WHERE mem.id = n.folder_id
+               )
              ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'upsert';
           UPDATE notes
              SET sync_updated_at = MAX(CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER),
                                        COALESCE(sync_updated_at, 0) + 1)
-           WHERE id = OLD.note_id AND sync_uid IS NOT NULL AND kind = 'text';
+           WHERE id = OLD.note_id AND sync_uid IS NOT NULL AND kind = 'text'
+             AND NOT EXISTS (
+               WITH RECURSIVE mem(id) AS (
+                 SELECT id FROM note_folders WHERE builtin = 1 AND name = 'AI 记忆'
+                 UNION ALL
+                 SELECT f.id FROM note_folders f JOIN mem ON f.parent_id = mem.id
+               ) SELECT 1 FROM mem WHERE mem.id = notes.folder_id
+             );
         END;
 
         /* 文件夹改名/移动 → 其下所有笔记标脏。
@@ -1424,6 +1650,58 @@ fn migrate_sync(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_sync_outbox_entity ON sync_outbox(entity, rowid_ref);
         ",
     )?;
+    // 「AI 记忆」文件夹里的笔记不参与云同步（2027-01-01 用户要求）：升级时把可能已上云的记忆笔记
+    // 从云端清掉——给每条记忆笔记写 delete outbox + 墓碑，下次同步推送删除（本地笔记保留）。
+    // 用 sync_meta 标记只做一次；从未配对过同步（无 space_id）的库云端没有副本，跳过清理。
+    let cleaned: Option<String> = tx
+        .query_row(
+            "SELECT v FROM sync_meta WHERE k = 'note_memory_excluded_v1'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if cleaned.is_none() {
+        let paired: bool = tx
+            .query_row("SELECT 1 FROM sync_meta WHERE k = 'space_id'", [], |_| Ok(()))
+            .is_ok();
+        if paired {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let mem_notes: Vec<(i64, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT n.id, n.sync_uid FROM notes n
+                      WHERE n.kind = 'text' AND n.sync_uid IS NOT NULL
+                        AND EXISTS (
+                          WITH RECURSIVE mem(id) AS (
+                            SELECT id FROM note_folders WHERE builtin = 1 AND name = 'AI 记忆'
+                            UNION ALL
+                            SELECT f.id FROM note_folders f JOIN mem ON f.parent_id = mem.id
+                          ) SELECT 1 FROM mem WHERE mem.id = n.folder_id
+                        )",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, uid) in mem_notes {
+                tx.execute(
+                    "INSERT INTO sync_outbox(entity, rowid_ref, op, uid) VALUES ('note', ?1, 'delete', ?2)
+                     ON CONFLICT(entity, rowid_ref) DO UPDATE SET op = 'delete', uid = excluded.uid",
+                    rusqlite::params![id, uid],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO sync_tombstones(entity, uid, deleted_at_ms) VALUES ('note', ?1, ?2)",
+                    rusqlite::params![uid, now_ms],
+                )?;
+                tx.execute(
+                    "DELETE FROM sync_schema_rev WHERE entity = 'note' AND uid = ?1",
+                    rusqlite::params![uid],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO sync_meta(k, v) VALUES ('note_memory_excluded_v1', '1')",
+            [],
+        )?;
+    }
     tx.execute("DELETE FROM sync_guard", [])?;
     tx.commit()?;
 
@@ -1908,6 +2186,51 @@ mod tests {
         assert_eq!(parent, None);
     }
 
+    /// issue #64：旧库 resources 无 allow_multi 列 → migrate 幂等补列、默认 0（单开），repo 读取正常。
+    #[test]
+    fn legacy_resources_schema_gets_allow_multi_default_zero() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE resources (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              kind TEXT NOT NULL CHECK (kind IN ('app', 'web', 'file')),
+              name TEXT NOT NULL,
+              target TEXT NOT NULL,
+              category TEXT,
+              icon TEXT,
+              args TEXT,
+              is_command INTEGER NOT NULL DEFAULT 0,
+              description TEXT,
+              remark TEXT,
+              remark_label TEXT,
+              sort_order INTEGER NOT NULL DEFAULT 0,
+              last_launched_at TEXT,
+              created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now')),
+              updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now'))
+            );
+            INSERT INTO resources (kind, name, target) VALUES ('app', '旧应用', 'C:/old.exe');
+            ",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(resources)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .unwrap();
+        assert!(cols.iter().any(|c| c == "allow_multi"), "resources 缺 allow_multi");
+        let r = crate::repo::resource::list_all(&conn).unwrap();
+        assert_eq!(r.len(), 1);
+        assert!(
+            !r[0].allow_multi,
+            "旧资源应默认不允许（保持单开/已运行则调度前台）"
+        );
+    }
+
     #[test]
     fn legacy_v033_full_schema_migrates_twice_and_works() {
         // v0.3.3 → v0.4.1 直接升级路径：0.3.3 与 0.4.1 的建表差异只有两处——
@@ -2047,11 +2370,19 @@ mod tests {
         assert!(table_exists(&conn, "note_folders"));
         assert!(table_exists(&conn, "note_links"));
 
-        // 内置种子只一份
+        // 内置种子只一份（剪藏 + AI 记忆两个内置文件夹，各一条）
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM note_folders WHERE builtin = 1", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(n, 1, "内置文件夹应只有一条");
+        assert_eq!(n, 2, "内置文件夹应各有一条：剪藏 + AI 记忆");
+        let names: Vec<String> = conn
+            .prepare("SELECT name FROM note_folders WHERE builtin = 1 ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(names.iter().any(|x| x == "剪藏") && names.iter().any(|x| x == "AI 记忆"), "{names:?}");
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM tags WHERE builtin = 1", [], |r| r.get(0))
             .unwrap();
@@ -2069,6 +2400,143 @@ mod tests {
         crate::repo::note::set_folder(&conn, notes[0].id, Some(f.id)).unwrap();
         let got = crate::repo::note::get(&conn, notes[0].id).unwrap();
         assert_eq!(got.folder_id, Some(f.id));
+    }
+
+    #[test]
+    fn legacy_chat_sessions_gain_compaction_columns() {
+        // 长会话压缩（2026-12-30）：老库 chat_sessions 没有摘要/边界两列，迁移幂等补齐，
+        // 默认值 = 未压缩（空摘要 / 边界 0），存量会话升级后行为不变
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE chat_sessions (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               title TEXT NOT NULL DEFAULT '新对话',
+               model_name TEXT NOT NULL DEFAULT '',
+               created_at TEXT NOT NULL DEFAULT '',
+               updated_at TEXT NOT NULL DEFAULT ''
+             );
+             INSERT INTO chat_sessions (id) VALUES (1);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(chat_sessions)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .unwrap();
+        for col in ["compacted_summary", "compacted_before_msg_id"] {
+            assert!(cols.iter().any(|c| c == col), "chat_sessions 缺列 {col}");
+        }
+        for col in ["memory_note_id"] {
+            assert!(cols.iter().any(|c| c == col), "chat_sessions 缺列 {col}（记忆笔记，2027-01-01）");
+        }
+        let (summary, before): (String, i64) = conn
+            .query_row(
+                "SELECT compacted_summary, compacted_before_msg_id FROM chat_sessions WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((summary.as_str(), before), ("", 0));
+        // 「AI 记忆」内置文件夹（会话 / 工作区记忆笔记的归宿）：种子幂等，builtin 受保护
+        for _ in 0..2 {
+            let fid = crate::repo::note_folder::builtin_id_by_name(&conn, crate::repo::note::MEMORY_FOLDER)
+                .unwrap()
+                .expect("迁移后应有「AI 记忆」内置文件夹");
+            let f = crate::repo::note_folder::get(&conn, fid).unwrap();
+            assert!(f.builtin && f.name == "AI 记忆");
+        }
+        let ws_cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(workspaces)").unwrap()
+            .query_map([], |row| row.get(1)).unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>().unwrap();
+        assert!(ws_cols.iter().any(|c| c == "memory_note_id"), "workspaces 缺列 memory_note_id");
+    }
+
+    #[test]
+    fn legacy_workspace_paths_strip_verbatim_prefix() {
+        // 工作区路径归一（2026-12-31）：存量 `\\?\E:\…` 落库形态剥成普通路径；普通路径不动；连跑幂等
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE workspaces (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               name TEXT NOT NULL DEFAULT '',
+               path TEXT NOT NULL UNIQUE,
+               is_default INTEGER NOT NULL DEFAULT 0,
+               created_at TEXT NOT NULL DEFAULT '',
+               updated_at TEXT NOT NULL DEFAULT ''
+             );
+             INSERT INTO workspaces (id, name, path) VALUES
+               (1, '测试', '\\\\?\\E:\\workspace\\test'),
+               (2, '普通', 'E:\\workspace\\plain');",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let rows: Vec<(i64, String)> = conn
+            .prepare("SELECT id, path FROM workspaces ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(rows.iter().any(|(id, p)| *id == 1 && p == "E:\\workspace\\test"), "{rows:?}");
+        assert!(rows.iter().any(|(id, p)| *id == 2 && p == "E:\\workspace\\plain"), "{rows:?}");
+        assert!(!rows.iter().any(|(_, p)| p.starts_with(r"\\?\")), "{rows:?}");
+        migrate(&conn).unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM workspaces WHERE path LIKE '\\\\?\\%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn legacy_chat_messages_gain_meta_column() {
+        // 回合产物卡片：老库 chat_messages 没有 meta 列，迁移幂等补齐；存量行 NULL = 无改动记录
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE chat_sessions (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               title TEXT NOT NULL DEFAULT '新对话',
+               model_name TEXT NOT NULL DEFAULT '',
+               created_at TEXT NOT NULL DEFAULT '',
+               updated_at TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE chat_messages (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               session_id INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+               turn_id TEXT,
+               role TEXT NOT NULL CHECK (role IN ('user','assistant','tool')),
+               content TEXT NOT NULL DEFAULT '',
+               tool_calls TEXT, tool_call_id TEXT, tool_name TEXT, tool_status TEXT,
+               hidden INTEGER NOT NULL DEFAULT 0,
+               attachments TEXT NOT NULL DEFAULT '',
+               created_at TEXT NOT NULL DEFAULT ''
+             );
+             INSERT INTO chat_sessions (id) VALUES (1);
+             INSERT INTO chat_messages (id, session_id, role, content) VALUES (1, 1, 'user', '你好');",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(chat_messages)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .unwrap();
+        assert!(cols.iter().any(|c| c == "meta"), "chat_messages 缺列 meta");
+        let meta: Option<String> = conn
+            .query_row("SELECT meta FROM chat_messages WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(meta, None, "存量行应为 NULL");
+        // 补列后带 meta 的插入可用（repo 层 add_message_full 走这组列）
+        conn.execute(
+            "INSERT INTO chat_messages (session_id, turn_id, role, content, meta) VALUES (1, 't', 'tool', 'x', ?1)",
+            params![r#"{"path":"a"}"#],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -2118,6 +2586,9 @@ mod tests {
             .unwrap();
         for col in ["turn_id", "tool_calls", "tool_call_id", "tool_name", "tool_status"] {
             assert!(cols.iter().any(|c| c == col), "chat_messages 缺列 {col}");
+        }
+        for col in ["hidden", "attachments", "meta", "reasoning"] {
+            assert!(cols.iter().any(|c| c == col), "chat_messages 缺列 {col}（后续增量列）");
         }
 
         // 老数据无损 + turn 回填成组
@@ -2253,8 +2724,8 @@ mod tests {
                 "resources",
                 "trg_bookmark_sync_upd",
                 &[
-                    "id", "kind", "icon", "args", "is_command", "remark", "remark_label", "sort_order",
-                    "last_launched_at", "zone_id", "sync_uid", "sync_updated_at",
+                    "id", "kind", "icon", "args", "is_command", "allow_multi", "remark", "remark_label",
+                    "sort_order", "last_launched_at", "zone_id", "sync_uid", "sync_updated_at",
                 ],
             ),
         ];
@@ -2296,5 +2767,48 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sync_schema_rev WHERE entity='todo' AND uid=?1", params![uid], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0, "本地删除后行级 rev 不留在侧表里");
+    }
+
+    /// 「AI 记忆」文件夹不参与云同步（2027-01-01）：升级时把可能已上云的记忆笔记写 delete outbox +
+    /// 墓碑（清云端副本，本地保留），一次性（sync_meta 标记）且幂等；未配对同步的库跳过清理。
+    #[test]
+    fn memory_notes_are_retired_from_sync_on_upgrade() {
+        use crate::repo::note::{self, MEMORY_FOLDER};
+        let conn = init_in_memory().unwrap();
+        // 模拟升级前：清掉一次性标记、模拟已配对同步
+        conn.execute("DELETE FROM sync_meta WHERE k = 'note_memory_excluded_v1'", []).unwrap();
+        conn.execute("INSERT OR REPLACE INTO sync_meta(k, v) VALUES ('space_id', 'sp_test')", []).unwrap();
+        let mem = crate::repo::note_folder::builtin_id_by_name(&conn, MEMORY_FOLDER).unwrap().unwrap();
+        let n = note::create_in(&conn, "记忆", "内容", Some(mem), "").unwrap();
+        let uid = "01MEMORYMIGRATE000000000001";
+        conn.execute("UPDATE notes SET sync_uid = ?1 WHERE id = ?2", params![uid, n.id]).unwrap();
+        conn.execute("INSERT INTO sync_schema_rev(entity, uid, rev) VALUES ('note', ?1, 2)", params![uid]).unwrap();
+        conn.execute("DELETE FROM sync_outbox", []).unwrap();
+        conn.execute("DELETE FROM sync_tombstones", []).unwrap();
+
+        migrate(&conn).unwrap();
+        let (op, out_uid): (String, Option<String>) = conn
+            .query_row(
+                "SELECT op, uid FROM sync_outbox WHERE entity = 'note' AND rowid_ref = ?1",
+                params![n.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(op, "delete", "升级后记忆笔记应发 delete 清云端");
+        assert_eq!(out_uid.as_deref(), Some(uid));
+        assert!(crate::sync::repo::tombstone_get(&conn, "note", uid).unwrap().is_some(), "应留墓碑");
+        let rev_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_schema_rev WHERE entity='note' AND uid=?1", params![uid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rev_rows, 0, "清理后行级 rev 应删除");
+        assert!(note::get(&conn, n.id).is_ok(), "本地记忆笔记保留");
+
+        // 幂等：再次迁移不重复写（删掉 outbox 后确认不会重新生成）
+        conn.execute("DELETE FROM sync_outbox", []).unwrap();
+        migrate(&conn).unwrap();
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_outbox WHERE entity='note' AND rowid_ref=?1", params![n.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 0, "清理只做一次（sync_meta 标记）");
     }
 }

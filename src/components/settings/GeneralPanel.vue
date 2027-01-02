@@ -3,14 +3,16 @@
 //
 // 从 SettingsView.vue 拆出（见该文件顶部说明）：设置页按大类按需加载，
 // 首次打开只需外壳 + 当前大类的代码，切大类时才加载对应面板。
-import { computed, inject, onMounted, ref } from 'vue';
-import { Keyboard } from '@lucide/vue';
+import { computed, inject, onBeforeUnmount, onMounted, ref } from 'vue';
+import { Keyboard, RotateCcw } from '@lucide/vue';
 import { isTauri, tauriApi } from '../../api/tauri';
-import type { AutostartStatus } from '../../api/tauri';
+import type { AutostartStatus, ExtensionShortcutGroup, ExtensionShortcutInfo } from '../../api/tauri';
 import { useStore } from '../../stores/workbench';
 import { useShortcutRecorder } from '../../composables/useShortcutRecorder';
+import { parseXHubError } from '../../composables/useExtensionFrame';
 import { FLOATING_BALL_BUTTONS, FLOATING_BALL_MAX_BUTTONS } from '../../composables/floatingBallButtons';
 import { formatShortcutForDisplay, IS_MAC } from '../../utils/platform';
+import AppLockSettings from './AppLockSettings.vue';
 
 const showToast = inject<(msg: string) => void>('showToast', () => {})
 const store = useStore()
@@ -226,6 +228,103 @@ void chatInputRef
 void notesInputRef
 void shotInputRef
 
+// ---- 扩展快捷键（docs/extension-shortcut-plan.md）：扩展在 manifest 声明的全局快捷键在此统一管理 ----
+// 数据是 Rust plan() 裁定后的（state / reason / effective_key），改键 / 开关 / 恢复默认都经 Rust
+// 重新裁定并同步注册，冲突时后端 reject 且不保存（与宿主六个键同一套红字口径）。
+// 录制复用 useShortcutRecorder：**一个实例服务所有行**——录制中那行渲染 recorder 的 input，
+// 其余行渲染静态键位（composable 必须在 setup 顶层调用，不能在 v-for 里按行动态创建）
+const extShortcutGroups = ref<ExtensionShortcutGroup[]>([])
+const extRecording = ref<{ extId: string; actionId: string } | null>(null)
+const extShortcutBusy = ref(false)
+
+const {
+  value: extRecValue,
+  saved: extRecSaved,
+  display: extRecDisplay,
+  error: extRecError,
+  listening: extRecListening,
+  inputRef: extRecInputRef,
+  startListening: startExtRecListening,
+  onBlur: onExtRecBlur,
+  onKeydown: onExtRecKeydown,
+} = useShortcutRecorder({
+  initial: '',
+  label: '扩展快捷键',
+  // 返回后端归一后的最终值；CONFLICT / INVALID_ARGUMENT 前缀剥掉，recorder 的 error 只放人话
+  save: async (v) => {
+    const target = extRecording.value
+    if (!target) return v
+    try {
+      const info = await tauriApi.setExtensionShortcutKey(target.extId, target.actionId, v)
+      await refreshExtShortcuts()
+      return info.effective_key
+    } catch (e) {
+      throw parseXHubError(e).message
+    }
+  },
+  showToast,
+})
+void extRecSaved // recorder 内部比对用，模板不读
+
+/**
+ * 录制中那行 input 的函数 ref。**v-for 里不能用字符串 ref**：Vue 3 会把它收集成数组，
+ * recorder 的 `inputRef.value?.focus()` 报 `focus is not a function`、输入框拿不到焦点、
+ * 按键全丢（2027-01-01 真机日志踩过）。函数 ref 每次渲染直接给元素，卸载时给 null
+ */
+function setExtRecInput(el: unknown) {
+  extRecInputRef.value = (el as HTMLInputElement | null) ?? null
+}
+
+async function refreshExtShortcuts() {
+  if (!isTauri()) return
+  try {
+    extShortcutGroups.value = await tauriApi.listExtensionShortcuts()
+  } catch {
+    /* 老后端没有该命令：分组不渲染 */
+  }
+}
+
+function isRecording(extId: string, actionId: string): boolean {
+  return extRecListening.value && extRecording.value?.extId === extId && extRecording.value.actionId === actionId
+}
+
+function startRecordExt(g: ExtensionShortcutGroup, s: ExtensionShortcutInfo) {
+  extRecording.value = { extId: g.ext_id, actionId: s.action_id }
+  // recorder 以 value/saved 为「原值」：取消录制要还原到当前生效键，提交相同值时不重复保存
+  extRecValue.value = s.effective_key
+  extRecSaved.value = s.effective_key
+  startExtRecListening()
+}
+
+async function toggleExtShortcut(g: ExtensionShortcutGroup, s: ExtensionShortcutInfo) {
+  if (extShortcutBusy.value) return
+  extShortcutBusy.value = true
+  // state === 'disabled' 才是「当前已禁用」；启用 = 取反
+  const next = s.state === 'disabled'
+  try {
+    await tauriApi.setExtensionShortcutEnabled(g.ext_id, s.action_id, next)
+    showToast(next ? `「${s.title}」快捷键已启用` : `「${s.title}」快捷键已禁用（键值保留，随时可重开）`)
+    await refreshExtShortcuts()
+  } catch (e) {
+    showToast(`设置失败：${parseXHubError(e).message}`)
+  } finally {
+    extShortcutBusy.value = false
+  }
+}
+
+async function resetExtShortcut(g: ExtensionShortcutGroup, s: ExtensionShortcutInfo) {
+  try {
+    await tauriApi.setExtensionShortcutKey(g.ext_id, s.action_id, null)
+    showToast(`「${s.title}」已恢复默认快捷键`)
+    await refreshExtShortcuts()
+  } catch (e) {
+    showToast(`恢复失败：${parseXHubError(e).message}`)
+  }
+}
+
+let unlistenExtShortcuts: (() => void) | null = null
+let extShortcutsUnmounted = false
+
 // ---- 快捷键启用/禁用：关掉 = 注销热键但保留键值（重开即恢复），比「清空」更明确、不会误失效 ----
 type ShortcutKind = 'main' | 'clipboard' | 'search' | 'chat' | 'notes' | 'shot'
 
@@ -372,6 +471,21 @@ onMounted(async () => {
 
   noticeSeconds.value = Math.round((store.state.config.notice_duration_ms ?? 5000) / 1000)
 
+  // 扩展快捷键：加载裁定结果 + 监听 Rust 广播（用户 / 扩展改键、权限开关、装卸扩展）
+  void refreshExtShortcuts()
+  void import('@tauri-apps/api/event')
+    .then(({ listen }) => listen('extension-shortcuts-changed', () => void refreshExtShortcuts()))
+    .then((un) => {
+      if (extShortcutsUnmounted) un()
+      else unlistenExtShortcuts = un
+    })
+    .catch(() => {})
+
+})
+onBeforeUnmount(() => {
+  extShortcutsUnmounted = true
+  unlistenExtShortcuts?.()
+  unlistenExtShortcuts = null
 })
 </script>
 
@@ -427,6 +541,8 @@ onMounted(async () => {
             </div>
           </div>
         </section>
+
+        <AppLockSettings />
 
         <section id="sv-sec-ball" class="sv-sec" aria-label="悬浮球">
           <h3 class="sv-sec-title">悬浮球</h3>
@@ -830,5 +946,72 @@ onMounted(async () => {
           </div>
           <p v-if="shotError" class="shortcut-error">{{ shotError }}</p>
           <p class="setting-desc shot-gif-hint">需要录 GIF？按截图快捷键框选区域后，在调整态工具条里点场记板按钮即可，无需单独快捷键。</p>
+
+          <!-- 扩展快捷键（docs/extension-shortcut-plan.md）：没有任何扩展声明时整组不渲染（不给空标题）。
+               行是动态数据，gen-settings-index 不会提到它——搜「快捷键」到本分区即可 -->
+          <template v-if="extShortcutGroups.length">
+            <h4 class="ext-shortcut-title">扩展快捷键</h4>
+            <p class="setting-desc ext-shortcut-desc">扩展声明的全局快捷键在此统一管理：点键位或「录入」改键，右侧开关可单独禁用，改过的可恢复默认；与宿主或其它扩展冲突的键不会生效，红字说明原因</p>
+            <div v-for="g in extShortcutGroups" :key="g.ext_id" class="ext-shortcut-group">
+              <div v-for="s in g.shortcuts" :key="s.action_id" class="setting-row shortcut-row">
+                <div class="setting-info">
+                  <span class="setting-name">{{ g.ext_name }} · {{ s.title }}</span>
+                  <span v-if="s.reason" class="ext-shortcut-reason">{{ s.reason }}</span>
+                  <span v-else-if="s.state === 'unbound'" class="setting-desc">该动作还没有快捷键，点「设置」录一个</span>
+                  <span v-else-if="s.surface === 'background'" class="setting-desc">后台动作：不打开界面，只通知扩展（扩展需有打开着的页面，否则按键会提示未运行）</span>
+                  <span v-else class="setting-desc">在任何应用中按下即打开该扩展动作</span>
+                </div>
+                <div class="shortcut-edit" :class="{ off: s.state === 'disabled' }">
+                  <div class="shortcut-input-wrap">
+                    <Keyboard :size="14" :stroke-width="2" class="shortcut-icon" />
+                    <input
+                      v-if="isRecording(g.ext_id, s.action_id)"
+                      :ref="setExtRecInput"
+                      :value="extRecDisplay"
+                      class="shortcut-input"
+                      type="text"
+                      spellcheck="false"
+                      readonly
+                      placeholder="按下组合键…"
+                      @keydown="onExtRecKeydown"
+                      @blur="onExtRecBlur"
+                    />
+                    <span
+                      v-else
+                      class="shortcut-static"
+                      :class="{ muted: !s.effective_key, conflict: s.state === 'conflict' || s.state === 'invalid' }"
+                      :title="s.effective_key ? '点击重新录入' : '点击设置快捷键'"
+                      @click="startRecordExt(g, s)"
+                    >{{ s.effective_key ? formatShortcutForDisplay(s.effective_key) : '未设置' }}</span>
+                    <button class="shortcut-record-btn" type="button" @click="startRecordExt(g, s)">
+                      {{ isRecording(g.ext_id, s.action_id) ? '按下组合键…' : (s.effective_key ? '录入' : '设置') }}
+                    </button>
+                  </div>
+                  <button
+                    v-if="s.customized"
+                    class="ext-shortcut-reset"
+                    type="button"
+                    title="恢复默认键位"
+                    @click="resetExtShortcut(g, s)"
+                  >
+                    <RotateCcw :size="13" :stroke-width="2" />
+                  </button>
+                  <button
+                    class="toggle shortcut-toggle"
+                    role="switch"
+                    type="button"
+                    :aria-checked="s.state !== 'disabled'"
+                    :class="{ on: s.state !== 'disabled' }"
+                    :disabled="extShortcutBusy || s.state === 'unbound'"
+                    :title="s.state !== 'disabled' ? '点击禁用该快捷键' : '点击启用该快捷键'"
+                    @click="toggleExtShortcut(g, s)"
+                  >
+                    <span class="toggle-knob"></span>
+                  </button>
+                </div>
+              </div>
+            </div>
+            <p v-if="extRecError" class="shortcut-error">{{ extRecError }}</p>
+          </template>
         </section>
 </template>

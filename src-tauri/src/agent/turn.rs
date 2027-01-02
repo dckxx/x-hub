@@ -29,18 +29,42 @@ use crate::chat::{ChatStreamEvent, ChatUsage, ToolCallRequest};
 use crate::kb::KbScope;
 use crate::models::ChatMessage;
 
-/// 生产命令传 [`MAX_ROUNDS`]；测试传小值验证收尾逻辑
-pub const MAX_ROUNDS: usize = 10;
+/// 轮数上限（ADR 0018 自 10 提到 50）：改文件 + 跑命令的多步任务轻松超过 10 轮；
+/// 真正的闸门是 `TurnBudget`（超时 / token），轮数只是最后兜底。测试传小值验证收尾逻辑
+pub const MAX_ROUNDS: usize = 50;
+
+/// 回合预算（ADR 0018）：任一触顶即进入「末轮不下发工具 + 收尾提示」；0 = 不限
+#[derive(Debug, Clone, Copy)]
+pub struct TurnBudget {
+    pub timeout: std::time::Duration,
+    pub max_tokens: i64,
+}
+
+impl Default for TurnBudget {
+    fn default() -> Self {
+        TurnBudget { timeout: std::time::Duration::from_secs(600), max_tokens: 200_000 }
+    }
+}
+
+/// 内存态任务清单（ADR 0018 §6）：模型用 task_* 工具自己列清单标完成，回合内共享、不落库
+pub type TaskList = std::sync::Arc<std::sync::Mutex<Vec<crate::chat::TaskItem>>>;
+
+fn new_task_list() -> TaskList {
+    std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))
+}
 
 /// 流式增量回调（循环里转成 Chunk 事件；返回 Err 即中止流）。
 /// 标注 Send：回调会跨进 invoke 的 'static future（生产实现里随流式循环逐段转发）。
 pub type ChunkCb<'a> = &'a mut (dyn FnMut(String) -> Result<(), String> + Send + 'a);
 
 /// 一次模型调用的输出：正文 + usage + 累积出的 tool_calls（chat::stream_chat_ex 的加工形态）
+#[derive(Debug, Default)]
 pub struct RoundOutput {
     pub content: String,
     pub usage: ChatUsage,
     pub tool_calls: Vec<ToolCallRequest>,
+    /// 本轮思维链（推理模型非空）：随本轮 assistant 消息落库供界面回看，不进上下文
+    pub reasoning: String,
 }
 
 /// invoke 返回的 future 借用增量回调（Send 由 ChunkCb 的 Send 标注保证）
@@ -87,6 +111,15 @@ pub struct PendingMessage {
     pub tool_call_id: Option<String>,
     pub tool_name: Option<String>,
     pub tool_status: Option<String>,
+    /// tool 消息的结构化附加数据（JSON）：目前是写删工具的 `FileChange`，重开会话时按 turn 还原产物卡片
+    pub meta: Option<String>,
+    /// assistant 消息的思维链（推理模型；界面渲染为「思考过程」折叠块，不进模型上下文）
+    pub reasoning: Option<String>,
+}
+
+/// 非空才带：空串不落库，非推理模型的 reasoning 列保持 NULL
+fn reasoning_opt(s: &str) -> Option<String> {
+    (!s.is_empty()).then(|| s.to_string())
 }
 
 /// 一轮对话（turn）的完整产物
@@ -103,10 +136,69 @@ pub struct TurnArtifacts {
     /// 本回合工具实际改动过的数据域（todos/notes/…，去重）。
     /// 调用方据此广播对应刷新事件（0.9.0 修复：agent 写库后界面无感知）。
     pub domains: std::collections::BTreeSet<String>,
+    /// 本回合改动过的工作区文件（按文件聚合；TurnDone 携带 → 界面「已编辑 N 个文件 +a -b」产物卡片）
+    pub file_changes: Vec<super::tools::FileChange>,
     /// 待落库消息：中间 assistant(tool_calls)、tool 结果、最终 assistant
     pub pending: Vec<PendingMessage>,
     /// 最终 assistant 正文（pending 里最后一条 assistant 的 content）
     pub final_reply: Option<String>,
+}
+
+impl TurnArtifacts {
+    /// 记一次文件改动：同一文件（按绝对路径判）多次操作累加增删行数，类型按「最终状态」合并——
+    /// 删除优先（文件最终不在了），新建优先于修改/移动（新建后的继续编辑仍算新文件），移动优先于修改。
+    pub fn record_file_change(&mut self, fc: super::tools::FileChange) {
+        use super::tools::FileChangeKind;
+        // 先按当前路径找；找不到再按移动前的路径找——rename 之后再 edit 同一文件要合并进同一条
+        let idx = self
+            .file_changes
+            .iter()
+            .position(|c| c.abs == fc.abs)
+            .or_else(|| fc.from_abs.as_ref().and_then(|from| self.file_changes.iter().position(|c| &c.abs == from)));
+        if let Some(i) = idx {
+            let prev = &mut self.file_changes[i];
+            prev.added += fc.added;
+            prev.removed += fc.removed;
+            prev.kind = match (prev.kind, fc.kind) {
+                (_, FileChangeKind::Deleted) => FileChangeKind::Deleted,
+                (_, FileChangeKind::Created) | (FileChangeKind::Created, _) => FileChangeKind::Created,
+                (FileChangeKind::Moved, _) | (_, FileChangeKind::Moved) => FileChangeKind::Moved,
+                _ => FileChangeKind::Modified,
+            };
+            if prev.from.is_none() {
+                prev.from = fc.from.clone();
+            }
+            // 路径跟随最新位置
+            prev.abs = fc.abs;
+            prev.path = fc.path;
+            return;
+        }
+        self.file_changes.push(fc);
+    }
+}
+
+/// 回合环境（ADR 0018）：会话所属工作区根 + 无 git 时的文件级快照目录。
+/// 默认（无工作区）时文件 / bash 工具不下发，调用了也报「没有工作区」
+#[derive(Debug, Clone)]
+pub struct TurnEnv {
+    pub workspace_root: Option<std::path::PathBuf>,
+    pub snapshot_dir: Option<std::path::PathBuf>,
+    pub budget: TurnBudget,
+    pub tasks: TaskList,
+    /// 当前会话 id：search_history 的检索范围（0 = 无会话上下文，工具报错）
+    pub session_id: i64,
+}
+
+impl Default for TurnEnv {
+    fn default() -> Self {
+        TurnEnv {
+            workspace_root: None,
+            snapshot_dir: None,
+            budget: TurnBudget::default(),
+            tasks: new_task_list(),
+            session_id: 0,
+        }
+    }
 }
 
 /// 跑一轮对话。`history` 为调用方组装好的上下文（**已含本轮 user 消息**，已按 turn 截断）；
@@ -116,6 +208,7 @@ pub struct TurnArtifacts {
 /// 调用方必须照常按 `domains` 广播刷新事件——只把错误抛上去会把「已生效的写入」瞒在库里，
 /// 界面上又是「说建好了却看不到」。
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // 无工作区 / 默认预算的便捷形态（测试用）；生产走 run_agent_turn_with_env
 pub async fn run_agent_turn<K>(
     session_id: i64,
     turn_id: &str,
@@ -168,11 +261,43 @@ pub async fn run_agent_turn_with_kb<K>(
 where
     K: Fn() -> std::result::Result<rusqlite::Connection, String> + Send + Sync,
 {
+    run_agent_turn_with_env(
+        session_id, turn_id, mode, grants, prompt_on_dangerous_in_full, registry,
+        system_prompt, history, max_rounds, invoke, approve, emit, is_cancelled,
+        open_tool_conn, TurnEnv::default(), kb_scope, kb_user_query,
+    )
+    .await
+}
+
+/// 带环境的回合（生产入口，ADR 0018）：`env` 携带工作区根与快照目录
+#[allow(clippy::too_many_arguments)]
+pub async fn run_agent_turn_with_env<K>(
+    session_id: i64,
+    turn_id: &str,
+    mode: PermissionMode,
+    grants: &mut SessionGrants,
+    prompt_on_dangerous_in_full: bool,
+    registry: &ToolRegistry,
+    system_prompt: &str,
+    history: Vec<ChatMessage>,
+    max_rounds: usize,
+    invoke: &mut dyn ModelInvoke,
+    approve: &mut dyn Approver,
+    emit: impl FnMut(ChatStreamEvent) -> Result<(), String> + Send,
+    is_cancelled: impl Fn() -> bool + Send + Sync,
+    open_tool_conn: K,
+    env: TurnEnv,
+    kb_scope: Option<&KbScope>,
+    kb_user_query: Option<&str>,
+) -> Result<TurnArtifacts, (String, TurnArtifacts)>
+where
+    K: Fn() -> std::result::Result<rusqlite::Connection, String> + Send + Sync,
+{
     let mut art = TurnArtifacts::default();
     match run_agent_turn_inner(
         session_id, turn_id, mode, grants, prompt_on_dangerous_in_full, registry,
         system_prompt, history, max_rounds, invoke, approve, emit, is_cancelled,
-        open_tool_conn, kb_scope, kb_user_query, &mut art,
+        open_tool_conn, kb_scope, kb_user_query, &env, &mut art,
     )
     .await
     {
@@ -199,6 +324,7 @@ async fn run_agent_turn_inner<K>(
     open_tool_conn: K,
     kb_scope: Option<&KbScope>,
     kb_user_query: Option<&str>,
+    env: &TurnEnv,
     art: &mut TurnArtifacts,
 ) -> Result<(), String>
 where
@@ -208,6 +334,7 @@ where
     convo.push(wire_msg("system", system_prompt.to_string(), turn_id, None, None, None, None));
     convo.extend(history);
 
+    let started = std::time::Instant::now();
     for round in 1..=max_rounds {
         if is_cancelled() {
             art.interrupted = true;
@@ -215,14 +342,38 @@ where
         }
         art.rounds = round;
 
-        // 末轮不下发工具：强制模型收尾（§4 循环上限口径），工具列表空时同样省略字段
-        // 知识库关：kb_search 根本不在清单里（不是让模型自觉别调）
-        let tools_json = registry.schemas_for_scoped(mode, kb_scope.is_some());
-        let pass_tools = if round == max_rounds || tools_json.is_empty() {
+        // 预算（ADR 0018）：回合超时或累计 token 触顶 → 末轮。末轮不下发工具：强制模型收尾
+        //（§4 循环上限口径），工具列表空时同样省略字段
+        // input 已包含 cache_read（缓存命中 token）、output 已包含 reasoning（思维链 token），
+        // 再加一次会重复计费、约放大两倍，长上下文时提前触发末轮强制收尾
+        let tokens_used = art.usage.input + art.usage.output;
+        let timed_out = env.budget.timeout > std::time::Duration::ZERO && started.elapsed() >= env.budget.timeout;
+        let over_tokens = env.budget.max_tokens > 0 && tokens_used >= env.budget.max_tokens;
+        let budget_hit = timed_out || over_tokens;
+        // 知识库关：kb_search 根本不在清单里（不是让模型自觉别调）；工作区同理（ADR 0018）
+        let tools_json = registry.schemas_for_turn(mode, env.workspace_root.is_some(), kb_scope.is_some());
+        let is_last = round == max_rounds || budget_hit;
+        let pass_tools = if is_last || tools_json.is_empty() {
             None
         } else {
             Some(tools_json)
         };
+        if budget_hit && round > 1 {
+            // 预算触底：告诉模型这是最后一轮、要给结论——它不知道预算的存在，不提示会继续「下一步我将…」
+            log::warn!(
+                "[agent:{turn_id}] 第 {round} 轮触顶（{} / 已用 {tokens_used} token）：末轮强制收尾",
+                if timed_out { "回合超时" } else { "token 预算" }
+            );
+            convo.push(wire_msg(
+                "user",
+                "[系统提示：本回合的时间或 token 预算已用尽，这一轮不能再调用工具。请根据已有信息直接给出结论与进度总结，未完成的事项明确列出。]".into(),
+                turn_id,
+                None,
+                None,
+                None,
+                None,
+            ));
+        }
 
         let mut buf = String::new();
         let mut on_chunk =
@@ -267,6 +418,8 @@ where
                     tool_call_id: None,
                     tool_name: None,
                     tool_status: None,
+                    meta: None,
+                    reasoning: reasoning_opt(&output.reasoning),
                 });
                 art.final_reply = Some(text);
                 return Ok(());
@@ -279,6 +432,8 @@ where
                 tool_call_id: None,
                 tool_name: None,
                 tool_status: None,
+                meta: None,
+                reasoning: reasoning_opt(&output.reasoning),
             });
             art.final_reply = Some(content);
             return Ok(());
@@ -294,6 +449,8 @@ where
             tool_call_id: None,
             tool_name: None,
             tool_status: None,
+            meta: None,
+            reasoning: reasoning_opt(&output.reasoning),
         };
         art.pending.push(asst.clone());
         convo.push(wire_msg(
@@ -359,7 +516,7 @@ where
                     execute_call(
                         session_id, turn_id, &call, level, registry, &mut emit,
                         art, &mut convo, &open_tool_conn, &is_cancelled,
-                        kb_scope, kb_user_query,
+                        kb_scope, kb_user_query, env,
                     )
                     .await?;
                 }
@@ -399,7 +556,7 @@ where
                             execute_call(
                                 session_id, turn_id, &call, level, registry,
                                 &mut emit, art, &mut convo, &open_tool_conn, &is_cancelled,
-                                kb_scope, kb_user_query,
+                                kb_scope, kb_user_query, env,
                             )
                             .await?;
                         }
@@ -410,7 +567,7 @@ where
                             execute_call(
                                 session_id, turn_id, &call, level, registry,
                                 &mut emit, art, &mut convo, &open_tool_conn, &is_cancelled,
-                                kb_scope, kb_user_query,
+                                kb_scope, kb_user_query, env,
                             )
                             .await?;
                         }
@@ -451,6 +608,8 @@ where
             tool_call_id: None,
             tool_name: None,
             tool_status: None,
+            meta: None,
+            reasoning: None,
         });
         art.final_reply = Some(text);
     }
@@ -475,6 +634,7 @@ async fn execute_call(
     is_cancelled: &(dyn Fn() -> bool + Send + Sync),
     kb_scope: Option<&KbScope>,
     kb_user_query: Option<&str>,
+    env: &TurnEnv,
 ) -> Result<(), String> {
     emit(ChatStreamEvent::ToolCall {
         turn_id: turn_id.to_string(),
@@ -483,7 +643,14 @@ async fn execute_call(
         args: call.arguments.clone(),
         level: level.as_str().to_string(),
     })?;
-    let outcome = run_tool(registry, call, open_conn, is_cancelled, kb_scope, kb_user_query).await;
+    let outcome =
+        run_tool(registry, call, open_conn, is_cancelled, kb_scope, kb_user_query, env).await;
+    // 任务清单变更实时同步给界面（时间线顶部的进度块）；清单在内存里，事件即真相
+    if call.name.starts_with("task_") {
+        if let Ok(list) = env.tasks.lock() {
+            let _ = emit(ChatStreamEvent::Tasks { tasks: list.clone() });
+        }
+    }
     log::info!(
         "[agent:{turn_id}] 工具 {} {}",
         call.name,
@@ -494,6 +661,10 @@ async fn execute_call(
         // 记录实际改动的数据域，回合结束由调用方广播刷新事件
         if let Some(domain) = super::tools::domain_of(&call.name) {
             art.domains.insert(domain.to_string());
+        }
+        // 工作区文件改动按回合聚合（产物卡片）；失败路径工具不会附带
+        if let Some(fc) = outcome.file_change.clone() {
+            art.record_file_change(fc);
         }
     }
     push_tool_result(turn_id, call, &outcome, if outcome.ok { "ok" } else { "error" }, emit, art, convo)
@@ -507,6 +678,7 @@ async fn run_tool(
     is_cancelled: &(dyn Fn() -> bool + Send + Sync),
     kb_scope: Option<&KbScope>,
     kb_user_query: Option<&str>,
+    env: &TurnEnv,
 ) -> ToolOutcome {
     let tool = match registry.get(&call.name) {
         Some(t) => t,
@@ -539,24 +711,37 @@ async fn run_tool(
         }
     };
     // 循环跨 await 不能持 DbState 锁：工具执行用调用方注入的短连接工厂
+    let env = env.clone();
     let conn = match open_conn() {
         Ok(c) => c,
         Err(e) => return ToolOutcome::err(format!("打开本地数据库失败：{e}"), String::new()),
     };
-    let ctx = ToolCtx::new(&conn)
-        .with_cancel(is_cancelled)
-        .with_kb(kb_scope, kb_user_query);
+    let mut ctx = ToolCtx::new(&conn).with_cancel(is_cancelled);
+    ctx = ctx.with_tasks(&env.tasks);
+    if env.session_id != 0 {
+        ctx = ctx.with_session(env.session_id);
+    }
+    if let Some(root) = env.workspace_root.as_deref() {
+        ctx = ctx.with_workspace(root, env.snapshot_dir.as_deref());
+    }
+    ctx = ctx.with_kb(kb_scope, kb_user_query);
     if tool.prefers_async() {
         if let Some(fut) = tool.execute_async(&args, ctx) {
-            let out = fut.await;
-            return out;
+            return fut.await;
         }
         return ToolOutcome::err(
             format!("工具 {} 需要异步执行但未提供异步实现", call.name),
             String::new(),
         );
     }
-    tool.execute(&args, ctx)
+    // 同步工具（bash 最长 600s、grep 大目录）可能长时间阻塞：多线程 runtime 下用 block_in_place
+    // 让出 worker（tokio 会补一个线程），不拖住其它 Tauri 异步命令；测试的单线程 runtime 直接执行
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => {
+            tokio::task::block_in_place(|| tool.execute(&args, ctx))
+        }
+        _ => tool.execute(&args, ctx),
+    }
 }
 
 /// 把工具结果发事件 + 追加进 convo / pending（tool 消息与调用成对，§4② 铁律）
@@ -570,7 +755,8 @@ fn push_tool_result(
     art: &mut TurnArtifacts,
     convo: &mut Vec<ChatMessage>,
 ) -> Result<(), String> {
-    // §5 结果长度控制：事件给 UI 全文（可展开），回填模型做截断
+    // §5 结果长度控制：事件与落库都给全文（界面卡片实时/历史还原都能展开看完整内容），
+    // 只有回填模型的消息过 cap_for_model（context.rs 重开会话时对库里的全文同样过闸）
     let full = if outcome.detail.trim().is_empty() {
         outcome.summary.clone()
     } else {
@@ -579,23 +765,31 @@ fn push_tool_result(
     let for_model = crate::agent::tools::cap_for_tool(&call.name, &full);
     let msg = PendingMessage {
         role: "tool".into(),
-        content: for_model,
+        // 落库全文：此前落的是截断版，重开会话历史卡片只能看到「已截断」
+        content: full.clone(),
         tool_calls: None,
         tool_call_id: Some(call.id.clone()),
         tool_name: Some(call.name.clone()),
         tool_status: Some(status.to_string()),
+        // 改动记录随 tool 消息落库（`chat_messages.meta`）：重开会话时按 turn 还原产物卡片。
+        // 只在成功时附带——失败的工具没改过文件
+        meta: outcome
+            .file_change
+            .as_ref()
+            .and_then(|fc| serde_json::to_string(fc).ok()),
+        reasoning: None,
     };
     // 先落 pending/convo 再发事件：assistant.tool_calls ↔ tool 结果的成对关系是落库
     // 铁律，事件送达失败不能让已执行的结果从历史里消失
     art.pending.push(msg.clone());
     convo.push(wire_msg(
         "tool",
-        msg.content,
+        for_model,
         turn_id,
         None,
-        msg.tool_call_id,
-        msg.tool_name,
-        msg.tool_status,
+        msg.tool_call_id.clone(),
+        msg.tool_name.clone(),
+        msg.tool_status.clone(),
     ));
     emit(ChatStreamEvent::ToolResult {
         call_id: call.id.clone(),
@@ -627,6 +821,10 @@ fn wire_msg(
         tool_call_id,
         tool_name,
         tool_status,
+        hidden: false,
+        attachments: String::new(),
+        meta: None,
+        reasoning: None,
         created_at: String::new(),
     }
 }
@@ -662,11 +860,11 @@ mod tests {
     }
 
     fn reply(content: &str) -> RoundOutput {
-        RoundOutput { content: content.into(), usage: ChatUsage::default(), tool_calls: vec![] }
+        RoundOutput { content: content.into(), tool_calls: vec![], ..RoundOutput::default() }
     }
 
     fn round_with(content: &str, calls: Vec<ToolCallRequest>) -> RoundOutput {
-        RoundOutput { content: content.into(), usage: ChatUsage::default(), tool_calls: calls }
+        RoundOutput { content: content.into(), tool_calls: calls, ..RoundOutput::default() }
     }
 
     /// 脚本化模型：按序返回预置输出，并记录每次收到的 messages / tools 供断言
@@ -1288,5 +1486,63 @@ mod tests {
         assert!(!art.pending[1].tool_status.as_deref().unwrap().is_empty());
         assert_eq!(art.pending[1].tool_status.as_deref(), Some("error"));
         assert!(events.lock().unwrap().iter().any(|t| t.contains("未知工具")));
+    }
+
+    #[test]
+    fn record_file_change_merges_per_file() {
+        use super::super::tools::{FileChange, FileChangeKind::*};
+        let fc = |path: &str, kind, added: usize, removed: usize| FileChange {
+            path: path.into(),
+            abs: format!("C:\\w\\{path}"),
+            kind,
+            added,
+            removed,
+            from: None,
+            from_abs: None,
+        };
+        let mut art = TurnArtifacts::default();
+        // 新建后再编辑两次：仍是新文件，增删行数累加
+        art.record_file_change(fc("a.rs", Created, 10, 0));
+        art.record_file_change(fc("a.rs", Modified, 2, 1));
+        art.record_file_change(fc("a.rs", Modified, 1, 1));
+        // 另一个文件：改后删 → 最终是删除
+        art.record_file_change(fc("b.rs", Modified, 3, 3));
+        art.record_file_change(fc("b.rs", Deleted, 0, 20));
+        // 第三个：移动后再改 → 仍是移动（保留原路径）
+        let mut mv = fc("d.rs", Moved, 0, 0);
+        mv.from = Some("c.rs".into());
+        art.record_file_change(mv);
+        art.record_file_change(fc("d.rs", Modified, 1, 0));
+        assert_eq!(art.file_changes.len(), 3, "同文件只保留一条");
+        let a = &art.file_changes[0];
+        assert_eq!((a.kind, a.added, a.removed), (Created, 13, 2));
+        let b = &art.file_changes[1];
+        assert_eq!((b.kind, b.added, b.removed), (Deleted, 3, 23));
+        let d = &art.file_changes[2];
+        assert_eq!((d.kind, d.from.as_deref()), (Moved, Some("c.rs")));
+        // 删掉后重建 → 新文件
+        art.record_file_change(fc("b.rs", Created, 5, 0));
+        assert_eq!(art.file_changes[1].kind, Created);
+        // 先 edit 再 rename：同一文件不能拆成两条——按 from_abs 找到旧条目，路径跟随到新位置，
+        // 类型按「移动优先于改」合并，from 保留最初的原路径
+        art.record_file_change(fc("e.rs", Modified, 7, 2));
+        let mut mv2 = fc("f.rs", Moved, 0, 0);
+        mv2.from = Some("e.rs".into());
+        mv2.from_abs = Some("C:\\w\\e.rs".into());
+        art.record_file_change(mv2);
+        let e = art.file_changes.iter().find(|c| c.abs.ends_with("f.rs")).expect("应合并进原条目并更新路径");
+        assert_eq!((e.kind.clone(), e.added, e.removed), (super::super::tools::FileChangeKind::Moved, 7, 2));
+        assert_eq!((e.path.as_str(), e.from.as_deref()), ("f.rs", Some("e.rs")));
+        assert!(!art.file_changes.iter().any(|c| c.abs.ends_with("e.rs")), "旧路径条目不应残留");
+        // 移动之后再 edit 新路径：按 abs 直接命中
+        art.record_file_change(fc("f.rs", Modified, 1, 0));
+        assert_eq!(art.file_changes.iter().find(|c| c.abs.ends_with("f.rs")).unwrap().added, 8);
+        // 再移一次：from_abs 指向上一个位置 f.rs，仍合并进同一条，from 保留最初的 e.rs
+        let mut mv3 = fc("g.rs", Moved, 0, 0);
+        mv3.from = Some("f.rs".into());
+        mv3.from_abs = Some("C:\\w\\f.rs".into());
+        art.record_file_change(mv3);
+        let g = art.file_changes.iter().find(|c| c.abs.ends_with("g.rs")).unwrap();
+        assert_eq!((g.from.as_deref(), g.added), (Some("e.rs"), 8));
     }
 }

@@ -86,7 +86,10 @@ function bridgeFixture() {
       xhubCall: async (...args) => { calls.push(args); return [] },
     } },
     './themeTokens': { registerExtensionFrame() {}, unregisterExtensionFrame() {},
-      collectThemeTokens: () => ({}), broadcastExtensionEvent() {}, routeExtensionCall() {}, routeExtensionCallResult() {} },
+      collectThemeTokens: () => ({}), broadcastExtensionEvent() {}, routeExtensionCall() {}, routeExtensionCallResult() {},
+      // 首条桥消息后会 flush 宿主排队的快捷键事件，夹具里没有排队
+      extensionFrameSurface: () => 'view',
+      takeQueuedExtensionEvents: () => [] },
   }, {
     window: { addEventListener: (name, fn) => listeners.set(name, fn), setTimeout: () => 1, setInterval: () => 2 },
     document: { visibilityState: 'visible', addEventListener() {} }, clearTimeout() {},
@@ -136,4 +139,32 @@ test('并发跨扩展调用使用独立编号，其他扩展不能伪造回复',
   assert.equal(messages[0][0].data, '结果 A')
   assert.equal(messages[0][1], 'http://xhub-ext.a.localhost')
   assert.equal(messages[1][1], 'http://xhub-ext.b.localhost')
+})
+
+test('扩展快捷键投递：帧注册表按形态判活，待投递队列只取本扩展且取走即清', () => {
+  const routing = loadModule('src/composables/themeTokens.ts', {})
+  const messages = []
+  const frame = { contentWindow: { postMessage: (...args) => messages.push(args) } }
+  // 入口 URL 还没解析（origin 空）= 帧未活：快捷键触发时不能当它活着
+  routing.registerExtensionFrame(frame, 'demo', '', 'view')
+  assert.equal(routing.hasLiveExtensionFrame('demo'), false, 'origin 未解析不算活帧')
+  // 重注册带 origin：保留已解析的 origin（切扩展 / 切形态会先 unregister 再 register）
+  routing.registerExtensionFrame(frame, 'demo', 'http://xhub-ext.demo.localhost', 'view')
+  assert.equal(routing.hasLiveExtensionFrame('demo'), true)
+  assert.equal(routing.hasLiveExtensionFrame('demo', 'drawer'), false, '形态不匹配不算')
+  // 队列：按入队顺序、只取本扩展、取走即清
+  routing.queueExtensionEvent('demo', 'shortcut', { action: 'x' })
+  routing.queueExtensionEvent('demo', 'shortcut', { action: 'y' })
+  routing.queueExtensionEvent('other', 'shortcut', { action: 'z' })
+  const queued = routing.takeQueuedExtensionEvents('demo')
+  // vm 上下文里创建的数组与主上下文原型不同，deepStrictEqual 会判不等：比字符串
+  assert.equal(queued.map((e) => e.payload.action).join(','), 'x,y')
+  assert.equal(routing.takeQueuedExtensionEvents('demo').length, 0, '取走即清空')
+  // 定向投递：只发给目标扩展且 origin 非空的帧
+  routing.sendEventToExtension('demo', 'shortcut', { action: 'x' })
+  assert.equal(messages.length, 1)
+  assert.equal(messages[0][0].event, 'shortcut')
+  assert.equal(messages[0][1], 'http://xhub-ext.demo.localhost')
+  routing.unregisterExtensionFrame(frame)
+  assert.equal(routing.hasLiveExtensionFrame('demo'), false)
 })

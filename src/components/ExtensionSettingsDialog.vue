@@ -97,10 +97,12 @@ const PERMISSION_LABELS: Record<string, string> = {
   clipboard: '访问剪贴板',
   network: '访问网络',
   'open-url': '用系统默认浏览器打开网页',
+  'embed-web': '在扩展内嵌外部网页（可加载任意网站）',
   'service:execute': '运行本地后端（信任当前版本）',
   system: '系统级操作（宿主暂无该能力）',
   notify: '发送系统通知',
   events: '广播扩展事件',
+  shortcut: '注册全局快捷键（在任何应用中按下即触发该扩展的动作；可在设置 → 快捷键里改键或关闭）',
   'shared-storage': '读写跨扩展共享存储',
   titlebar: '在应用标题栏展示小部件（仅常驻运行时生效）',
 }

@@ -36,7 +36,7 @@
 
 ## 权限 `permissions`
 
-可选值：`data:read`、`data:write`、`fs`、`clipboard`（读写系统剪贴板文本）、`network`、`open-url`（用默认浏览器打开外链）、`system`（保留，宿主暂无对应能力）、`notify`（推送右下角通知）、`events`（广播自定义事件）、`shared-storage`（扩展共享存储：`get/set/remove` 由宿主自动放进 `ext:<扩展 id>:` 命名空间，跨扩展读取用 `getFrom(ownerId, key)`，见 bridge-api.md）、`titlebar`（在主窗标题栏推 media/status 小部件，**仅常驻运行时展示**，见 bridge-api.md 的 `titlebar.*` 节）。
+可选值：`data:read`、`data:write`、`fs`、`clipboard`（读写系统剪贴板文本）、`network`、`open-url`（用默认浏览器打开外链）、`embed-web`（在扩展页面里用 iframe 嵌外部 http/https 网页；只放开扩展页的 `frame-src` 与 sandbox 表单/模态/弹窗，目标站自己拒绝被嵌时仍然打不开）、`system`（保留，宿主暂无对应能力）、`notify`（推送右下角通知）、`events`（广播自定义事件）、`shared-storage`（扩展共享存储：`get/set/remove` 由宿主自动放进 `ext:<扩展 id>:` 命名空间，跨扩展读取用 `getFrom(ownerId, key)`，见 bridge-api.md）、`titlebar`（在主窗标题栏推 media/status 小部件，**仅常驻运行时展示**，见 bridge-api.md 的 `titlebar.*` 节）、`shortcut`（给 action 绑全局快捷键、经 `xhub.shortcut.set/reset` 改键，见下文「快捷键」节）。
 
 没声明就调用会被拒（`PERMISSION_DENIED`）。各权限与桥 API 的对应关系见 `bridge-api.md`。
 
@@ -57,8 +57,47 @@
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `expose` | string[] | 暴露给其它扩展调用的方法名；本扩展内用 `xhub.expose(method, fn)` 注册，其它扩展用 `xhub.runtime.callExtension(id, method, payload)` 调用 |
-| `actions` | `{ id, title, surface }[]` | 快捷动作：扩展中心每个扩展行会渲染动作按钮，点击打开对应形态 |
+| `actions` | `{ id, title, surface, shortcut? }[]` | 快捷动作：扩展中心每个扩展行会渲染动作按钮，点击打开对应形态；可选 `shortcut` 绑全局快捷键，见下文「快捷键」节 |
 | `config` | `{ [key]: any }` | **作者默认配置**。用户在扩展设置里改的值写在扩展目录的 `.config.json`（覆盖优先、升级扩展不冲掉）；扩展侧只用 `xhub.config.*` 读写，**别自己读配置文件** |
+
+## 快捷键 `actions[].shortcut`
+
+给扩展的 action 绑一个**全局快捷键**：用户在任何应用里按下，宿主就打开该 action 的形态并把事件投给扩展页面（见 bridge-api.md 的 `xhub.shortcut.*` 节）。**需要 `permissions` 含 `"shortcut"`**。
+
+`actions[].shortcut` 三种取值：
+
+| 取值 | 含义 |
+|---|---|
+| 缺省（不写该字段） | 该 action 不绑键：扩展中心按钮照常有，不占上限 |
+| `""`（空串） | **有槽位无默认键**：作者不替用户决定键，用户装完在 设置 → 快捷键 录一个、或扩展经 `xhub.shortcut.set` 后设。适合键位因人而异的工具 |
+| `"Alt+T"` | 默认键。用户随时可在设置里改，改过的键存 `.permissions.json`、升级扩展不冲掉 |
+
+**键值格式**：修饰键在前、单个主键，`Ctrl+Shift+K` / `Alt+T` / `F8`；macOS 可写 `CommandOrControl`（自动按平台解释为 Cmd / Ctrl）。**单键只放行 F1–F24**——裸字母、数字、空格会劫持全系统输入（空格最狠：所有程序都打不出空格），宿主直接拒收，别声明。`actions[].surface` 合法值：`view` / `window` / `drawer` / `background`（`background` 仅用于动作、不能写进 `surfaces` / `entry`；`module` 会被当 `view` 打开）。
+
+**规矩**：
+
+- **每扩展上限 6 个**带 `shortcut` 字段的 action（含空槽位），按 manifest 顺序取前 6 个，超出的标 `invalid` 不注册。开几个由用户在设置里逐个开关决定。
+- **宿主自己的六个快捷键永远优先**（主窗口 / 剪贴板 / 搜索 / AI 对话 / 速记 / 截图）：撞上即不注册、扩展让位。多个扩展同键**按扩展名称排序（扫描顺序）先到先得**。
+- 冲突 / 非法的键**不会静默消失**：宿主设置页红字显示原因，扩展也能经 `xhub.shortcut.list()` 读到 `state` 与 `reason`，据此提示用户。
+- 用户改过的键存在扩展目录 `.permissions.json` 的 `shortcut:<actionId>` → `{ "key": "Alt+Y", "enabled": false }`（`enabled` 是该动作的单键开关）。**扩展升级不冲掉它**，与 `.config.json` 同一思想；用户点「恢复默认」= 删掉 `key` 覆盖、恢复 manifest 默认键，**保留该动作的启用/禁用状态**。
+- **兼容探测**：老宿主不认识该字段。manifest 写 `"requires": ["shortcut.list"]`，扩展中心就会标「缺能力」而不是装上以后键不响。
+
+```jsonc
+{
+  "permissions": ["shortcut", "data:read"],
+  "requires": ["shortcut.list"],
+  "actions": [
+    { "id": "translate", "title": "划词翻译", "surface": "window", "shortcut": "Alt+T" },
+    { "id": "history",  "title": "历史记录", "surface": "view" },                  // 不绑键
+    { "id": "paste",    "title": "粘贴上条", "surface": "window", "shortcut": "" }, // 有槽位、用户后设
+    { "id": "toggle",   "title": "开始/暂停", "surface": "background", "shortcut": "F8" } // 后台动作：不弹窗
+  ]
+}
+```
+
+触发时宿主先打开 `action.surface`（已打开则直接切过去、不重载），再把 `shortcut` 事件投给扩展页面，扩展用 `xhub.events.on('shortcut', ({ action, surface }) => …)` 接。**扩展不要在自己页面里做全局热键**——页面没打开时监听器根本不在。
+
+**`surface: "background"`（后台动作）**：按下时**不打开任何界面**，只投 `shortcut` 事件——适合「切换某个设置」「切到某个标签」这类不需要弹窗的动作（扩展在回调里自己 `xhub.config.set` / 切内容）。前提是扩展得有打开着的页面（工作台卡片、已打开的视图或独立窗）来接事件；**一个页面都没有时事件直接丢弃**，宿主弹右下角通知「「X」未在运行」——不会把它存起来等下次打开再补投（那是「过期快捷键」）。需要让用户看到结果的动作别用 background，用 view / window。
 
 ## AI 助手工具 `agent.tools`（仅 service 扩展）
 
@@ -95,7 +134,7 @@
 - **后端实现一个固定端点**：`POST /xhub/agent-tool`，body `{"tool": "...", "args": {...}}`（请求头带 `X-XHub-Ext-Id` 供日志溯源），**2xx 响应体（任意 JSON）就是工具结果**；非 2xx 时把原因写进 body 的 `error` 或 `message` 字段。写法见 `service.md`。
 - **`level` 是给 AI 的审批档，与 `permissions` 是两套体系**：`read` 只读模式可用；`write`/`dangerous` 会被宿主弹卡向用户确认（会话内可「允许一次/一直允许」）。按真实影响声明——「删数据」标 read 等于让 AI 免确认删数据。
 - **响应体上限 256 KB，单次调用超时 20 秒**（后端没在跑时宿主会自动拉起，另等就绪最多 5 秒）：大清单在工具内分页/截断，超限、超时都直接报错——慢查询要么优化，要么缩小单次返回的范围。
-- **结果正文超过约 2000 字会被截断**（界面和模型看到的都不是全文）：最重要的字段放前面，长文本字段返回摘要而不是全文，列表类给 `limit` 参数并在 `description` 里写明默认条数。
+- **结果正文超过约 50,000 字符时，回填给模型的部分会被截断**（界面与落库仍是全文；超过 500,000 字符才整体截断）：常规 JSON 返回远达不到该上限，但超长数组 / 大文本字段仍建议返回摘要而不是全文，列表类给 `limit` 参数并在 `description` 里写明默认条数。
 - 用户可以在 设置 → AI 助手 关总开关，或在扩展设置的「AI 助手」区块单独关掉本扩展；不合格的声明（空描述/非法字符/越档 level）宿主会跳过并在日志里说明。
 - `description` 与 `returns` 会原文进模型上下文：别塞密钥等敏感内容，也别写营销话术。
 

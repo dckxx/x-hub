@@ -9,7 +9,7 @@
 //! 双保险结构：
 //! - 快路径：各显隐函数（tray / clipboard / chat / ball / notify / suda）在
 //!   show/hide 调用点直接翻转级别，保证「显示前先 Normal」的首帧体验；
-//! - 轮询纠偏：300ms 兜底线程按窗口实际可见性收敛，覆盖漏接线的路径、任务栏
+//! - 轮询纠偏：1s 兜底线程按窗口实际可见性收敛，覆盖漏接线的路径、任务栏
 //!   还原最小化主窗等绕过 Rust 显隐函数的路径。状态表去重，级别没变不打 COM。
 //!
 //! 范围：主窗 / 对话 / 剪贴板 / 通知 / 悬浮球 / 提示词与待办浮窗 / 速达池窗口
@@ -34,11 +34,11 @@ enum Level {
 }
 
 /// 已设置的级别（webview label → level）。快路径与轮询共用：级别没变就不重复
-/// Set（SetMemoryUsageTargetLevel 是属性写入，也不该 300ms 一次地反复打）。
+/// Set（SetMemoryUsageTargetLevel 是属性写入，也不该每跳都反复打）。
 static LEVELS: Mutex<Option<HashMap<String, Level>>> = Mutex::new(None);
 
 /// 旧 WebView2 Runtime 没有 ICoreWebView2_19 / COM 调用失败：只告警一次，
-/// 别按 300ms 轮询频率刷日志
+/// 别按轮询频率刷日志
 static WARNED: AtomicBool = AtomicBool::new(false);
 
 pub fn init(app: &tauri::AppHandle) {
@@ -55,29 +55,112 @@ pub fn init(app: &tauri::AppHandle) {
     }
 }
 
+/// 兜底轮询间隔：纠偏不需要 300ms 那么勤（内存档位晚 1s 降，用户无感），
+/// 降频减少对窗口/COM 的打扰。
+#[cfg(target_os = "windows")]
+const POLL_MS: u64 = 1000;
+
 #[cfg(target_os = "windows")]
 fn poll_loop(app: tauri::AppHandle) {
-    // 开关缓存：每 30 跳（约 9s）重读一次配置，改设置后无需重启即生效（有迟滞）
+    // 开关缓存：每 10 跳（约 10s）重读一次配置，改设置后无需重启即生效（有迟滞）
     let mut enabled = true;
     let mut tick: u32 = 0;
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
         tick = tick.wrapping_add(1);
-        if tick % 30 == 1 {
+        if tick % 10 == 1 {
             enabled = crate::config::load().webview_mem_low_on_hide;
+            // 定期让 HWND 缓存失效重取：窗口重建（如扩展独立窗关掉再开）或系统复用句柄时，
+            // 旧句柄可能指向别的窗口；10s 一次足够兜住，下一跳经主线程重新登记当前 HWND。
+            hwnd_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         for (win_label, webviews) in managed_targets(&app) {
             // 最小化的主窗按「视觉不可见」处理（与悬浮球联动同口径）。
-            // ⚠️ 必须用 get_window：主窗自 suda-panel 起是多 webview 窗口，
-            // get_webview_window("main") 恒为 None（约定 66），用它会把可见中的
-            // 主窗判成不可见 → 每 300ms 把快路径恢复的 Normal 打回 Low
-            let visible = app
-                .get_window(&win_label)
-                .map(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
-                .unwrap_or(false);
+            //
+            // ⚠️ 这里**不能**再调 Tauri 的 `is_visible()` / `is_minimized()`：它们走
+            // `send_user_message` + recv，后台线程会阻塞等主线程答复（每个窗口每跳两次），
+            // 主线程忙时整条轮询全堵住。改成缓存 HWND 后直接问 Win32（IsWindowVisible /
+            // IsIconic，纯读窗口状态，不跨线程等消息）。
+            //
+            // ⚠️ 必须按窗口 label 取（不是 get_webview_window）：主窗自 suda-panel 起是
+            // 多 webview 窗口，get_webview_window("main") 恒为 None（约定 66），用它会把
+            // 可见中的主窗判成不可见 → 把快路径恢复的 Normal 打回 Low。
+            let Some(hwnd) = window_hwnd(&app, &win_label) else {
+                continue; // 首次见到：已投递主线程登记 HWND，下一跳再判
+            };
+            let Some(visible) = hwnd_visible(hwnd) else {
+                // 窗口已销毁（label 可能被重建）：清缓存，下一跳重新登记
+                forget_hwnd(&win_label);
+                continue;
+            };
             apply(&app, &webviews, enabled && !visible);
         }
     }
+}
+
+/// 窗口 label → 原生 HWND 缓存（只在 Windows 上使用）。
+///
+/// `Window::hwnd()` 同样是 Tauri getter（从后台线程调会阻塞等主线程），所以 HWND 只在
+/// 主线程上取一次并缓存；之后后台轮询直接用缓存的句柄问 Win32。
+#[cfg(target_os = "windows")]
+fn hwnd_cache() -> &'static Mutex<HashMap<String, isize>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, isize>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 取窗口 HWND：缓存命中直接返回；没命中就请主线程登记一次（`run_on_main_thread` 是
+/// 非阻塞投递），本次返回 None，下一跳再读缓存。
+#[cfg(target_os = "windows")]
+fn window_hwnd(app: &tauri::AppHandle, label: &str) -> Option<isize> {
+    // 窗口对象不存在（尚未创建或已销毁）→ 清掉缓存，别拿可能被系统复用的旧 HWND 判可见性。
+    if app.get_window(label).is_none() {
+        forget_hwnd(label);
+        return None;
+    }
+    if let Some(hwnd) = hwnd_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(label)
+        .copied()
+    {
+        return Some(hwnd);
+    }
+    // 只给「窗口确实存在但还没缓存」的 label 投递登记；常驻表里尚未创建的窗口直接跳过。
+    let handle = app.clone();
+    let label = label.to_string();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = handle.get_window(&label) {
+            if let Ok(hwnd) = win.hwnd() {
+                hwnd_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(label, hwnd.0 as isize);
+            }
+        }
+    });
+    None
+}
+
+/// 窗口是否「视觉可见」（可见且未最小化）；`None` = 窗口已销毁。
+/// 用 Win32 直读窗口状态：不跨线程、不等主线程。
+#[cfg(target_os = "windows")]
+fn hwnd_visible(hwnd: isize) -> Option<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
+    let h = hwnd as *mut core::ffi::c_void;
+    unsafe {
+        if IsWindow(h) == 0 {
+            return None;
+        }
+        Some(IsWindowVisible(h) != 0 && IsIconic(h) == 0)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn forget_hwnd(label: &str) {
+    hwnd_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(label);
 }
 
 /// 固定常驻窗清单（不含按需窗 ext-*，那批由调用方按前缀补）。
@@ -90,7 +173,7 @@ fn poll_loop(app: tauri::AppHandle) {
 /// - `sticky-*` / `countdown-*`：低频瞬态窗，用完即毁，没有常驻代价；
 /// - `export-render`：按需渲染表面，`render_pdf` 语义是「**隐藏但活跃**」（先 hide
 ///   再 on_shown 恢复 Normal 去跑打印管线）。可见性在这里不是忙碌信号，纳入本表
-///   会被轮询每 300ms 打回 Low，与它自己的 on_shown/on_hidden 语义打架。
+///   会被轮询每跳打回 Low，与它自己的 on_shown/on_hidden 语义打架。
 #[cfg(target_os = "windows")]
 fn resident_targets() -> Vec<(String, Vec<String>)> {
     let mut targets: Vec<(String, Vec<String>)> = vec![

@@ -55,7 +55,7 @@ pub fn create(
 
 pub fn get(conn: &Connection, id: i64) -> Result<Resource> {
     conn.query_row(
-        "SELECT id, kind, name, target, category, icon, args, sort_order, last_launched_at, created_at, updated_at, zone_id, description, remark, remark_label, is_command FROM resources WHERE id = ?1",
+        "SELECT id, kind, name, target, category, icon, args, sort_order, last_launched_at, created_at, updated_at, zone_id, description, remark, remark_label, is_command, allow_multi FROM resources WHERE id = ?1",
         params![id],
         row_to_resource,
     )
@@ -63,7 +63,7 @@ pub fn get(conn: &Connection, id: i64) -> Result<Resource> {
 
 pub fn list_all(conn: &Connection) -> Result<Vec<Resource>> {
     let mut stmt = conn.prepare(
-        "SELECT id, kind, name, target, category, icon, args, sort_order, last_launched_at, created_at, updated_at, zone_id, description, remark, remark_label, is_command FROM resources ORDER BY sort_order ASC, id ASC",
+        "SELECT id, kind, name, target, category, icon, args, sort_order, last_launched_at, created_at, updated_at, zone_id, description, remark, remark_label, is_command, allow_multi FROM resources ORDER BY sort_order ASC, id ASC",
     )?;
     let rows = stmt.query_map([], row_to_resource)?;
     rows.collect()
@@ -266,7 +266,7 @@ pub fn reorder_zoned(conn: &Connection, entries: &[(i64, Option<i64>)]) -> Resul
 pub fn search(conn: &Connection, keyword: &str) -> Result<Vec<Resource>> {
     let pattern = format!("%{}%", keyword);
     let mut stmt = conn.prepare(
-        "SELECT id, kind, name, target, category, icon, args, sort_order, last_launched_at, created_at, updated_at, zone_id, description, remark, remark_label, is_command FROM resources WHERE name LIKE ?1 ORDER BY sort_order ASC",
+        "SELECT id, kind, name, target, category, icon, args, sort_order, last_launched_at, created_at, updated_at, zone_id, description, remark, remark_label, is_command, allow_multi FROM resources WHERE name LIKE ?1 ORDER BY sort_order ASC",
     )?;
     let rows = stmt.query_map(params![pattern], row_to_resource)?;
     rows.collect()
@@ -306,6 +306,8 @@ pub fn row_to_resource(row: &rusqlite::Row) -> Result<Resource> {
         remark_label: row.get(14)?,
         // 命令模式（issue #57）：旧库补列前默认 0，映射为 false
         is_command: row.get(15)?,
+        // 允许多开（issue #64）：旧库补列前默认 0，映射为 false
+        allow_multi: row.get(16)?,
     })
 }
 
@@ -316,6 +318,16 @@ pub fn set_command(conn: &Connection, id: i64, is_command: bool) -> Result<Resou
     conn.execute(
         "UPDATE resources SET is_command = ?1 WHERE id = ?2",
         params![is_command as i64, id],
+    )?;
+    get(conn, id)
+}
+
+/// 仅改写「允许多开」标记（issue #64）：kind / 其它字段与 updated_at 不动，
+/// 与 `set_command` 同款（create_resource / update_resource 经它落盘）。
+pub fn set_allow_multi(conn: &Connection, id: i64, allow_multi: bool) -> Result<Resource> {
+    conn.execute(
+        "UPDATE resources SET allow_multi = ?1 WHERE id = ?2",
+        params![allow_multi as i64, id],
     )?;
     get(conn, id)
 }
@@ -368,6 +380,22 @@ mod tests {
         let cleared = set_command(&conn, r.id, false).unwrap();
         assert!(!cleared.is_command);
         assert!(!get(&conn, r.id).unwrap().is_command);
+    }
+
+    /// issue #64：allow_multi 默认 false；读写往返；get / list_all / search 三处 SELECT 列序一致。
+    #[test]
+    fn create_marks_allow_multi_by_default_false() {
+        let conn = setup();
+        let r = create(&conn, ResourceKind::App, "多开测试", "C:/app.exe", None, None, None, None, None, None, None).unwrap();
+        assert!(!r.allow_multi);
+        let marked = set_allow_multi(&conn, r.id, true).unwrap();
+        assert!(marked.allow_multi);
+        assert!(get(&conn, r.id).unwrap().allow_multi);
+        assert!(list_all(&conn).unwrap().iter().any(|x| x.id == r.id && x.allow_multi));
+        assert!(search(&conn, "多开").unwrap().iter().any(|x| x.id == r.id && x.allow_multi));
+        let cleared = set_allow_multi(&conn, r.id, false).unwrap();
+        assert!(!cleared.allow_multi);
+        assert!(!get(&conn, r.id).unwrap().allow_multi);
     }
 
     #[test]

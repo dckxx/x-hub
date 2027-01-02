@@ -36,8 +36,8 @@
 .EXAMPLE
   ./scripts/publish-release.ps1 -ExePath src-tauri\target\release\x-hub.exe -Version 0.4.0 -SignKey <私钥文件> -Notes "v0.4.0: 新增应用自动升级"
 .EXAMPLE
-  ./scripts/publish-release.ps1 -ExePath src-tauri\target\release\x-hub.exe -Version 0.11.4 -SignKey <私钥文件> `
-    -MacX64Zip .\mac-artifacts\x-hub-0.11.4-mac-x64.app.zip -MacArm64Zip .\mac-artifacts\x-hub-0.11.4-mac-arm64.app.zip
+  ./scripts/publish-release.ps1 -ExePath src-tauri\target\release\x-hub.exe -Version 0.12.0 -SignKey <私钥文件> `
+    -MacX64Zip .\mac-artifacts\x-hub-0.12.0-mac-x64.app.zip -MacArm64Zip .\mac-artifacts\x-hub-0.12.0-mac-arm64.app.zip
 #>
 param(
   [Parameter(Mandatory = $true)][string]$ExePath,

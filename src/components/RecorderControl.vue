@@ -6,8 +6,9 @@ import { FolderOpen, Square, X } from '@lucide/vue'
 import { isTauri, tauriApi, type RecorderResult } from '../api/tauri'
 
 // 录制控制条窗口：悬浮计时 + 停止。
-// 窗口启动期预创建隐藏常驻、跨会话复用（recorder.rs::init），每次开录由
-// recorder-control-start 事件重置状态；运行期只显隐，绝不 destroy。
+// 启动不再预创建（2026-12-27 内存优化）：首次开始录制时后端在后台线程按需建窗
+// （recorder.rs::ensure_control_window），建好后隐藏常驻跨会话复用。每次开录由
+// recorder-control-start 事件重置状态；监听注册完后端等 recorderControlReady 握手再发。
 document.documentElement.dataset.recorderControl = ''
 
 const appWindow = isTauri() ? getCurrentWindow() : null
@@ -230,6 +231,9 @@ onMounted(async () => {
   } catch {
     // 事件监听失败不阻塞手动停止
   }
+  // 所有 listen 注册完成后通知后端：控制条首次按需建窗后，后端等这个握手再 emit
+  // recorder-control-start（页面加载完 ≠ listen 的 IPC 往返完成，不等会丢开始事件）
+  void tauriApi.recorderControlReady().catch(() => {})
 })
 
 onBeforeUnmount(() => {

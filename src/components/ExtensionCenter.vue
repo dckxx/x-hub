@@ -31,10 +31,12 @@ import {
   type MarketExtension,
   type MarketStatus,
   type ExtensionEntry,
+  type ExtensionShortcutInfo,
   type FeedbackUnread,
   type PublishQuota,
 } from '../api/tauri'
 import { accentOf, iconSrc } from '../composables/useResourceIcon'
+import { formatShortcutForDisplay } from '../utils/platform'
 import { loadExtensionModules } from '../composables/useDashboardLayout'
 import { useAdaptivePolling } from '../composables/useAdaptivePolling'
 import { useQuotaReset } from '../composables/useQuotaReset'
@@ -259,6 +261,8 @@ function kindLabel(kind: string): string {
       return '窗口'
     case 'drawer':
       return '抽屉'
+    case 'background':
+      return '后台'
     default:
       return kind || '视图'
   }
@@ -327,11 +331,14 @@ async function load() {
           depends_on: (e as any).depends_on ?? [],
           expose: (e as any).expose ?? [],
           actions: (e as any).actions ?? [],
+          shortcuts: (e as any).shortcuts ?? [],
           category: (e as any).category ?? null,
         }))
       : []
     // 安装/卸载后同步刷新工作台模块库，让新扩展的 module 形态立即出现在自定义布局中
     await loadExtensionModules()
+    // 扩展集变了：重新裁定并同步扩展快捷键（新装的可能带键、卸掉的要释放）
+    void tauriApi.syncExtensionShortcuts().catch(() => {})
     // 发布配额跟着刷新（装/卸/发布都会改变「在架可新增」「待处理」的余量）
     void loadQuota()
     // 扩展列表变化（装/卸/更新）时通知宿主刷新侧栏固定扩展，让已卸载的图标立即消失
@@ -343,8 +350,40 @@ async function load() {
   }
 }
 
+// ---- 扩展快捷键裁定结果（action 按钮的键徽标）：只给 active 的显示，conflict / invalid 的不显示
+//（原因在设置 → 快捷键 的扩展分组里有红字，卡片上不重复）
+const shortcutMap = ref(new Map<string, ExtensionShortcutInfo>())
+async function loadShortcutStates() {
+  if (!isTauri()) return
+  try {
+    const groups = await tauriApi.listExtensionShortcuts()
+    const m = new Map<string, ExtensionShortcutInfo>()
+    for (const g of groups) for (const s of g.shortcuts) m.set(`${g.ext_id}:${s.action_id}`, s)
+    shortcutMap.value = m
+  } catch {
+    /* 老后端没有该命令：徽标不显示即可 */
+  }
+}
+function shortcutBadge(extId: string, actionId: string): string {
+  const s = shortcutMap.value.get(`${extId}:${actionId}`)
+  return s && s.state === 'active' && s.effective_key ? formatShortcutForDisplay(s.effective_key) : ''
+}
+let unlistenShortcuts: (() => void) | null = null
+let shortcutsUnmounted = false
+
 onMounted(() => {
   void load()
+  void loadShortcutStates()
+  // 用户 / 扩展改键、权限开关后 Rust 侧广播：刷新徽标
+  if (isTauri()) {
+    void listen('extension-shortcuts-changed', () => void loadShortcutStates())
+      .then((un) => {
+        // listen 解析前组件已卸载：立刻注销，避免泄漏
+        if (shortcutsUnmounted) un()
+        else unlistenShortcuts = un
+      })
+      .catch(() => {})
+  }
   // 发布配额（账号级）——发布弹窗里已不再展示，改由本页承载
   void loadQuota()
   // 已安装 tab 也需要市场数据来判断「可更新」，故启动即拉取一次市场清单
@@ -361,6 +400,7 @@ async function pollStamp() {
     const s = await tauriApi.extensionsStamp()
     if (stamp !== 0 && s !== stamp) {
       await load()
+      // load() 里已经调过 syncExtensionShortcuts；这里不用重复
     }
     stamp = s
   } catch {
@@ -638,6 +678,9 @@ let resizeObs: ResizeObserver | null = null
 onBeforeUnmount(() => {
   resizeObs?.disconnect()
   resizeObs = null
+  shortcutsUnmounted = true
+  unlistenShortcuts?.()
+  unlistenShortcuts = null
 })
 
 // 滚动容器随标签页/空态挂卸：ref 变化时重新挂观察；窗口尺寸变化即触发量测
@@ -1115,10 +1158,12 @@ function onMore(e: ExtensionEntry) {
               :key="a.id"
               class="ec-action-btn"
               type="button"
-              :title="`${a.title}（打开 ${kindLabel(a.surface)}）`"
-              @click.stop="onAction(e, a.surface)"
+              :disabled="a.surface === 'background'"
+              :title="a.surface === 'background' ? `${a.title}（后台动作，只按快捷键触发、不打开界面）` : `${a.title}（打开 ${kindLabel(a.surface)}）`"
+              @click.stop="a.surface !== 'background' && onAction(e, a.surface)"
             >
               {{ a.title }}
+              <kbd v-if="shortcutBadge(e.id, a.id)" class="ec-action-key">{{ shortcutBadge(e.id, a.id) }}</kbd>
             </button>
           </div>
 
@@ -1857,6 +1902,26 @@ function onMore(e: ExtensionEntry) {
   background: var(--brand-50);
   border-color: var(--brand-500);
   color: var(--brand-500);
+}
+/* 后台动作按钮：没有可打开的东西，只展示键徽标，不可点 */
+.ec-action-btn:disabled {
+  cursor: default;
+}
+.ec-action-btn:disabled:hover {
+  background: transparent;
+  border-color: var(--border-soft);
+  color: var(--text-2);
+}
+.ec-action-key {
+  margin-left: 5px;
+  padding: 0 5px;
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  font-family: inherit;
+  font-size: 0.625rem;
+  font-weight: 500;
+  color: var(--text-3);
+  background: var(--bg-card-soft);
 }
 .ec-right {
   display: flex;

@@ -21,6 +21,9 @@ pub enum ApplyOutcome {
     Updated,
     /// 远端是墓碑：本地行已删/未建，只留墓碑
     Tombstoned,
+    /// 载荷指向速记「AI 记忆」文件夹（或本地同 uid 行就在 AI 记忆里）：不参与云同步，整条忽略
+    /// （不落库、不删本地记忆笔记；2027-01-01 用户要求 AI 记忆不上云）
+    Ignored,
     /// parent_uid 指向的父行本地还没有（引擎排完父再试一次）
     Deferred,
 }
@@ -549,6 +552,22 @@ pub fn apply_note(conn: &Connection, payload: &Value) -> Result<ApplyOutcome, St
     let updated_text = format_local_ts_ms(remote_ms);
     let val = |k: &str| fields.get(k).cloned().unwrap_or(Value::Null);
 
+    // 「AI 记忆」文件夹不参与云同步（2027-01-01）：远端载荷的 folder 指向 AI 记忆子树 → 忽略
+    // （不建文件夹、不落库、不删本地记忆笔记）；本地同 uid 行本身就在 AI 记忆里 → 也忽略，
+    // 防止旧设备推来的普通载荷把本地记忆笔记覆盖或移出、或墓碑把它删掉。
+    if fields.get("folder").and_then(Value::as_str).is_some_and(|p| path_targets_memory(conn, p)) {
+        return Ok(ApplyOutcome::Ignored);
+    }
+    if let Some(id) = conn.query_row("SELECT id FROM notes WHERE sync_uid = ?1", params![uid], |r| r.get::<_, i64>(0)).ok() {
+        let folder: Option<i64> = conn
+            .query_row("SELECT folder_id FROM notes WHERE id = ?1", params![id], |r| Ok(r.get::<_, Option<i64>>(0)?))
+            .ok()
+            .flatten();
+        if note_is_memory(conn, folder) {
+            return Ok(ApplyOutcome::Ignored);
+        }
+    }
+
     if deleted_ms.is_some() {
         conn.execute("DELETE FROM notes WHERE sync_uid = ?1", params![uid]).map_err(|e| e.to_string())?;
         repo::tombstone_add(conn, "note", uid, deleted_ms.unwrap_or(remote_ms)).map_err(|e| e.to_string())?;
@@ -636,6 +655,51 @@ pub fn apply_note(conn: &Connection, payload: &Value) -> Result<ApplyOutcome, St
     Ok(ApplyOutcome::Inserted)
 }
 
+/// 该文件夹是否在速记「AI 记忆」内置文件夹的子树内（含自身）：云同步排除范围。
+/// 沿 parent_id 向上找，遇到 `builtin = 1 AND name = 'AI 记忆'` 即命中；防御成环。
+pub fn note_is_memory(conn: &Connection, folder_id: Option<i64>) -> bool {
+    let mut cur = folder_id;
+    let mut hops = 0usize;
+    while let Some(fid) = cur {
+        hops += 1;
+        if hops > 10_000 {
+            break;
+        }
+        let row: Option<(String, Option<i64>, i64)> = conn
+            .query_row(
+                "SELECT name, parent_id, builtin FROM note_folders WHERE id = ?1",
+                params![fid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        match row {
+            Some((name, parent, builtin)) => {
+                if builtin != 0 && name == crate::repo::note::MEMORY_FOLDER {
+                    return true;
+                }
+                cur = parent;
+            }
+            None => break,
+        }
+    }
+    false
+}
+
+/// 载荷里的 folder 路径是否指向 AI 记忆子树：首段是「AI 记忆」且根级存在同名内置文件夹
+fn path_targets_memory(conn: &Connection, path: &str) -> bool {
+    let first = path.split('/').next().unwrap_or("");
+    if first != crate::repo::note::MEMORY_FOLDER {
+        return false;
+    }
+    conn.query_row(
+        "SELECT builtin FROM note_folders WHERE name = ?1 AND parent_id IS NULL LIMIT 1",
+        params![first],
+        |r| r.get::<_, i64>(0),
+    )
+    .ok()
+    .map(|b| b != 0)
+    .unwrap_or(false)
+}
 
 // ---------------- Bookmark（书签；业务表 resources 的 kind='web' 行） ----------------
 
@@ -2073,5 +2137,46 @@ mod tests {
             .unwrap();
         // 戳 = 信封戳（apply 按 updated_at 写），只断言它没被触发器再抬
         assert_eq!(after, from_phone["fields"]["updated_at"].as_i64().unwrap(), "戳必须是信封戳，不被触发器抬高");
+    }
+
+    /// 回归：「AI 记忆」文件夹不参与云同步（2027-01-01）——远端载荷 folder 指向 AI 记忆子树
+    /// 或本地同 uid 行就在 AI 记忆里时整条忽略：不落库、不建文件夹、不删本地记忆笔记。
+    #[test]
+    fn apply_note_ignores_memory_folder_payloads() {
+        use crate::repo::note::{self, MEMORY_FOLDER};
+        let conn = db::init_in_memory().unwrap();
+        let mem = crate::repo::note_folder::builtin_id_by_name(&conn, MEMORY_FOLDER).unwrap().unwrap();
+
+        // 1) 远端载荷 folder = 「AI 记忆」：本地没有这篇笔记 → 忽略，不新建
+        let mut payload = json!({
+            "v": SCHEMA_REV, "kind": "note", "uid": "01MEMORYREMOTE0000000000001",
+            "fields": {
+                "title": "远端记忆", "content": "x", "updated_at": 1_730_000_000_000i64,
+                "created_at": 1_730_000_000_000i64, "folder": "AI 记忆", "kind": "text", "tags": []
+            },
+            "x": {},
+        });
+        assert_eq!(apply_note(&conn, &payload).unwrap(), ApplyOutcome::Ignored);
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "远端 AI 记忆笔记不得落库");
+        // 子文件夹路径同样忽略
+        payload["fields"]["folder"] = json!("AI 记忆/子目录");
+        assert_eq!(apply_note(&conn, &payload).unwrap(), ApplyOutcome::Ignored);
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+
+        // 2) 本地记忆笔记（同 uid）：远端普通载荷不能覆盖它，远端墓碑也不能删它
+        let local = note::create_in(&conn, "本地记忆", "本地内容", Some(mem), "").unwrap();
+        conn.execute("UPDATE notes SET sync_uid = '01MEMORYLOCAL00000000000001' WHERE id = ?1", params![local.id]).unwrap();
+        let mut normal = payload.clone();
+        normal["uid"] = json!("01MEMORYLOCAL00000000000001");
+        normal["fields"]["folder"] = json!(null);
+        normal["fields"]["title"] = json!("远端改名");
+        assert_eq!(apply_note(&conn, &normal).unwrap(), ApplyOutcome::Ignored);
+        assert_eq!(note::get(&conn, local.id).unwrap().title, "本地记忆");
+        let mut tomb = normal.clone();
+        tomb["fields"]["deleted_at"] = json!(1_730_000_999_999i64);
+        assert_eq!(apply_note(&conn, &tomb).unwrap(), ApplyOutcome::Ignored);
+        assert!(note::get(&conn, local.id).is_ok(), "远端墓碑不得删本地记忆笔记");
     }
 }

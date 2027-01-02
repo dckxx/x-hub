@@ -26,6 +26,24 @@ pub mod repo;
 ///   （不在白名单 → 整条按 `invalid_entity` 拒收）
 pub const ENTITIES: &[&str] = &["todo", "note", "prompt", "bookmark"];
 
+/// 笔记参与云同步的 SQL 谓词（2027-01-01）：只同步文本笔记，并排除速记「AI 记忆」内置文件夹
+/// （含其子文件夹）里的笔记——用户要求 AI 记忆不参与云同步。
+///
+/// 判定走 `note_folders` 递归子树（`builtin = 1 AND name = 'AI 记忆'` 为根）；谓词里的表名 `notes`
+/// 与 `mark_all_dirty_if_first_push` / `repush_if_schema_stale` 的 `SELECT id FROM notes WHERE ...`
+/// 以及 `assets.rs` 的 `SELECT content FROM notes WHERE ...` 一致。
+/// ⚠️ `db.rs::migrate_sync` 的 note 触发器（ins / upd / leave / tag）里有一份等价的内联条件，
+/// 改这里必须同步改那边（触发器 SQL 不能引用 Rust 常量）。
+pub const NOTE_SYNC_FILTER: &str = concat!(
+    "kind = 'text' AND NOT EXISTS (",
+    "WITH RECURSIVE mem(id) AS (",
+    "SELECT id FROM note_folders WHERE builtin = 1 AND name = 'AI 记忆' ",
+    "UNION ALL ",
+    "SELECT f.id FROM note_folders f JOIN mem ON f.parent_id = mem.id ",
+    ") SELECT 1 FROM mem WHERE mem.id = notes.folder_id",
+    ")"
+);
+
 /// 实体 → 业务表名。未知实体返回 `None`：**调用方必须显式跳过并记日志**，
 /// 绝不能回落成 notes（那就是历史 bug 的复现路径）。
 pub fn table_of(entity: &str) -> Option<&'static str> {
@@ -53,8 +71,9 @@ pub fn row_filter_of(entity: &str) -> Option<&'static str> {
         // 书签 = 速达里的网页；app/file 是本机程序与文件，跨端无意义
         "bookmark" => Some("kind = 'web'"),
         // 表格笔记正文是一个 xhub-sheet 协议 URL，实体文件在本机 notes/files/ 下，
-        // 对端既没有那个文件也没有协议处理器（协议 §12/§8.5 明确把表格笔记排除）
-        "note" => Some("kind = 'text'"),
+        // 对端既没有那个文件也没有协议处理器（协议 §12/§8.5 明确把表格笔记排除）；
+        // 「AI 记忆」文件夹（含子文件夹）里的笔记是 AI 内部记忆，同样不参与同步（NOTE_SYNC_FILTER）
+        "note" => Some(NOTE_SYNC_FILTER),
         _ => None,
     }
 }
@@ -298,5 +317,100 @@ mod tests {
         conn.execute("UPDATE notes SET title = '表格改名' WHERE kind = 'sheet'", []).unwrap();
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "表格笔记的更新不得产生新的脏标记");
+    }
+
+    /// 回归：「AI 记忆」文件夹（含子文件夹）里的笔记不参与云同步（2027-01-01 用户要求）。
+    /// 新建 / 更新 / 打标签都不进 outbox；首推不标脏；普通笔记照常进。
+    #[test]
+    fn memory_notes_never_enter_outbox() {
+        use crate::repo::note::{self, MEMORY_FOLDER};
+        let conn = crate::db::init_in_memory().unwrap();
+        let mem = crate::repo::note_folder::builtin_id_by_name(&conn, MEMORY_FOLDER)
+            .unwrap()
+            .expect("内置「AI 记忆」文件夹应存在");
+        let outbox_notes = |conn: &rusqlite::Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM sync_outbox WHERE entity = 'note'", [], |r| r.get(0)).unwrap()
+        };
+
+        // 记忆文件夹里的新笔记：不进 outbox
+        let n = note::create_in(&conn, "记忆", "内容", Some(mem), "").unwrap();
+        assert_eq!(outbox_notes(&conn), 0, "AI 记忆里的新笔记不该进 outbox");
+        // 更新（标题 / 正文 / folder_id）也不进
+        note::update(&conn, n.id, "记忆改名", "改过").unwrap();
+        assert_eq!(outbox_notes(&conn), 0, "AI 记忆笔记的更新不该进 outbox");
+        // 子文件夹同样排除（递归子树）
+        let sub = crate::repo::note_folder::create(&conn, "子目录", Some(mem)).unwrap();
+        let n2 = note::create_in(&conn, "记忆2", "x", Some(sub.id), "").unwrap();
+        assert_eq!(outbox_notes(&conn), 0, "AI 记忆子文件夹里的笔记同样不该进 outbox");
+        // 标签变化也不进
+        let tag = crate::repo::tag::create(&conn, "标签").unwrap();
+        crate::repo::tag::set_note_tags(&conn, n2.id, &[tag.id]).unwrap();
+        assert_eq!(outbox_notes(&conn), 0, "AI 记忆笔记打标签不该进 outbox");
+        // 普通笔记照常进
+        let normal = note::create(&conn, "普通").unwrap();
+        assert_eq!(outbox_notes(&conn), 1, "普通文本笔记必须照常进 outbox");
+        let _ = normal;
+    }
+
+    /// 移入 / 移出「AI 记忆」：移入发 delete + 墓碑（清云端副本，本地保留）；移出重新标脏 upsert。
+    #[test]
+    fn moving_into_and_out_of_memory_folder_retires_and_revives() {
+        use crate::repo::note::{self, MEMORY_FOLDER};
+        let conn = crate::db::init_in_memory().unwrap();
+        let mem = crate::repo::note_folder::builtin_id_by_name(&conn, MEMORY_FOLDER).unwrap().unwrap();
+        let n = note::create(&conn, "普通笔记").unwrap();
+        super::repo::ensure_uids(&conn).unwrap();
+        let uid = super::repo::uid_of(&conn, "note", n.id).unwrap().unwrap();
+        // 模拟它曾同步成功（有行级 rev 记录）
+        conn.execute(
+            "INSERT INTO sync_schema_rev(entity, uid, rev) VALUES ('note', ?1, 1)",
+            rusqlite::params![uid],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM sync_outbox", []).unwrap();
+
+        // 移入 AI 记忆 → outbox 变成 delete + 墓碑，rev 清掉；本地笔记还在
+        note::set_folder(&conn, n.id, Some(mem)).unwrap();
+        let (op, out_uid): (String, Option<String>) = conn
+            .query_row(
+                "SELECT op, uid FROM sync_outbox WHERE entity = 'note' AND rowid_ref = ?1",
+                rusqlite::params![n.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(op, "delete", "移入 AI 记忆应发 delete 清云端");
+        assert_eq!(out_uid.as_deref(), Some(uid.as_str()));
+        assert!(super::repo::tombstone_get(&conn, "note", &uid).unwrap().is_some(), "应留墓碑");
+        assert!(note::get(&conn, n.id).is_ok(), "本地笔记保留");
+        let rev: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_schema_rev WHERE entity='note' AND uid=?1", rusqlite::params![uid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rev, 0);
+
+        // 移出 AI 记忆 → 重新标脏 upsert（build 时清墓碑并提戳，见 engine 测试）
+        note::set_folder(&conn, n.id, None).unwrap();
+        let op: String = conn
+            .query_row(
+                "SELECT op FROM sync_outbox WHERE entity = 'note' AND rowid_ref = ?1",
+                rusqlite::params![n.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(op, "upsert", "移出 AI 记忆应重新标脏");
+    }
+
+    /// 首推 / schema 兜底重推都不标脏记忆笔记。
+    #[test]
+    fn first_push_skips_memory_notes() {
+        use crate::repo::note::{self, MEMORY_FOLDER};
+        let conn = crate::db::init_in_memory().unwrap();
+        let mem = crate::repo::note_folder::builtin_id_by_name(&conn, MEMORY_FOLDER).unwrap().unwrap();
+        note::create_in(&conn, "记忆", "x", Some(mem), "").unwrap();
+        note::create(&conn, "普通").unwrap();
+        conn.execute("DELETE FROM sync_outbox", []).unwrap();
+        let marked = super::engine::mark_all_dirty_if_first_push(&conn).unwrap();
+        assert_eq!(marked, 1, "首推只该标普通文本笔记");
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM sync_outbox WHERE entity = 'note'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
     }
 }

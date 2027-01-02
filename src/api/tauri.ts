@@ -22,6 +22,8 @@ export interface Resource {
   remark_label: string | null
   /** 命令模式（仅 app，issue #57）：target/args 交给系统 Shell 执行，不是程序文件路径 */
   is_command: boolean
+  /** 允许多开（仅 app，issue #64）：点击时跳过「已运行则调度前台」，直接再起一个实例 */
+  allow_multi: boolean
 }
 
 /** 工作台「自定义速达」槽位内容配置（槽位 id 固定 suda1..suda4，同便签 1/2 池子模式） */
@@ -43,6 +45,22 @@ export interface DashboardLayoutPreset {
   layout: string
 }
 
+/** 启动密码状态（后端只返回布尔状态，密码/恢复码哈希不出 Rust） */
+export interface AppLockStatus {
+  hasPassword: boolean
+  /** 打开 x-hub 时是否需要先输入密码 */
+  onStartup: boolean
+  /** 从托盘/最小化恢复主窗口时是否需要重新输入密码 */
+  onRestore: boolean
+  /** 后端是否锁存着尚未解锁的恢复锁屏请求（前端据此补锁） */
+  pendingRestoreLock: boolean
+}
+
+/** 设置/修改/重置密码后的结果：恢复码只在这一次返回（后端只存哈希） */
+export interface AppLockSetupResult {
+  recoveryCode: string
+}
+
 /** 本机已安装浏览器（list_installed_browsers，注册表 StartMenuInternet 枚举） */
 export interface InstalledBrowser {
   /** 显示名（如 Google Chrome / Microsoft Edge） */
@@ -61,7 +79,8 @@ export interface ResourceSubcategory {
 }
 
 /** 速达分区：「全部」tab 的自定义成组陈列（跨大类、无层级）；一个都没有时「全部」保持平铺。
- *  cols/rows = 分区框尺寸（卡片格数，新建默认 3×2，下限语义：内容超出按行自动膨胀）；
+ *  cols/rows = 分区框固定可见尺寸（卡片格数，新建默认取 config.suda_zone_*，初始 3×2；
+ *  issue #62 起是固定窗口：超出 cols×rows 的成员在分区内滚轮滚动，不再把卡片撑高）；
  *  scale = 分区级图标缩放覆盖（issue #37），null = 跟随全局 config.suda_icon_scale */
 export interface ResourceZone {
   id: number
@@ -407,6 +426,11 @@ export interface AppConfig {
   agent_ext_tools_enabled: boolean
   /** 每扩展授权（缺项 = 允许）：扩展设置弹窗「允许 AI 助手调用」写入 */
   agent_ext_tool_grants?: Record<string, boolean>
+  /** 长会话自动压缩（2026-12-30）：发消息前估算上下文字符数，超过阈值就把「最近 N 轮之外」的完整 turn
+ *  交给当前模型摘要化（Claude Code / Codex 同款）；上下文窗口小的模型请调低，0 = 关闭 */
+  agent_compact_threshold_chars: number
+  /** 压缩时原样保留的最近完整 turn 数（下限 1）：本轮 user 消息所在的 turn 永远不进摘要 */
+  agent_compact_keep_turns: number
   webview_mem_low_on_hide: boolean // 隐藏窗口降低内存占用（默认开）：隐藏时 WebView2 内存级别设 Low，显示前恢复 Normal
   weather_city: string // 天气城市展示名（空串 = 未配置）
   weather_lat: number // 天气纬度缓存
@@ -485,8 +509,11 @@ export interface AppConfig {
   sys_monitor_metrics: string[]
   /** 速达内嵌面板是否显示工具栏（默认不显示，隐藏时整个面板区域只渲染网页） */
   suda_panel_toolbar: boolean
-  /** 速达卡片/图标全局缩放档位（issue #37）：0.8 小 / 1.0 标准 / 1.2 大 / 1.4 特大；分区级可覆盖 */
+  /** 速达卡片/图标全局缩放档位（issue #37）：0.6 特小 / 0.8 小 / 1.0 标准 / 1.2 大 / 1.4 特大；分区级可覆盖 */
   suda_icon_scale: number
+  /** 速达分区统一尺寸（卡片格数，issue #62）：顶部「分区尺寸」选择器写入并批量应用，新建分区沿用 */
+  suda_zone_cols: number
+  suda_zone_rows: number
   /** 工作台「最近使用」卡片手动排序的资源 id 序（空 = 未拖过，按启动时间自动排）；
    *  口径见 utils/recentOrder.ts，真卡与缩印预览共用 */
   recent_manual_order: number[]
@@ -643,7 +670,9 @@ export interface ExtensionEntry {
   /** 暴露给其它扩展调用的方法名（manifest.expose） */
   expose: string[]
   /** 快捷动作（manifest.actions，能力注入） */
-  actions: { id: string; title: string; surface: string }[]
+  actions: { id: string; title: string; surface: string; shortcut?: string | null }[]
+  /** 带 shortcut 槽位的动作（声明层：state 未裁定、effective_key = 默认键；裁定结果见 listExtensionShortcuts） */
+  shortcuts: ExtensionShortcutInfo[]
   /** 工作台模块形态声明（manifest.moduleVariants；module 形态多形态注册，空 = 单个默认形态） */
   module_variants: ExtensionModuleVariant[]
   /** 工作台模块选项（manifest.moduleOptions；module 卡片表头默认显隐） */
@@ -654,6 +683,41 @@ export interface ExtensionEntry {
   installed_at: string | null
   /** 声明给 AI 助手的工具（manifest.agent.tools 校验后的合格子集，空 = 未声明） */
   agent_tools: ExtensionAgentTool[]
+}
+
+/** 某个带 shortcut 槽位的扩展动作的快捷键信息（后端 extension.rs::ExtensionShortcutInfo，snake_case） */
+export interface ExtensionShortcutInfo {
+  action_id: string
+  title: string
+  surface: string
+  /** manifest 原文（"" = 空槽位） */
+  shortcut: string
+  /** 当前生效的键（没改过 = shortcut；unbound 时为空） */
+  effective_key: string
+  /** 被用户 / 扩展改过（设置页据此显示「恢复默认」） */
+  customized: boolean
+  /** active | unbound | conflict | invalid | disabled */
+  state: string
+  /** conflict / invalid / disabled 的原因（设置页红字直接展示） */
+  reason: string | null
+}
+
+/** 设置页「扩展快捷键」按扩展分组（后端 ext_shortcut.rs::ShortcutGroup） */
+export interface ExtensionShortcutGroup {
+  ext_id: string
+  ext_name: string
+  shortcuts: ExtensionShortcutInfo[]
+}
+
+/** ext-shortcut 事件 payload（Rust FiredPayload，camelCase） */
+export interface ExtShortcutFired {
+  extId: string
+  extName: string
+  actionId: string
+  surface: string
+  title: string
+  /** 该扩展独立窗是否存在：background 动作据此分工——独立窗在归独立窗投递，否则归主窗 */
+  windowOpen: boolean
 }
 
 /** 扩展声明给 AI 助手的工具（后端 extension.rs::AgentToolDecl） */
@@ -1475,9 +1539,24 @@ export interface KbSearchOutcome {
   vectorCandidates: number
 }
 
+/** AI 助手工作区（ADR 0018）：一个用户指定的目录 + 归属它的会话；默认工作区常驻不可删 */
+export interface Workspace {
+  id: number
+  name: string
+  /** canonicalize 后的绝对路径 */
+  path: string
+  is_default: boolean
+  /** 目录当前是否存在（后端现查；false 时会话发消息会报错并给「重新定位 / 重建目录」出口） */
+  dir_exists: boolean
+  created_at: string
+  updated_at: string
+}
+
 export interface ChatSession {
   id: number
   title: string
+  /** 所属工作区：创建时固定、不可移动（ADR 0018） */
+  workspace_id: number
   model_name: string
   created_at: string
   updated_at: string
@@ -1490,6 +1569,12 @@ export interface ChatSession {
   elapsed_ms: number
   /** 知识库问答范围 JSON（null=普通对话；有值=开 + 范围） */
   kb_scope?: string | null
+  /** 长会话压缩：更早 turn 的结构化摘要（空 = 未压缩过）；对话流顶部渲染为可展开的分隔卡片。
+   *  2027-01-01 起实际是速记「AI 记忆」里会话记忆笔记的**当前内容**（用户可编辑；后端 get_session 读出时覆盖），
+   *  笔记被删时退回列里的摘要副本——前端零改动，卡片里看到的就是笔记 */
+  compacted_summary: string
+  /** 已被摘要覆盖到的消息边界：id ≤ 它的消息不再进模型上下文（0 = 无；库里完整保留、界面照常显示） */
+  compacted_before_msg_id: number
 }
 
 export interface ChatMessage {
@@ -1504,7 +1589,39 @@ export interface ChatMessage {
   tool_call_id?: string | null
   tool_name?: string | null
   tool_status?: 'ok' | 'error' | 'denied' | 'cancelled' | null
+  /** 隐藏消息（ADR 0018 缓存优化）：进模型上下文但界面不显示（每回合的时间 reminder）；后端列表接口已过滤，正常拿不到 */
+  hidden?: boolean
+  /** 附件 JSON 数组文本 `[ChatAttachment]`（ADR 0018）：图片走 image_url 内联，文本拼进正文 */
+  attachments?: string
+  /** 结构化附加数据 JSON（目前只有 tool 消息用）：写删工具的 FileChange，重开会话按 turn 还原产物卡片 */
+  meta?: string | null
+  /** 推理模型的思维链（assistant 消息）：界面渲染为「思考过程」折叠块；不进模型上下文 */
+  reasoning?: string | null
   created_at: string
+}
+
+/** 工作区文件改动（回合产物）：写删工具成功时由后端产出；回合内按文件聚合，随 TurnDone 推送并落 tool 消息 meta */
+export interface FileChange {
+  /** 相对工作区根的路径（/ 分隔） */
+  path: string
+  /** 绝对路径（界面打开用；聚合判同文件） */
+  abs: string
+  kind: 'created' | 'modified' | 'deleted' | 'moved'
+  added: number
+  removed: number
+  /** moved 的原路径（相对根） */
+  from?: string
+  /** moved 的原绝对路径：聚合判重的第二把钥匙（先按 abs 找，找不到再按它找） */
+  fromAbs?: string
+}
+
+/** 对话附件（ADR 0018）：已复制到数据根 chat-attachments/<session>/，path 是落盘绝对路径 */
+export interface ChatAttachment {
+  name: string
+  /** image（png / jpg / jpeg / webp / gif）或 text */
+  kind: 'image' | 'text' | string
+  size: number
+  path: string
 }
 
 export interface ChatModelConfig {
@@ -1516,6 +1633,8 @@ export interface ChatModelConfig {
   is_default: boolean
   has_api_key: boolean
   provider_name?: string
+  /** 支持图片输入（ADR 0018）：识图模型手动勾选；未开启时发图片附件会被拦下提示 */
+  supports_vision?: boolean
 }
 
 /** 平台免费额度在界面上的单一入口名（与后端 `chat.rs::PLATFORM_ENTRY_NAME` 是同一个值，改动需两端同步） */
@@ -1546,11 +1665,18 @@ export interface ChatUsage {
 
 export type ChatStreamEvent =
   | { type: 'chunk'; content: string }
+  /** 推理模型的思维链增量：与正文分通道，界面实时渲染为「思考过程」 */
+  | { type: 'reasoning'; content: string }
   | { type: 'done'; message: ChatMessage; session: ChatSession }
-  | { type: 'error'; message: string; partial: string }
+  /** 出错 / 中断；fileChanges = 中断前工具已改动的文件（agent 路径才带，普通对话无） */
+  | { type: 'error'; message: string; partial: string; fileChanges?: FileChange[] }
   // ---- Agent 循环事件（#t44；工具卡片/时间线/审批卡片的渲染在 #t46）----
   /** 回合已开始（turn_id 后端生成，开工即推）：停止键据此立刻可用 */
   | { type: 'turnStart'; turnId: string }
+  /** 长会话自动压缩已执行（2026-12-30）：更早 turns 已摘要化，时间线顶部渲染分隔卡片（可展开看摘要） */
+  | { type: 'compacted'; turnId: string; summary: string; turns: number }
+  /** 任务清单变更（ADR 0018）：内存态清单全量快照，时间线顶部渲染进度块 */
+  | { type: 'tasks'; tasks: ChatTask[] }
   /** 模型发起的工具调用已获准执行 */
   | {
       type: 'toolCall'
@@ -1581,7 +1707,20 @@ export type ChatStreamEvent =
       session: ChatSession
       usage: ChatUsage
       toolCount: number
+      /** 回合耗时（毫秒）：状态行「用时 N 分 N 秒」 */
+      elapsedMs: number
+      /** 本回合改动过的工作区文件（已按文件聚合）：产物卡片；后端空时不输出该键 */
+      fileChanges?: FileChange[]
     }
+
+/** 任务清单项（ADR 0018）：模型用 task_create / task_update 维护，回合内有效、不落库 */
+export interface ChatTask {
+  id: number
+  title: string
+  status: 'pending' | 'in_progress' | 'done'
+  /** 后端 TaskItem 以 camelCase 序列化（parentId） */
+  parentId: number | null
+}
 
 /** 挂起中的审批快照（listAgentApprovals 返回；字段与 approvalRequest 事件一致） */
 export interface AgentApprovalAsk {
@@ -1671,6 +1810,8 @@ export const tauriApi = {
     remarkLabel?: string | null
     /** 仅 kind=app：命令模式（target/args 走系统 Shell，issue #57） */
     isCommand?: boolean
+    /** 仅 kind=app：允许多开（跳过「已运行则调度前台」，issue #64） */
+    allowMulti?: boolean
   }) => invoke<Resource>('create_resource', {
     kind: payload.kind,
     name: payload.name,
@@ -1683,6 +1824,7 @@ export const tauriApi = {
     remark: payload.remark ?? null,
     remarkLabel: payload.remarkLabel ?? null,
     isCommand: payload.isCommand ?? null,
+    allowMulti: payload.allowMulti ?? null,
   }),
   updateResource: (payload: {
     id: number
@@ -1698,6 +1840,8 @@ export const tauriApi = {
     remarkLabel?: string | null
     /** 仅 kind=app：命令模式；不传 = 保持原值（避免扩展/内部写入误清标记） */
     isCommand?: boolean
+    /** 仅 kind=app：允许多开；不传 = 保持原值 */
+    allowMulti?: boolean
   }) => invoke<Resource>('update_resource', {
     id: payload.id,
     kind: payload.kind,
@@ -1711,6 +1855,7 @@ export const tauriApi = {
     remark: payload.remark ?? null,
     remarkLabel: payload.remarkLabel ?? null,
     isCommand: payload.isCommand ?? null,
+    allowMulti: payload.allowMulti ?? null,
   }),
   deleteResource: (id: number) => invoke<void>('delete_resource', { id }),
   getResourceRemark: (resourceId: number) =>
@@ -1738,9 +1883,12 @@ export const tauriApi = {
   renameZone: (id: number, name: string) => invoke<void>('rename_zone', { id, name }),
   deleteZone: (id: number) => invoke<void>('delete_zone', { id }),
   reorderZones: (ids: number[]) => invoke<void>('reorder_zones', { ids }),
-  /** 调整分区框尺寸（卡片格数 1..=12；拖拽缩放已按格吸附，这里落最终值） */
+  /** 调整单个分区框尺寸（卡片格数 1..=12；拖拽缩放已按格吸附，这里落最终值） */
   resizeZone: (id: number, cols: number, rows: number) =>
     invoke<void>('resize_zone', { id, cols, rows }),
+  /** 统一设置全部分区尺寸（顶部「分区尺寸」选择器，issue #62）：一条 UPDATE 全部改 */
+  resizeAllZones: (cols: number, rows: number) =>
+    invoke<void>('resize_all_zones', { cols, rows }),
   /** 设置分区级图标缩放覆盖（issue #37）；scale=null 清除覆盖、跟随全局 suda_icon_scale */
   setZoneScale: (id: number, scale: number | null) =>
     invoke<void>('set_zone_scale', { id, scale }),
@@ -2010,6 +2158,9 @@ export const tauriApi = {
    *  重提模糊/鬼影缓存；返回 检查数 / 重提数 / 失败数（失败保留旧图） */
   sweepStaleIcons: () =>
     invoke<{ scanned: number; reextracted: number; failed: number }>('sweep_stale_icons'),
+  /** 速达文件卡片的预览缩略图（issue #63）：返回本地缓存 PNG 绝对路径；
+   *  没有缩略图 / 处理失败为 null（前端回退扩展名或类型图标，不弹错） */
+  fileThumbnail: (path: string) => invoke<string | null>('file_thumbnail', { path }),
   importWallpaper: (source: string) =>
     invoke<string>('import_wallpaper', { source }),
   /** 清理壁纸目录中当前配置（亮/暗）均未引用的文件；前端先改配置再调用 */
@@ -2036,10 +2187,19 @@ export const tauriApi = {
   setNoteTags: (noteId: number, tagIds: number[]) =>
     invoke<void>('set_note_tags', { noteId, tagIds }),
   listNoteTags: () => invoke<NoteTagRow[]>('list_note_tags'),
-  /** 待办视图一键导出：Rust 侧弹保存对话框（绕过插件 ACL，dev/prod 行为一致），None = 用户取消 */
-  pickSavePath: (defaultName: string) => invoke<string | null>('pick_save_path', { defaultName }),
-  /** 待办视图一键导出：内容前端按当前筛选组装好，这里只写盘到保存对话框选定的路径 */
+  /** 待办视图一键导出：Rust 侧弹保存对话框（绕过插件 ACL，dev/prod 行为一致），null = 用户取消。
+   *  `filter` 决定对话框的类型过滤（按导出格式给），缺省 Markdown */
+  pickSavePath: (defaultName: string, filter?: { name: string; ext: string }) =>
+    invoke<string | null>('pick_save_path', {
+      defaultName,
+      filterName: filter?.name,
+      filterExt: filter?.ext,
+    }),
+  /** 待办视图一键导出（Markdown）：内容前端按导出弹窗选项组装好，这里只写盘到保存对话框选定的路径 */
   exportTodos: (path: string, content: string) => invoke<void>('export_todos', { path, content }),
+  /** 待办视图一键导出（Excel）：xlsx 字节 base64 过桥，Rust 侧解码写盘 */
+  exportTodosFile: (path: string, dataB64: string) =>
+    invoke<void>('export_todos_file', { path, dataB64 }),
   backupData: (targetDir: string) => invoke<string>('backup_data', { targetDir }),
   restoreData: (source: string) => invoke<void>('restore_data', { source }),
   getDataPath: () => invoke<DataPathInfo>('get_data_path'),
@@ -2064,7 +2224,7 @@ export const tauriApi = {
     kind: 'main' | 'clipboard' | 'search' | 'chat' | 'notes' | 'shot' | 'recorder',
     enabled: boolean,
   ) => invoke<void>('set_shortcut_enabled', { kind, enabled }),
-  // ---- 截图 / GIF 录屏（recorder.rs；选区层与控制条两窗由后端预创建复用） ----
+  // ---- 截图 / GIF 录屏（recorder.rs；选区层启动预创建，控制条首次录制按需建窗） ----
   /** 唤起全屏选区层（mode：shot 框选松手即出图 / record 框选后设帧率时长再录） */
   recorderOpenOverlay: (mode: 'shot' | 'record') => invoke<void>('recorder_open_overlay', { mode }),
   /** 收起选区层（Esc 取消；只隐藏，窗口复用） */
@@ -2086,6 +2246,8 @@ export const tauriApi = {
   /** 开始 GIF 录制（fps 省略时用设置默认值 recorder_fps；maxSeconds 1-300） */
   recorderStart: (region: RecRegion, fps: number | null, maxSeconds: number) =>
     invoke<void>('recorder_start', { region, fps, maxSeconds }),
+  /** 控制条前端监听已注册完成（按需建窗后等这个握手再发 recorder-control-start） */
+  recorderControlReady: () => invoke<void>('recorder_control_ready'),
   /** 停止录制并编码 GIF（控制条留在已保存态） */
   recorderStop: () => invoke<RecorderResult>('recorder_stop'),
   /** 取消录制：丢弃数据并清临时文件 */
@@ -2149,10 +2311,24 @@ export const tauriApi = {
   listCountdowns: () => invoke<Countdown[]>('list_countdowns'),
   // ---- AI 对话 ----
   listChatSessions: () => invoke<ChatSession[]>('list_chat_sessions'),
-  createChatSession: (payload?: { title?: string; modelName?: string }) =>
+  // ---- AI 助手工作区（ADR 0018）----
+  listWorkspaces: () => invoke<Workspace[]>('list_workspaces'),
+  createWorkspace: (p: { path: string; name?: string }) =>
+    invoke<Workspace>('create_workspace', { path: p.path, name: p.name ?? null }),
+  renameWorkspace: (id: number, name: string) => invoke<Workspace>('rename_workspace', { id, name }),
+  /** 只删记录：目录与文件不动，其会话归入默认工作区 */
+  deleteWorkspace: (id: number) => invoke<void>('delete_workspace', { id }),
+  relocateWorkspace: (id: number, path: string) => invoke<Workspace>('relocate_workspace', { id, path }),
+  openWorkspaceDir: (id: number) => invoke<void>('open_workspace_dir', { id }),
+  /** 打开工作区内的某个文件（AI 助手产物卡片点击；后端限定路径必须在该工作区根内） */
+  openWorkspaceFile: (workspaceId: number, path: string) => invoke<void>('open_workspace_file', { workspaceId, path }),
+  /** 默认工作区目录被删后的「重建目录」出口 */
+  rebuildDefaultWorkspaceDir: () => invoke<Workspace>('rebuild_default_workspace_dir'),
+  createChatSession: (payload?: { title?: string; modelName?: string; workspaceId?: number }) =>
     invoke<ChatSession>('create_chat_session', {
       title: payload?.title ?? null,
       modelName: payload?.modelName ?? null,
+      workspaceId: payload?.workspaceId ?? null,
     }),
   deleteChatSession: (id: number) => invoke<void>('delete_chat_session', { id }),
   renameChatSession: (id: number, title: string) =>
@@ -2181,6 +2357,7 @@ export const tauriApi = {
     permissionMode: 'readonly' | 'ask' | 'full' | null,
     kb: KbAskArgs | null,
     onEvent: (e: ChatStreamEvent) => void,
+    attachments?: ChatAttachment[],
   ) => {
     const channel = new Channel<ChatStreamEvent>()
     channel.onmessage = onEvent
@@ -2189,9 +2366,15 @@ export const tauriApi = {
       content,
       permissionMode,
       kb,
+      attachments: attachments && attachments.length ? attachments : null,
       onEvent: channel,
     })
   },
+  // ---- 对话附件（ADR 0018）----
+  uploadChatAttachment: (sessionId: number, path: string) =>
+    invoke<ChatAttachment>('upload_chat_attachment', { sessionId, path }),
+  uploadChatAttachmentBytes: (sessionId: number, name: string, data: string) =>
+    invoke<ChatAttachment>('upload_chat_attachment_bytes', { sessionId, name, data }),
   /** 回答工具审批（Ask 档内联卡片）：answer = once | always | deny（其他值一律按 deny）。
    *  turnId 用于并发回合同 callId 撞车时精确路由 */
   respondAgentApproval: (turnId: string, callId: string, answer: 'once' | 'always' | 'deny') =>
@@ -2403,6 +2586,23 @@ export const tauriApi = {
   /** 设置扩展某权限开关 */
   setExtensionPermission: (id: string, permission: string, granted: boolean) =>
     invoke<void>('set_extension_permission', { id, permission, granted }),
+  // ---- 扩展快捷键（ext_shortcut.rs；方案 docs/extension-shortcut-plan.md） ----
+  /** 全部扩展的快捷键裁定结果（设置页「扩展快捷键」分组；含未生效的，state/reason 给原因） */
+  listExtensionShortcuts: () => invoke<ExtensionShortcutGroup[]>('list_extension_shortcuts'),
+  /** 改某扩展某动作的键（null = 恢复 manifest 默认）；冲突 / 非法时 reject 且不保存 */
+  setExtensionShortcutKey: (id: string, actionId: string, key: string | null) =>
+    invoke<ExtensionShortcutInfo>('set_extension_shortcut_key', { id, actionId, key }),
+  /** 单个动作开关：关 = 不注册但保留键值 */
+  setExtensionShortcutEnabled: (id: string, actionId: string, enabled: boolean) =>
+    invoke<ExtensionShortcutInfo>('set_extension_shortcut_enabled', { id, actionId, enabled }),
+  /** 重新裁定并同步扩展热键（扩展集可能变了：装 / 卸 / 更新 / dev 目录增删） */
+  syncExtensionShortcuts: () => invoke<number>('sync_extension_shortcuts'),
+  /** background 动作命中但扩展没有活着的页面：右下角通知（主窗可能隐藏，toast 看不见） */
+  extensionShortcutNotRunning: (extName: string, actionTitle: string) =>
+    invoke<void>('extension_shortcut_not_running', { extName, actionTitle }),
+  /** 扩展独立窗挂载后取走首次建窗前暂存的快捷键动作（避免首按丢事件） */
+  takePendingExtShortcut: (extId: string) =>
+    invoke<ExtShortcutFired[]>('take_pending_ext_shortcut', { extId }),
   // ---- 扩展市场 ----
   getMarketRegistry: () => invoke<MarketStatus>('get_market_registry'),
   /** 拉取远端市场清单（fetch 原始字节 + Ed25519 验签 + 原子落缓存），失败回退本地缓存 */
@@ -2581,6 +2781,52 @@ export const tauriApi = {
   syncRevokeDevice: (deviceId: string) => invoke<unknown>('sync_revoke_device', { deviceId }),
   /** 关闭本机同步：吊销自己的设备行 + 清本地钥匙（云端密文保留） */
   syncDisable: () => invoke<{ ok: boolean }>('sync_disable'),
+  // ---- 启动密码 / 主窗锁屏 ----
+  /** 锁屏状态（是否设了密码 + 两个触发开关） */
+  appLockStatus: () => invoke<AppLockStatus>('app_lock_status'),
+  /** 首次设置启动密码；返回只显示一次的恢复码。recoveryCode 为空时随机生成，填了则手动设置 */
+  appLockSetPassword: (
+    newPassword: string,
+    onStartup: boolean,
+    onRestore: boolean,
+    recoveryCode?: string | null,
+  ) =>
+    invoke<AppLockSetupResult>('app_lock_set_password', {
+      newPassword,
+      onStartup,
+      onRestore,
+      recoveryCode: recoveryCode || null,
+    }),
+  /** 修改密码（验证当前密码）；恢复码重新生成（可用 recoveryCode 手动指定） */
+  appLockChangePassword: (
+    currentPassword: string,
+    newPassword: string,
+    recoveryCode?: string | null,
+  ) =>
+    invoke<AppLockSetupResult>('app_lock_change_password', {
+      currentPassword,
+      newPassword,
+      recoveryCode: recoveryCode || null,
+    }),
+  /** 校验解锁密码：true = 正确，false = 密码不对，异常 = 未设置/数据损坏 */
+  appLockVerify: (password: string) => invoke<boolean>('app_lock_verify', { password }),
+  /** 忘记密码：用恢复码重置密码；成功后生成新的恢复码 */
+  appLockResetWithRecovery: (recoveryCode: string, newPassword: string) =>
+    invoke<AppLockSetupResult>('app_lock_reset_with_recovery', { recoveryCode, newPassword }),
+  /** 重新生成恢复码（需要当前密码）；recoveryCode 填了则按手动设置的来 */
+  appLockNewRecovery: (currentPassword: string, recoveryCode?: string | null) =>
+    invoke<AppLockSetupResult>('app_lock_new_recovery', {
+      currentPassword,
+      recoveryCode: recoveryCode || null,
+    }),
+  /** 一键复制恢复码到剪贴板（走应用自己的剪贴板写入，不进剪贴板历史） */
+  appLockCopyRecovery: (code: string) => invoke<void>('app_lock_copy_recovery', { code }),
+  /** 改两个触发开关（启动时 / 从托盘·最小化恢复时） */
+  appLockSetOptions: (onStartup: boolean, onRestore: boolean) =>
+    invoke<AppLockStatus>('app_lock_set_options', { onStartup, onRestore }),
+  /** 关闭启动密码（验证当前密码后删除锁屏配置） */
+  appLockDisable: (currentPassword: string) =>
+    invoke<AppLockStatus>('app_lock_disable', { currentPassword }),
   /** macOS 隐私权限状态（辅助功能 = 剪贴板自动粘贴；屏幕录制 = 截图/GIF 录屏）。
    *  两张权限都只能由用户在系统设置里授予，应用侧只能查询 + 跳转。非 macOS 恒为已授权。 */
   macosPermissionStatus: () =>

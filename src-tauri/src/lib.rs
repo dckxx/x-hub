@@ -1,6 +1,7 @@
 mod account;
 mod agent;
 mod api_spec;
+mod app_lock;
 mod autostart;
 mod browsers;
 mod app_icon;
@@ -24,9 +25,11 @@ mod embedding;
 mod ext_protocol;
 mod kb;
 mod rerank;
+mod ext_shortcut;
 mod export_render;
 mod favicon;
 mod feedback;
+mod file_thumb;
 mod floating_ball;
 mod float_window;
 pub mod macos;
@@ -167,6 +170,13 @@ fn init_database() -> Result<Connection, Box<dyn std::error::Error>> {
     let db_path = app_data_dir.join("app.db");
     let conn = db::init(&db_path)?;
     log::info!("数据库初始化完成: {}", db_path.display());
+    // 默认工作区目录（ADR 0018）：建目录 + 空目录放 README；失败只记日志不阻塞启动
+    //（目录被删后发消息会报错并给「重建目录」出口）
+    if let Ok(ws) = crate::repo::workspace::get_default(&conn) {
+        if let Err(e) = crate::commands::materialize_workspace_dir(std::path::Path::new(&ws.path)) {
+            log::warn!("默认工作区目录创建失败（{}）：{}", ws.path, e);
+        }
+    }
     Ok(conn)
 }
 
@@ -630,6 +640,11 @@ pub fn run() {
         .plugin(
             tauri_plugin_log::Builder::default()
                 .level(log::LevelFilter::Info)
+                // 默认 40KB + KeepOne（超限整文件清空）：排查 service 启动失败这类问题时，
+                // 前一晚的日志正好被清掉（2026-12-31 实测）。改为 2MB 一档、保留最近 5 份归档
+                //（x-hub.log → x-hub_<时间戳>.log），排查线索不再随轮转消失
+                .max_file_size(2_000_000)
+                .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(5))
                 // 插件默认时间戳取 now_utc（比本地慢 8 小时，曾让人把上午的日志读成凌晨）；
                 // 自带 timezone_strategy(UseLocal) 会把布局改成 [级别][target]，
                 // 这里复刻默认布局 [日期][时间][target][级别]，只换成本地时间
@@ -765,8 +780,15 @@ pub fn run() {
             // 是**全局单例**，而扩展 iframe 与资产资源同源 ⇒ 放行数据根等于任何扩展都能直接
             // fetch 到用户数据库（xhub.db）、app.json 与日志，从而绕开桥 API 的权限系统。
             // 数据目录可被改到 %APPDATA% 之外（自定义目录 / U 盘便携），故必须动态放行。
-            const ASSET_SCOPE_SUBDIRS: [&str; 5] =
-                ["icons", "wallpapers", "clipboard/images", "captures/pins", "todos/attachments"];
+            const ASSET_SCOPE_SUBDIRS: [&str; 7] = [
+                "icons",
+                "wallpapers",
+                "clipboard/images",
+                "captures/pins",
+                "todos/attachments",
+                "chat-attachments",
+                "thumbs",
+            ];
             for rel in ASSET_SCOPE_SUBDIRS {
                 let dir = crate::paths::data_root().join(rel);
                 // 目录必须先存在：allow_directory 会额外注册 canonicalize 后的模式变体，
@@ -1140,8 +1162,8 @@ pub fn run() {
             // 常驻复用，全部页面收进 tab）。见 suda_browser.rs
             suda_browser::init();
 
-            // 截图 / GIF 录屏：选区覆盖层 + 录制控制条（无条件预创建隐藏常驻，
-            // 运行期只重定位 + 显隐，绝不建窗——快捷键触发必须即时弹出，见 recorder.rs）
+            // 截图 / GIF 录屏：选区覆盖层启动预创建隐藏常驻（快捷键触发必须即时弹出）；
+            // 控制条首次开始录制时按需建窗（2026-12-27 内存优化，见 recorder.rs）
             recorder::init(app.handle());
 
             // WebView2 内存级别联动（P0，webview_mem.rs）：窗口隐藏时把常驻 renderer
@@ -1160,6 +1182,9 @@ pub fn run() {
             if let Some(window) = main_window(app.handle()) {
                 let app_handle = app.handle().clone();
                 let win_for_events = window.clone();
+                // 上一跳主窗是否最小化：用来识别「最小化 → 还原」（点任务栏还原这类
+                // 不经过 tray::show_window 的路径），还原时按启动密码设置请求上锁。
+                let was_minimized = std::sync::atomic::AtomicBool::new(false);
                 window.on_window_event(move |event| {
                     match event {
                         tauri::WindowEvent::CloseRequested { api, .. } => {
@@ -1176,6 +1201,16 @@ pub fn run() {
                         // 悬浮球联动沿用原 Resized 分支的最小化检测
                         tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
                             let minimized = win_for_events.is_minimized().unwrap_or(false);
+                            let was = was_minimized.swap(minimized, std::sync::atomic::Ordering::SeqCst);
+                            if !was && minimized {
+                                // 最小化当下就按「恢复时需要密码」上锁（不等还原事件）：点任务栏
+                                // /Win+Up 还原时锁屏层已经盖好，不会先露出未锁内容这一帧
+                                crate::app_lock::request_lock_on_restore(&app_handle);
+                            }
+                            if was && !minimized {
+                                // 最小化 → 还原（任务栏点击 / Win+Up 等）：开了「恢复时需要密码」就上锁（幂等兜底）
+                                crate::app_lock::request_lock_on_restore(&app_handle);
+                            }
                             crate::floating_ball::set_main_minimized(&app_handle, minimized);
                             schedule_geometry_save(&app_handle);
                         }
@@ -1252,6 +1287,39 @@ pub fn run() {
             let app_handle = app.handle().clone();
             app.listen("chat-shortcut", move |_| {
                 if !crate::chat_window::mode_enabled() {
+                    crate::tray::show_window(&app_handle);
+                }
+            });
+
+            // 扩展快捷键命中（ext_shortcut.rs 分发，payload 见 FiredPayload）：window 形态唤起 /
+            // 显示扩展独立窗、不亮主窗；其余形态先亮主窗——切视图 + 向 iframe 投递 shortcut
+            // 事件由主窗前端监听同名事件后做（notes-shortcut 的分工模式）。独立窗内的投递
+            // 由 ExtensionWindow.vue 自己监听（另一个 WebView 的 JS 上下文，主窗投递不到）
+            let app_handle = app.handle().clone();
+            app.listen(crate::ext_shortcut::EVT_FIRED, move |e| {
+                let p: crate::ext_shortcut::FiredPayload =
+                    match serde_json::from_str(e.payload()) {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    };
+                if p.surface == "window" {
+                    let existed = app_handle
+                        .get_webview_window(&crate::extension::ext_window_label(&p.ext_id))
+                        .is_some();
+                    if !existed {
+                        // 新窗还没加载完、前端监听未注册：先暂存，ExtensionWindow 挂载后取走补投
+                        crate::ext_shortcut::stash_fired(p.clone());
+                    }
+                    let h = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(err) = crate::extension::open_extension_window(h, p.ext_id).await {
+                            log::warn!("[快捷键] 打开扩展独立窗失败: {err}");
+                        }
+                    });
+                } else if p.surface == "background" {
+                    // 后台动作：不亮主窗、不开窗。投递 / 丢弃由前端按 payload.windowOpen 分工
+                    //（独立窗在归独立窗，否则归主窗；主窗无活帧再发右下角通知）
+                } else {
                     crate::tray::show_window(&app_handle);
                 }
             });
@@ -1425,6 +1493,7 @@ pub fn run() {
             recorder::recorder_open_overlay,
             recorder::recorder_close_overlay,
             recorder::recorder_start,
+            recorder::recorder_control_ready,
             recorder::recorder_stop,
             recorder::recorder_cancel,
             recorder::recorder_capture_shot,
@@ -1449,6 +1518,8 @@ pub fn run() {
             commands::parse_dropped_path,
             commands::import_icon_file,
             commands::sweep_stale_icons,
+            // 速达文件卡片缩略图（issue #63）：Shell 内容缩略图 + 磁盘缓存
+            file_thumb::file_thumbnail,
             commands::import_wallpaper,
             commands::cleanup_wallpapers,
             commands::import_note_image,
@@ -1473,10 +1544,21 @@ pub fn run() {
             commands::backup_data,
             commands::pick_save_path,
             commands::export_todos,
+            commands::export_todos_file,
             commands::restore_data,
             commands::get_data_path,
             commands::change_data_dir,
             commands::restart_app,
+            commands::list_workspaces,
+            commands::upload_chat_attachment,
+            commands::upload_chat_attachment_bytes,
+            commands::create_workspace,
+            commands::rename_workspace,
+            commands::delete_workspace,
+            commands::relocate_workspace,
+            commands::open_workspace_dir,
+            commands::open_workspace_file,
+            commands::rebuild_default_workspace_dir,
             commands::list_chat_sessions,
             commands::create_chat_session,
             commands::delete_chat_session,
@@ -1538,6 +1620,7 @@ pub fn run() {
             commands::delete_zone,
             commands::reorder_zones,
             commands::resize_zone,
+            commands::resize_all_zones,
             commands::set_zone_scale,
             commands::set_resources_zone,
             commands::reorder_resources_zoned,
@@ -1570,6 +1653,12 @@ pub fn run() {
             extension::uninstall_extension,
             extension::get_extension_permissions,
             extension::set_extension_permission,
+            ext_shortcut::list_extension_shortcuts,
+            ext_shortcut::set_extension_shortcut_key,
+            ext_shortcut::set_extension_shortcut_enabled,
+            ext_shortcut::sync_extension_shortcuts,
+            ext_shortcut::extension_shortcut_not_running,
+            ext_shortcut::take_pending_ext_shortcut,
             extension::get_dev_mode_status,
             extension::add_dev_extension,
             extension::remove_dev_extension,
@@ -1676,6 +1765,16 @@ pub fn run() {
             crate::kb::commands::kb_context_generate_all,
             crate::kb::commands::kb_reindex_all,
             crate::kb::commands::kb_debug_search,
+            // 启动密码 / 主窗锁屏
+            app_lock::app_lock_status,
+            app_lock::app_lock_set_password,
+            app_lock::app_lock_change_password,
+            app_lock::app_lock_verify,
+            app_lock::app_lock_reset_with_recovery,
+            app_lock::app_lock_new_recovery,
+            app_lock::app_lock_copy_recovery,
+            app_lock::app_lock_set_options,
+            app_lock::app_lock_disable,
             // macOS 隐私权限（辅助功能 / 屏幕录制）：状态查询 + 跳系统设置面板
             commands::macos_permission_status,
             commands::macos_open_privacy_pane,

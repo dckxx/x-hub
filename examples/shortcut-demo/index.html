@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>快捷键演示</title>
+  <!-- 桥脚本（window.xhub）由宿主在 <head> 靠前注入，下面的脚本直接用即可 -->
+  <style>
+    :root { color-scheme: light; }
+    html[data-xhub-theme="dark"] { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 20px;
+      font: 13px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: var(--xhub-text-1, #1f2328);
+      background: transparent;
+    }
+    h1 { font-size: 16px; font-weight: 650; margin: 0 0 4px; }
+    h2 { font-size: 13px; font-weight: 650; margin: 20px 0 8px; color: var(--xhub-text-2, #59636e); }
+    .sub { color: var(--xhub-text-3, #6e7781); font-size: 12px; margin-bottom: 16px; }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px; font-weight: 600;
+      border: 1px solid var(--xhub-border, #d0d7de);
+      background: var(--xhub-bg-card, #fff);
+    }
+    .pill.on { color: var(--xhub-green, #1a7f37); border-color: var(--xhub-green, #1a7f37); }
+    .tabs { display: inline-flex; border: 1px solid var(--xhub-border, #d0d7de); border-radius: 8px; overflow: hidden; }
+    .tabs span { padding: 4px 12px; cursor: pointer; }
+    .tabs span.active { background: var(--xhub-brand-soft, #eef0ff); color: var(--xhub-brand, #5b5bf5); font-weight: 600; }
+    button {
+      font: inherit; padding: 4px 10px; border-radius: 6px; cursor: pointer;
+      border: 1px solid var(--xhub-border, #d0d7de);
+      background: var(--xhub-bg-card, #fff); color: var(--xhub-brand, #5b5bf5);
+    }
+    button:hover { background: var(--xhub-brand-soft, #eef0ff); }
+    button:disabled { opacity: .5; cursor: default; }
+    kbd {
+      font: 600 11px/1 ui-monospace, Consolas, monospace;
+      padding: 2px 6px; border-radius: 5px;
+      border: 1px solid var(--xhub-border, #d0d7de);
+      background: var(--xhub-bg-card, #fff);
+    }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--xhub-border, #d0d7de); vertical-align: middle; }
+    th { font-weight: 600; color: var(--xhub-text-2, #59636e); font-size: 12px; }
+    .state { font-weight: 650; }
+    .state.active { color: var(--xhub-green, #1a7f37); }
+    .state.unbound { color: var(--xhub-yellow, #9a6700); }
+    .state.conflict, .state.invalid { color: var(--xhub-red, #cf222e); }
+    .state.disabled { color: var(--xhub-text-3, #6e7781); }
+    .reason { color: var(--xhub-red, #cf222e); font-size: 12px; }
+    ol { margin: 0; padding-left: 20px; }
+    li { padding: 3px 0; border-bottom: 1px dashed var(--xhub-border, #d0d7de); }
+    li.flash { background: var(--xhub-brand-soft, #eef0ff); }
+    .muted { color: var(--xhub-text-3, #6e7781); font-size: 12px; }
+    .recording { color: var(--xhub-yellow, #9a6700); font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>快捷键演示</h1>
+  <div class="sub">按 manifest 里声明的键，看下面「事件日志」和状态变化；状态表里可以直接录制改键 / 恢复默认。</div>
+
+  <div class="row">
+    <span class="pill" id="running">⏸ 已暂停</span>
+    <span class="tabs"><span data-tab="1" class="active">标签一</span><span data-tab="2">标签二</span></span>
+    <span class="muted" id="surface">形态：—</span>
+  </div>
+  <div class="muted" style="margin-top:6px">「开始/暂停」(toggle) 翻转左边的状态；「切到标签二」(tab2) 切标签；「打开面板」(open) 让日志最后一行高亮。</div>
+
+  <h2>本扩展的快捷键状态 <span class="muted">（xhub.shortcut.list()）</span> <span id="recHint" class="recording"></span></h2>
+  <table>
+    <thead><tr><th>动作</th><th>形态</th><th>生效键</th><th>状态</th><th>原因</th><th></th></tr></thead>
+    <tbody id="states"></tbody>
+  </table>
+
+  <h2>事件日志 <span class="muted">（xhub.events.on('shortcut')）</span></h2>
+  <ol id="log"></ol>
+
+<script>
+  (function () {
+    var running = false;
+    var stopRecord = null;
+
+    function surfaceLabel(s) {
+      return { view: '视图', window: '独立窗', drawer: '抽屉', module: '卡片', background: '后台' }[s] || s;
+    }
+
+    function renderRunning() {
+      var el = document.getElementById('running');
+      el.textContent = running ? '▶ 运行中' : '⏸ 已暂停';
+      el.className = 'pill' + (running ? ' on' : '');
+    }
+    function renderTab(n) {
+      var tabs = document.querySelectorAll('.tabs span');
+      for (var i = 0; i < tabs.length; i++) tabs[i].className = tabs[i].getAttribute('data-tab') === String(n) ? 'active' : '';
+    }
+    function renderSurface(s) {
+      var m = /xhub-variant=([^&]+)/.exec(location.search);
+      document.getElementById('surface').textContent = '形态：' + surfaceLabel(s || (m ? decodeURIComponent(m[1]) : ''));
+    }
+    function log(action, surface) {
+      var ol = document.getElementById('log');
+      var li = document.createElement('li');
+      var t = new Date();
+      li.innerHTML = '<kbd>' + [t.getHours(), t.getMinutes(), t.getSeconds()].map(function (x) { return String(x).padStart(2, '0'); }).join(':') + '</kbd> ' +
+        'action=<b>' + action + '</b> · surface=' + surfaceLabel(surface);
+      var prev = ol.querySelector('.flash'); if (prev) prev.className = '';
+      if (action === 'open') li.className = 'flash';
+      ol.insertBefore(li, ol.firstChild);
+      while (ol.children.length > 10) ol.removeChild(ol.lastChild);
+    }
+
+    function renderStates(list) {
+      var tb = document.getElementById('states');
+      tb.innerHTML = '';
+      (list || []).forEach(function (s) {
+        var tr = document.createElement('tr');
+        var key = s.effective_key ? '<kbd>' + s.effective_key + '</kbd>' : '<span class="muted">未设置</span>';
+        var reason = s.reason ? '<span class="reason">' + s.reason + '</span>' : '';
+        var btn = '<button data-act="record" data-id="' + s.action_id + '">' + (s.effective_key ? '录入' : '设置') + '</button>';
+        if (s.customized) btn += ' <button data-act="reset" data-id="' + s.action_id + '">恢复默认</button>';
+        tr.innerHTML = '<td>' + s.title + ' <span class="muted">' + s.action_id + '</span></td>' +
+          '<td>' + surfaceLabel(s.surface) + '</td><td>' + key + '</td>' +
+          '<td><span class="state ' + s.state + '">' + s.state + '</span></td><td>' + reason + '</td><td>' + btn + '</td>';
+        tb.appendChild(tr);
+      });
+    }
+
+    function refresh() {
+      if (!window.xhub) return;
+      window.xhub.shortcut.list().then(renderStates).catch(function (e) { console.error('shortcut.list 失败', e); });
+    }
+
+    document.getElementById('states').addEventListener('click', function (e) {
+      var btn = e.target.closest('button'); if (!btn) return;
+      var id = btn.getAttribute('data-id');
+      var hint = document.getElementById('recHint');
+      if (btn.getAttribute('data-act') === 'reset') {
+        window.xhub.shortcut.reset(id).then(function () { hint.textContent = '已恢复默认'; setTimeout(function () { hint.textContent = ''; }, 1500); refresh(); })
+          .catch(function (err) { hint.textContent = '恢复失败：' + err.message; });
+        return;
+      }
+      if (stopRecord) { stopRecord(); stopRecord = null; }
+      hint.textContent = '请按下组合键…（Esc 取消）';
+      stopRecord = window.xhub.shortcut.record(function (key) {
+        stopRecord = null;
+        if (!key) { hint.textContent = '已取消'; setTimeout(function () { hint.textContent = ''; }, 1500); return; }
+        window.xhub.shortcut.set(id, key).then(function () { hint.textContent = '已改为 ' + key; setTimeout(function () { hint.textContent = ''; }, 1500); refresh(); })
+          .catch(function (err) { hint.textContent = '设置失败：' + err.message; refresh(); });
+      });
+    });
+
+    document.querySelectorAll('.tabs span').forEach(function (t) {
+      t.addEventListener('click', function () { renderTab(t.getAttribute('data-tab')); });
+    });
+
+    window.xhub.events.on('theme-changed', function () { /* 主题令牌是 CSS 变量，无需处理 */ });
+    window.xhub.events.on('xhub:variant-changed', function (v) { renderSurface(v); });
+    window.xhub.events.on('shortcut', function (p) {
+      log(p.action, p.surface);
+      if (p.action === 'toggle') { running = !running; renderRunning(); }
+      if (p.action === 'tab2') renderTab('2');
+      // 后台动作不弹窗，用户看不到这里；状态落在宿主 config 里，下次打开页面能回填
+      if (p.surface === 'background') window.xhub.config.set('last_background_action', p.action).catch(function () {});
+    });
+
+    renderRunning(); renderTab('1'); renderSurface(''); refresh();
+  })();
+</script>
+</body>
+</html>

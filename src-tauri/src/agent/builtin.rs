@@ -3,8 +3,9 @@
 //! 统一口径：
 //! - **名称匹配失败语义**：`create_note` 的 folder/tags、`create_resource` 的 category
 //!   按**名称精确匹配**；失败时返回「未找到 + 最接近候选」，不猜、不静默落默认（§5）。
-//! - **结果长度**：列表类最多 20 条（超出提示「还有 N 条」）、正文类回填模型最多 2000 字
-//!   （截断在 turn.rs 统一做）；UI 拿到的 detail 是全文，模型拿截断版。
+//! - **结果长度**：列表类最多 20 条（超出提示「还有 N 条」）；正文类**落库与界面全文**，回填模型
+//!   最多 50,000 字（tools.rs::cap_for_model，turn.rs 统一做）。工具内只保留 `MAX_DETAIL`
+//!   「防炸」上限（扩展 JSON 几 MB 的极端载荷），日常笔记/便签/提示词远达不到。
 //! - **环境类失败语义**：`get_weather` 受联网总开关控制，关闭/未配置时返回**说明**而非
 //!   错误（避免模型反复重试，§5）。
 //! - 工具 description 写清「什么时候用、什么时候不用」，参数尽量少、必填最小化。
@@ -27,8 +28,10 @@ use super::tools::{AgentTool, ToolCtx, ToolOutcome, ToolRegistry};
 
 /// 列表类结果最多条数（§5 工具结果长度控制）
 const MAX_LIST: usize = 20;
-/// 正文类回填模型的最大字符数（turn.rs 按此硬截断，工具内先做软截断）
-const MAX_TEXT: usize = 2000;
+/// 正文类结果的「防炸」上限（字符）：只挡扩展 service 返回几 MB JSON 之类的极端载荷撑爆
+/// IPC / 数据库；回填模型的实际阈值在 tools.rs::MODEL_RESULT_MAX_CHARS（2026-12-30 起 50k。
+/// 此前工具内先按 2000 软截，界面也只能看截断版——与方案 §5「完整结果供 UI 展开」不符）
+const MAX_DETAIL: usize = 500_000;
 /// 工具参数里的时间戳合法区间（2000-01-01 ~ 2100-01-01）：LLM 输出是不可信输入，
 /// i64::MAX 级数值会让 `end - now` 溢出 panic、chrono 换算越界——范围外按不可识别拒绝
 const TIME_MS_MIN: i64 = 946_684_800_000;
@@ -402,7 +405,7 @@ impl AgentTool for GetNote {
         let tags = repo::tag::tags_of_note(ctx.conn, id).unwrap_or_default().into_iter().map(|t| t.name).collect::<Vec<_>>().join("、");
         let folder = note.folder_id.and_then(|fid| repo::note_folder::get(ctx.conn, fid).ok()).map(|f| f.name).unwrap_or_default();
         let meta = format!("《{}》{}{}", note.title, if folder.is_empty() { String::new() } else { format!(" 文件夹:{folder}") }, if tags.is_empty() { String::new() } else { format!(" 标签:{tags}") });
-        ToolOutcome::ok(format!("已读取《{}》", note.title), format!("{meta}\n\n{}", cap_chars(&note.content, MAX_TEXT)))
+        ToolOutcome::ok(format!("已读取《{}》", note.title), format!("{meta}\n\n{}", cap_chars(&note.content, MAX_DETAIL)))
     }
 }
 
@@ -477,7 +480,7 @@ impl AgentTool for GetStickies {
         let mut out = Vec::new();
         for slot in [1, 2] {
             match all.iter().find(|s| s.slot == slot) {
-                Some(s) => out.push(format!("便签{slot}：\n{}", cap_chars(&s.content, MAX_TEXT))),
+                Some(s) => out.push(format!("便签{slot}：\n{}", cap_chars(&s.content, MAX_DETAIL))),
                 None => out.push(format!("便签{slot}：（空）")),
             }
         }
@@ -512,7 +515,7 @@ impl AgentTool for GetSnippet {
             || Ok(repo::snippet::list(ctx.conn)?.into_iter().map(|s| (s.title, s.id)).collect()),
         ) { Ok(s) => s, Err(o) => return o };
         let meta = format!("《{}》{} 使用 {} 次", s.title, if s.is_pinned { "置顶" } else { "" }, s.copy_count);
-        ToolOutcome::ok(format!("已读取《{}》", s.title), format!("{meta}\n\n{}", cap_chars(&s.content, MAX_TEXT)))
+        ToolOutcome::ok(format!("已读取《{}》", s.title), format!("{meta}\n\n{}", cap_chars(&s.content, MAX_DETAIL)))
     }
 }
 
@@ -1259,12 +1262,14 @@ impl AgentTool for LaunchResource {
                     // 命令资源（issue #57）：与 UI 点击走同一个 process::launch_command
                     crate::process::launch_command(&res.target, res.args.as_deref())
                 } else {
-                    let no_args = res.args.as_deref().map(|a| a.trim().is_empty()).unwrap_or(true);
-                    if no_args && crate::process::activate_existing(&res.target) {
+                    // 允许多开（issue #64）：跳过「调度前台」，直接再拉起一次（与 UI 点击同口径）
+                    if crate::commands::should_activate_existing(&res)
+                        && crate::process::activate_existing(&res.target)
+                    {
                         let _ = repo::resource::touch(ctx.conn, id);
                         return ToolOutcome::ok(format!("已把「{}」调度到前台", res.name), format!("程序已在运行，已把「{}」窗口调度到前台。", res.name));
                     }
-                    crate::process::launch_program(&res.target, res.args.as_deref())
+                    crate::process::launch_program(&res.target, res.args.as_deref(), res.allow_multi)
                 }
             }
             ResourceKind::Web => crate::process::open_url(&res.target),
@@ -1371,7 +1376,7 @@ impl AgentTool for ExtensionToolCall {
         match super::ext_tools::call(ext, tool, &tool_args, &|| ctx.cancelled()) {
             Ok(v) => {
                 let detail = serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string());
-                ToolOutcome::ok(format!("{} 已返回", tool), cap_chars(&detail, MAX_TEXT))
+                ToolOutcome::ok(format!("{} 已返回", tool), cap_chars(&detail, MAX_DETAIL))
             }
             Err(e) => ToolOutcome::err(format!("{} 调用失败", tool), e),
         }

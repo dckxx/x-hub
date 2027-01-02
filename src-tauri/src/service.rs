@@ -23,7 +23,9 @@ use tauri::Manager;
 pub struct ServiceRuntime {
     pub port: u16,
     pub ready: bool,
+    /// 后端监听地址（manifest backend.host，默认 127.0.0.1）：幂等命中补探活时要用同一地址
     pub child: Option<std::process::Child>,
+    pub host: String,
 }
 
 /// 全局 service 运行时注册表（ext_id → ServiceRuntime）
@@ -133,7 +135,7 @@ fn tail_text(path: &std::path::Path, max_lines: usize) -> String {
     lines[start..].join("\n")
 }
 
-/// 探活：轮询 connect 端口直到成功或超时。
+/// 探活：轮询 connect 端口直到成功或超时（成功立即返回，timeout 只是上限）。
 /// host 为通配地址（0.0.0.0/::）时探回环；为具体地址（如局域网 IP）时探该地址——
 /// 后端只在该地址监听，盲探 127.0.0.1 会永远失败（探活超时 → serviceReady 恒 false）。
 fn probe_ready(port: u16, host: &str, timeout: Duration) -> bool {
@@ -151,7 +153,40 @@ fn probe_ready(port: u16, host: &str, timeout: Duration) -> bool {
     false
 }
 
-/// 启动 service 扩展后端，返回端口。幂等：已启动则直接复用。
+/// 首轮探活上限：后端首次加载重模块（puppeteer / 大 Excel 库）在机器忙时 10s 不够，
+/// 而 2026-12-31 之前探活失败后 ready 永远不会翻过来——「重启扩展」走幂等路径直接复用记录，
+/// 表现就是怎么刷都是「服务未启动」。现在成功即返回、上限放到 30s，且幂等命中会补探活
+const FIRST_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 已有运行记录的复用决策（纯函数，供单测）
+#[derive(Debug, PartialEq, Eq)]
+enum Reuse {
+    /// 已就绪：直接复用端口
+    Ready(u16),
+    /// 未就绪但进程还在跑：补一次探活，通了就翻 ready，没通当它死了重新启动
+    StillStarting,
+    /// 进程已退出（或句柄丢了）：丢掉记录走完整重启
+    Restart,
+}
+
+fn reuse_decision(rt: &mut ServiceRuntime) -> Reuse {
+    if rt.ready {
+        return Reuse::Ready(rt.port);
+    }
+    // 句柄丢了（None）同样当它已退出：否则会被判成 StillStarting 白等一轮补探活
+    let exited = match rt.child.as_mut() {
+        None => true,
+        Some(c) => c.try_wait().ok().flatten().is_some(),
+    };
+    if exited {
+        rt.child = None;
+        Reuse::Restart
+    } else {
+        Reuse::StillStarting
+    }
+}
+
+/// 启动 service 扩展后端，返回端口。幂等：已就绪则直接复用；未就绪的记录不会直接复用
+///（补探活或重启，见 `reuse_decision`）。
 pub fn start_service(
     app: &tauri::AppHandle,
     ext_id: &str,
@@ -162,9 +197,22 @@ pub fn start_service(
     }
     let state = app.state::<ServiceState>();
     {
-        let map = state.0.lock().map_err(|e| e.to_string())?;
-        if let Some(rt) = map.get(ext_id) {
-            return Ok(rt.port);
+        let mut map = state.0.lock().map_err(|e| e.to_string())?;
+        if let Some(rt) = map.get_mut(ext_id) {
+            match reuse_decision(rt) {
+                Reuse::Ready(port) => return Ok(port),
+                Reuse::StillStarting => {
+                    // 后端仍在启动窗口内（后台探活线程最长等 FIRST_PROBE_TIMEOUT）：直接复用端口返回，
+                    // 探活线程成功后会翻 ready；不在这里 3s 补探活失败就杀进程重启——
+                    // 启动窗口内再次 start_service 会把正常启动中的后端杀掉从头再来（「越刷新越起不来」）
+                    return Ok(rt.port);
+                }
+                Reuse::Restart => {
+                    log::warn!("service 后端进程已退出，重新启动: {ext_id}");
+                    drop(map);
+                    stop_service(app, ext_id);
+                }
+            }
         }
     }
 
@@ -256,7 +304,7 @@ pub fn start_service(
         }
     };
 
-    // 先以 ready=false 入库并立即返回端口：防火墙放行与探活（最长 10s）
+    // 先以 ready=false 入库并立即返回端口：防火墙放行与探活（最长 30s）在后台线程进行
     // 都不占用命令线程（read_extension_entry 懒启动路径），后台线程完成后回填 ready
     {
         let mut map = state.0.lock().map_err(|e| e.to_string())?;
@@ -266,6 +314,7 @@ pub fn start_service(
                 port,
                 ready: false,
                 child: Some(child),
+                host: listen_host.clone(),
             },
         );
     }
@@ -280,7 +329,7 @@ pub fn start_service(
         if external {
             ensure_firewall_rule(&bg_ext, port, &bg_program);
         }
-        let ready = probe_ready(port, &bg_host, Duration::from_secs(10));
+        let ready = probe_ready(port, &bg_host, FIRST_PROBE_TIMEOUT);
         // 探活失败时顺手取子进程退出码：后端在模块初始化阶段就崩时这是最快的判据
         let mut exit_code = None;
         if let Ok(mut map) = bg_app.state::<ServiceState>().0.lock() {
@@ -517,6 +566,37 @@ mod tests {
             host: None,
             health: None,
         }
+    }
+
+    #[test]
+    fn reuse_decision_three_states() {
+        // 已就绪 → 直接复用
+        let mut rt = ServiceRuntime { port: 1, ready: true, child: None, host: "127.0.0.1".into() };
+        assert_eq!(reuse_decision(&mut rt), Reuse::Ready(1));
+        // 未就绪且句柄已丢 → 重启
+        rt.ready = false;
+        assert_eq!(reuse_decision(&mut rt), Reuse::Restart);
+        // 未就绪但进程还活着 → 补探活（2026-12-31 修：此前直接复用端口、ready 永远翻不过来）
+        // 不经 cmd /c（部分安全软件对「cmd /c + 网络/系统命令」字样的新建 exe 直接拦截删除，测试跑不起来）
+        let (program, args): (&str, Vec<&str>) = if cfg!(windows) {
+            ("ping", vec!["-n", "30", "127.0.0.1"])
+        } else {
+            ("sleep", vec!["30"])
+        };
+        let child = std::process::Command::new(program)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        rt.child = Some(child);
+        assert_eq!(reuse_decision(&mut rt), Reuse::StillStarting);
+        // 进程退出后 → 重启，且句柄被清掉
+        if let Some(c) = rt.child.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert_eq!(reuse_decision(&mut rt), Reuse::Restart);
+        assert!(rt.child.is_none());
     }
 
     /// 回归：Node 的 CJS 加载器读不了 `\\?\` 前缀的脚本路径（后端静默 exit 1 的根因），

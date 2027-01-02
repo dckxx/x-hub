@@ -23,15 +23,21 @@ import { useStore } from '../stores/workbench'
 import { isTauri, tauriApi } from '../api/tauri'
 import { effectiveKeepAliveIds } from '../utils/extensionKeepAlive'
 import { useTitlebarWidget } from '../composables/useTitlebarWidget'
+import { appLock } from '../composables/useAppLock'
 import { convertFileSrc } from '@tauri-apps/api/core'
-import type { Countdown, ExtensionEntry, KbScope, Note, RecorderResult, Resource, Todo } from '../api/tauri'
+import type { Countdown, ExtShortcutFired, ExtensionEntry, KbScope, Note, RecorderResult, Resource, Todo } from '../api/tauri'
 import { playChime } from '../utils/chime'
 import { hasFloatingSurface } from '../utils/floatingSurface'
 import { isTargetMissingError } from '../utils/launchError'
 import { FileText, FolderOpen, LayoutDashboard, Library, ListTodo, MessageSquare, MoreHorizontal, Puzzle, Settings, ChevronLeft, ChevronRight } from '@lucide/vue'
 import type { Component } from 'vue'
 import { useTheme } from '../composables/useTheme'
-import { broadcastThemeToFrames } from '../composables/themeTokens'
+import {
+  broadcastThemeToFrames,
+  hasLiveExtensionFrame,
+  queueExtensionEvent,
+  sendEventToExtension,
+} from '../composables/themeTokens'
 import { iconSrc } from '../composables/useResourceIcon'
 import {
   dashPlacementHideTitle,
@@ -265,6 +271,15 @@ watch(activeView, (now, prev) => {
   }
 })
 
+// 锁屏时退出速达内嵌网页视图：面板是原生子 webview（独立 HWND），会盖在主 WebView
+// 的锁屏层之上且仍可交互 → 必须卸载（SudaWebPanel onBeforeUnmount / view watcher 会销毁子 webview）
+watch(
+  () => appLock.locked,
+  (locked) => {
+    if (locked && activeView.value === 'suda-web') closeSudaWebPanel()
+  },
+)
+
 async function refreshInstalledExtensions() {
   if (!isTauri()) return
   try {
@@ -470,13 +485,24 @@ function scheduleKeepAliveAutostart() {
 // 扩展 module 内通过 runtime.open(surface) 请求打开自身某个形态（通用能力）
 const VALID_EXT_SURFACES = new Set(['view', 'window', 'drawer'])
 
-function openExtensionSurface(extId: string, surface: string) {
+function openExtensionSurface(extId: string, surface: string, opts?: { reuse?: boolean }) {
   const s = VALID_EXT_SURFACES.has(surface) ? surface : 'view'
   const ext = installedExtensions.value.find((e) => e.id === extId)
   if (s === 'window') {
     tauriApi.openExtensionWindow(extId).catch((e) => {
       showToast(`打开窗口失败：${String(e)}`)
     })
+    return
+  }
+  // reuse（快捷键触发）：该形态的 iframe 已真正加载着就只切视图、不重载——
+  // 常规路径每次都递增 extensionReloadTick 强制重载（约定 39 自愈），快捷键若也重载会丢扩展内未保存的状态
+  if (opts?.reuse && hasLiveExtensionFrame(extId, s)) {
+    if (s === 'drawer') {
+      drawerExtension.value = { id: extId, surface: 'drawer', name: ext?.name ?? extId }
+    } else {
+      openedExtension.value = { id: extId, surface: s, name: ext?.name ?? extId }
+      activeView.value = 'extension'
+    }
     return
   }
   if (s === 'drawer') {
@@ -1024,6 +1050,28 @@ onMounted(async () => {
     unlistenOpenExtSettings = await on<string>('open-extension-settings', (e) => {
       if (e.payload) openExtensionSettings(e.payload)
     })
+    // 扩展快捷键命中（Rust ext_shortcut.rs 分发；Rust 侧已负责亮主窗 / 开独立窗）：
+    // window 形态由扩展独立窗自己投递（另一个 WebView 上下文，主窗投递不到）；
+    // view / drawer 在这里打开形态（已打开则只切视图不重载）并把「哪个动作被按了」投给 iframe，
+    // 帧还没活就入队、由 useExtensionFrame 在首条桥消息后补投
+    unlistenExtShortcut = await on<ExtShortcutFired>('ext-shortcut', (e) => {
+      const p = e.payload
+      if (!p || p.surface === 'window') return
+      // 后台动作：不打开任何形态、只投事件。独立窗存在就归独立窗（另一个 WebView 上下文）处理，
+      // 一条事件只投一处；这里没有任何活帧就丢弃 + 右下角通知——入队等下次打开再补投会变成「过期快捷键」
+      if (p.surface === 'background') {
+        if (p.windowOpen) return
+        const bgPayload = { action: p.actionId, surface: p.surface }
+        if (hasLiveExtensionFrame(p.extId)) sendEventToExtension(p.extId, 'shortcut', bgPayload, 'background')
+        else void tauriApi.extensionShortcutNotRunning(p.extName, p.title)
+        return
+      }
+      const live = hasLiveExtensionFrame(p.extId, VALID_EXT_SURFACES.has(p.surface) ? p.surface : 'view')
+      openExtensionSurface(p.extId, p.surface, { reuse: true })
+      const payload = { action: p.actionId, surface: p.surface }
+      if (live) sendEventToExtension(p.extId, 'shortcut', payload, p.surface)
+      else queueExtensionEvent(p.extId, 'shortcut', payload, p.surface)
+    })
     // 形态切换（设置里的开关 / 独立窗侧改动）：切到独立窗口时收起内嵌抽屉，二者互斥
     unlistenChatMode = await on<boolean>('chat-window-mode', (e) => {
       if (e.payload && chatOpen.value) {
@@ -1083,6 +1131,7 @@ let unlistenSearchOpenWebPanel: (() => void) | null = null
 let unlistenChatShortcut: (() => void) | null = null
 let unlistenNotesShortcut: (() => void) | null = null
 let unlistenOpenExtSettings: (() => void) | null = null
+let unlistenExtShortcut: (() => void) | null = null
 let unlistenChatMode: (() => void) | null = null
 let unlistenRecorderDone: (() => void) | null = null
 let unlistenRecorderError: (() => void) | null = null
@@ -1109,6 +1158,7 @@ onUnmounted(() => {
   unlistenChatShortcut?.()
   unlistenNotesShortcut?.()
   unlistenOpenExtSettings?.()
+  unlistenExtShortcut?.()
   unlistenChatMode?.()
   unlistenRecorderDone?.()
   unlistenRecorderError?.()

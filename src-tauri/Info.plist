@@ -14,6 +14,12 @@
     <dict>
         <key>NSAllowsLocalNetworking</key>
         <true/>
+        <!-- embed-web（issue #65）：扩展页允许内嵌 http/https 网站。https 走 ATS 默认放行，但
+             http 站点（*.localhost 例外之外）会被 ATS 拦掉——WKWebView 的网页内容需要这一项
+             才放行 http。NSAllowsArbitraryLoads 保持 false：只放开 webview 内容，不放开应用
+             自身的原生网络请求；扩展侧仍由 CSP frame-src 按 embed-web 权限逐扩展门控。 -->
+        <key>NSAllowsArbitraryLoadsInWebContent</key>
+        <true/>
         <key>NSExceptionDomains</key>
         <dict>
             <key>localhost</key>

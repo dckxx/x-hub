@@ -21,12 +21,13 @@ description: "Generate an x-hub extension (扩展 / 插件): manifest.json + ent
 |---|---|
 | `references/manifest.md` | 写 `manifest.json` 时——全字段表 + 三种示例 |
 | `references/bridge-api.md` | 要用宿主数据 / 存储 / 配置 / 事件 / 导出文件时——**先确认 API 是否存在、要什么权限** |
+| `references/manifest.md`「快捷键」节 + `references/bridge-api.md`「`xhub.shortcut.*`」节 | 要给扩展加**全局快捷键**时（任何应用里按键即唤起）、或让用户在扩展自己的设置页里录键改键 |
 | `references/theming.md` | **写任何 CSS 之前**——变量表、壁纸态、双声明 fallback |
 | `references/surfaces.md` | 定形态、或写 `module` 多形态入口时 |
 | `references/service.md` | 扩展带 Node 后端时；**让 AI 助手能查本扩展数据时（Step 2）必读**这里的「AI 工具端点」节 |
 | `references/convert-html.md` | 改造现成网页时——去 CDN / 主题映射 / 存储迁移 |
 | `references/debug-deploy.md` | 代码写完要跑起来、报交付清单、用户提到发布上架时 |
-| `references/pitfalls.md` | 写代码前扫一眼、交付前逐条对一遍（24 条实机踩坑） |
+| `references/pitfalls.md` | 写代码前扫一眼、交付前逐条对一遍（28 条实机踩坑） |
 | `templates/` | 生成骨架时**直接复制**（都在 `templates/` 目录下）：`entry.view.html`、`entry.module.html`、`service.index.js`、`manifest.web.json`、`manifest.service.json` |
 | `xhub.d.ts` | 复制进用户项目换编辑器补全（扩展本身不 import 它） |
 
@@ -164,8 +165,10 @@ skill 的使用者手里通常只有**装好的 x-hub 应用** + 这个 skill �
 | 扩展共享存储（`get/set` 自动按扩展隔离；读别家用 `getFrom`） | `shared-storage` |
 | 广播事件给其它扩展 | `events` |
 | 打开外链（`xhub.openExternal`，默认应用内浏览器） | `open-url` |
+| 在扩展页面里用 `<iframe>` 嵌外部网站（站点导航 / 内嵌文档） | `embed-web` |
 | 推送右下角通知（`xhub.ui.notify`） | `notify` |
 | 主窗标题栏推小部件（`xhub.titlebar.*`，媒体控制 / 状态条） | `titlebar`（**仅常驻运行时展示**——引导用户开「常驻后台」，见 `surfaces.md`） |
+| 给 action 绑**全局快捷键**（`actions[].shortcut`）、或经 `xhub.shortcut.set/reset` 改键 | `shortcut`（声明即授权、用户可在设置里关；规矩与上限见 `manifest.md`「快捷键」节） |
 | service 后端（后端自己发请求、前端走 `service.request`） | **无需权限** |
 | service 后端未授权时给「去授权」入口（`xhub.openPermissions`） | **无需权限** |
 | 后端要**对外**监听（局域网 / `0.0.0.0`） | `network` |
@@ -225,7 +228,7 @@ skill 的使用者手里通常只有**装好的 x-hub 应用** + 这个 skill �
 
 ### Step 6 · 校验 + 交给用户真机跑
 
-生成后自己过一遍 `references/pitfalls.md`（24 条）与 `references/debug-deploy.md` 的自检清单，然后**必须**把这段操作指引给用户（这是唯一能看到真实效果的路）：
+生成后自己过一遍 `references/pitfalls.md`（28 条）与 `references/debug-deploy.md` 的自检清单，然后**必须**把这段操作指引给用户（这是唯一能看到真实效果的路）：
 
 > 1. 扩展中心 →「**我的扩展**」标签页 → 添加这个源码目录（须含 `manifest.json`）
 > 2. **添加即加载**（不需要任何开关）：打开扩展就能跑真机——**改代码约 1.5 秒自动重载**，可用真实数据；移除目录即撤销

@@ -6,7 +6,6 @@ import { useStore } from '../stores/workbench'
 import type { Todo, TodoOccurrence, TodoTag } from '../api/tauri'
 import { useTodoDrag } from '../composables/useTodoDrag'
 import { useTodoRestore, todoAttachmentSnapshot } from '../composables/useTodoRestore'
-import { useFocusTrap } from '../composables/useFocusTrap'
 import { sanitizeExportFilename } from '../utils/noteExport'
 import { buildTodosMarkdown, type TodoExportItem } from '../utils/todoExport'
 import { calendarCellLabel, calendarDayLabel, festivalOf } from '../utils/lunar'
@@ -19,6 +18,7 @@ import {
   doneAtLabel,
   doneMetaLabel,
   dueBadge,
+  exportMonthKeyOf,
   fmtDueFull,
   fmtHM,
   fmtServerTimeFull,
@@ -35,6 +35,7 @@ import {
 } from '../utils/todoSchedule'
 import TodoRow from './TodoRow.vue'
 import TodoEditDialog from './TodoEditDialog.vue'
+import TodoExportDialog, { type TodoExportOptions, type TodoExportScope } from './TodoExportDialog.vue'
 import ConfirmDialog from './ConfirmDialog.vue'
 import AppSelect from './AppSelect.vue'
 
@@ -783,14 +784,14 @@ async function completeOverdue() {
   showToast(ok === list.length ? `已处理 ${ok} 条逾期待办` : `已处理 ${ok}/${list.length} 条，其余没能完成，请重试`)
 }
 
-// ---- 一键导出（内容跟随当前「范围 + 标签 + 未完成/已完成」筛选，即列表正显示的数据；
-//      范围选「全部」时先弹一层选择：要不要连已完成/未完成一起全量导出） ----
+// ---- 一键导出（弹窗三维度：内容 未完成/已完成/全部 × 年月 × 格式 Markdown/Excel，
+//      外加「仅当前列表范围」勾选跟随视图的时间范围与标签筛选；2026-12-30 自「仅全部范围弹窗、
+//      仅 Markdown」改版，弹窗 UI 在 TodoExportDialog） ----
 
 const exporting = ref(false)
-/** 「全部」范围导出前的选项弹窗（三个出口：导出全部 / 仅当前筛选 / 取消） */
 const exportAsk = ref(false)
-const exportDialogRef = ref<HTMLElement | null>(null)
-useFocusTrap(exportAsk, exportDialogRef)
+/** 弹窗选项：打开时重置内容/年月/范围默认值，格式会话内记住（用户选定 Excel 后下次仍是 Excel） */
+const exportOpts = ref<TodoExportOptions>({ scope: 'all', month: '', format: 'markdown', limitView: false })
 
 /** 「全部待办」清单：不看范围/标签/未完成-已完成形态，全量顶级待办。
  *  已完成按完成时间倒序——「回顾上周做完了什么」直接读这段 */
@@ -806,62 +807,149 @@ const exportAllCount = computed(
   () => exportAllTodos.value.undone.length + exportAllTodos.value.done.length,
 )
 
-/** 导出按钮可用性：「全部」范围下即使当前形态筛空（如已完成 + 无已完成条目），
- *  只要还有待办就能走「导出全部」，不该被置灰挡死 */
-const canExport = computed(
-  () => visible.value.length > 0 || (horizon.value === 'all' && exportAllCount.value > 0),
-)
+/** 导出按钮可用性：还有待办就能导——弹窗里随时可切「全部」，不受当前形态/范围筛空影响 */
+const canExport = computed(() => exportAllCount.value > 0)
 
-/** 导出入口：非「全部」范围直接导出当前筛选；「全部」范围先问一句 */
-function requestExport() {
-  if (!isTauri() || exporting.value || !canExport.value) return
-  if (horizon.value === 'all') {
-    exportAsk.value = true
-    return
+/** 视图当前可引用的「列表范围」：时间范围非「全部」或带标签筛选才有意义（如「本周 · 标签：工作」） */
+const exportViewScope = computed(() => {
+  const horizonLabel =
+    horizon.value === 'all' ? '' : (HORIZONS.find((h) => h.key === horizon.value)?.label ?? '')
+  const names = allTags.value
+    .filter((t) => tagFilter.value.includes(t.id))
+    .map((t) => t.name)
+  const tagLabel = names.length ? `标签：${names.join('、')}` : ''
+  const parts = [horizonLabel, tagLabel].filter(Boolean)
+  return { active: parts.length > 0, horizonLabel, tagLabel, label: parts.join(' · ') }
+})
+
+/** 年月下拉：全部时间 + 全量待办里出现过的年月倒序。选项固定不随「内容」切换——
+ *  否则选中某月后它可能从列表里消失，想换月只能先切回「全部」 */
+const exportMonthOptions = computed(() => {
+  const keys = new Set<string>()
+  for (const t of [...exportAllTodos.value.undone, ...exportAllTodos.value.done]) {
+    const k = exportMonthKeyOf(t)
+    if (k) keys.add(k)
   }
-  void doExport(false)
+  return [
+    { value: '', label: '全部时间' },
+    ...[...keys].sort().reverse().map((k) => ({ value: k, label: exportMonthLabel(k) })),
+  ]
+})
+
+/** `YYYY-MM` → 「2026年11月」（月份去前导零） */
+function exportMonthLabel(key: string): string {
+  const [y, m] = key.split('-')
+  return `${y}年${Number(m)}月`
+}
+
+const EXPORT_SCOPE_TEXT: Record<TodoExportScope, string> = {
+  pending: '未完成',
+  done: '已完成',
+  all: '全部待办',
+}
+
+/** 当前弹窗选项下的导出数据（弹窗条数与真正导出同一份计算，所见即所得）：
+ *  条目池（全量 / 视图范围）→ 内容按状态切 → 年月过滤 → 分组。
+ *  分组统一口径：未完成按时间桶（置顶/逾期/今天/本周/本月/以后/无日期），已完成单独一组按完成时间倒序——
+ *  两类混在同一时间桶里读不出「做完了什么」 */
+const exportPlan = computed<{
+  groups: Array<{ label: string; items: TodoExportItem[] }>
+  total: number
+  /** 文件名里的范围段：内容 [+ 视图时间范围] [+ 年月] */
+  fileScope: string
+  meta: { scope: string; filters: string[] }
+}>(() => {
+  const { scope, month, limitView } = exportOpts.value
+  const useView = limitView && exportViewScope.value.active
+  const pool = useView
+    ? topTodos.value.filter((t) =>
+        hasTag(t)
+        && (t.done ? inDoneHorizon(t, horizon.value, today.value) : inHorizon(t, horizon.value, today.value)),
+      )
+    : [...exportAllTodos.value.undone, ...exportAllTodos.value.done]
+  const picked = pool.filter((t) => {
+    if (scope === 'pending' && t.done) return false
+    if (scope === 'done' && !t.done) return false
+    if (month && exportMonthKeyOf(t) !== month) return false
+    return true
+  })
+  const undone = picked.filter((t) => !t.done)
+  const doneMs = (t: Todo) => parseServerDate(t.completed_at)?.getTime() ?? 0
+  const done = picked.filter((t) => t.done).sort((a, b) => doneMs(b) - doneMs(a))
+  const buckets: Todo[][] = VIEW_GROUP_META.map(() => [])
+  for (const t of undone) buckets[viewGroupOf(t, today.value)].push(t)
+  const groups: Array<{ label: string; items: TodoExportItem[] }> = []
+  VIEW_GROUP_META.forEach((meta, i) => {
+    const items = buckets[i].slice().sort(compareByOrder)
+    if (items.length) groups.push({ label: meta.label, items: items.map((t) => toExportItem(t)) })
+  })
+  if (done.length) groups.push({ label: '已完成', items: done.map((t) => toExportItem(t)) })
+
+  const filters: string[] = []
+  if (useView) {
+    if (exportViewScope.value.horizonLabel) filters.push(exportViewScope.value.horizonLabel)
+    if (exportViewScope.value.tagLabel) filters.push(exportViewScope.value.tagLabel)
+  }
+  filters.push(DONE_FILTER_TEXT[scope])
+  const monthLabel = month ? exportMonthLabel(month) : ''
+  if (monthLabel) filters.push(monthLabel)
+  const fileParts = [EXPORT_SCOPE_TEXT[scope]]
+  if (useView && exportViewScope.value.horizonLabel) fileParts.push(exportViewScope.value.horizonLabel)
+  if (monthLabel) fileParts.push(monthLabel)
+  return {
+    groups,
+    total: picked.length,
+    fileScope: fileParts.join('_'),
+    meta: { scope: EXPORT_SCOPE_TEXT[scope], filters },
+  }
+})
+
+/** 导出入口：始终弹选项窗（内容 / 年月 / 格式 / 范围）。默认值跟随视图所见——
+ *  完成状态筛选是什么内容就选什么；视图带范围或标签时默认「仅当前列表范围」 */
+function openExport() {
+  if (!isTauri() || exporting.value || !canExport.value) return
+  exportOpts.value.scope =
+    doneFilter.value === 'pending' ? 'pending' : doneFilter.value === 'done' ? 'done' : 'all'
+  exportOpts.value.month = ''
+  exportOpts.value.limitView = exportViewScope.value.active
+  exportAsk.value = true
 }
 
 function closeExportAsk() {
   exportAsk.value = false
 }
 
-/** 弹窗 Esc 关闭（焦点陷阱只管 Tab；Esc 由使用者自己挂，与 ConfirmDialog 同一口径） */
-function onExportAskKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape') {
-    e.preventDefault()
-    closeExportAsk()
-  }
+/** 四象限文案：Excel「优先级」列四档全写（独立成列后第四档也要能筛）；行内徽标省略默认档 */
+const QUADRANT_EXPORT_TEXT: Record<number, string> = {
+  1: '重要紧急',
+  2: '重要不紧急',
+  3: '不重要紧急',
+  4: '不重要不紧急',
 }
-watch(exportAsk, (on) => {
-  if (typeof window === 'undefined') return
-  if (on) window.addEventListener('keydown', onExportAskKeydown)
-  else window.removeEventListener('keydown', onExportAskKeydown)
-})
-onBeforeUnmount(() => {
-  if (typeof window !== 'undefined') window.removeEventListener('keydown', onExportAskKeydown)
-})
 
 /** Todo → 导出条目。日期一律用绝对时间（「今天 18:00」写进文件就失去意义了）；
- *  创建时间必带且标注为「创建」，截止/完成/周期文案与行内一致，子待办递归带出 */
+ *  创建时间必带且标注为「创建」，截止/完成/周期文案与行内一致，子待办递归带出。
+ *  badges 给 Markdown 的圆括号，结构化字段（createdAt/dueAt/…）给 Excel 的独立列，两处文案同源 */
 function toExportItem(t: Todo): TodoExportItem {
   // 创建时间放第一位：它是每条待办都有的基线时间，先读到「什么时候提的这件事」，
   // 再看截止/完成才有对照。标签文案明写「创建」二字，避免与截止/完成混为一谈。
   const created = fmtServerTimeFull(t.created_at)
   const badges: string[] = [created ? `创建 ${created}` : '创建时间未知']
+  const completedAt = t.done ? fmtServerTimeFull(t.completed_at) : null
   if (t.done) {
     const done = doneAtLabel(t.completed_at, today.value)
     badges.push(done ? `已完成 ${done.full}` : '已完成')
   } else if (t.due_at != null) {
     badges.push(`截止 ${fmtDueFull(t.due_at)}`)
   }
-  if (t.quadrant === 1) badges.push('重要紧急')
-  else if (t.quadrant === 2) badges.push('重要不紧急')
-  else if (t.quadrant === 3) badges.push('不重要紧急')
+  const quadrant = QUADRANT_EXPORT_TEXT[t.quadrant]
+  if (t.quadrant >= 1 && t.quadrant <= 3 && quadrant) badges.push(quadrant)
+  let repeat: string | undefined
   if (t.repeat_mode !== 'once') {
     const rl = repeatLabel(t)
     const end = repeatEndLabel(t)
-    badges.push(end ? `${rl}（${end}）` : rl)
+    repeat = end ? `${rl}（${end}）` : rl
+    badges.push(repeat)
   }
   const tagNames = store
     .todoTagIds(t.id)
@@ -874,120 +962,75 @@ function toExportItem(t: Todo): TodoExportItem {
     tagNames,
     children: (kidsOf.value.get(t.id) ?? []).map((k) => toExportItem(k)),
     description: t.description.trim() || undefined,
+    createdAt: created ?? undefined,
+    dueAt: t.due_at != null ? fmtDueFull(t.due_at) : undefined,
+    completedAt: completedAt ?? undefined,
+    quadrant,
+    repeat,
   }
-}
-
-/** 「全部待办」的导出分组：未完成沿用视图分组（置顶/逾期/今天/本周/本月/以后/无日期），
- *  已完成单独一段按完成时间倒序——两类混在同一时间桶里读不出「做完了什么」 */
-function allExportGroups(): { groups: Array<{ label: string; items: TodoExportItem[] }>; count: number } {
-  const { undone, done } = exportAllTodos.value
-  const buckets: Todo[][] = VIEW_GROUP_META.map(() => [])
-  for (const t of undone) buckets[viewGroupOf(t, today.value)].push(t)
-  const groups: Array<{ label: string; items: TodoExportItem[] }> = []
-  VIEW_GROUP_META.forEach((meta, i) => {
-    const items = buckets[i].slice().sort(compareByOrder)
-    if (items.length) groups.push({ label: meta.label, items: items.map((t) => toExportItem(t)) })
-  })
-  if (done.length) groups.push({ label: '已完成', items: done.map((t) => toExportItem(t)) })
-  return { groups, count: undone.length + done.length }
-}
-
-/** 当前筛选下的导出分组：与列表同分段。默认态 = 未完成（按时间桶）+ 已完成（每桶前缀
- *  「已完成 ·」），与屏幕上的「横线分隔两段」保持一份口径；单选时沿用原分组标签 */
-function currentExportGroups(): Array<{ label: string; items: TodoExportItem[] }> {
-  const out: Array<{ label: string; items: TodoExportItem[] }> = []
-  const push = (gs: ReturnType<typeof groupTodos>, prefix = '') => {
-    for (const g of gs) {
-      out.push({
-        label: prefix ? `${prefix} · ${g.label}` : g.label,
-        items: g.items.map((t) => toExportItem(t)),
-      })
-    }
-  }
-  if (doneFilter.value !== 'done') push(pendingGroups.value)
-  if (doneFilter.value !== 'pending') {
-    push(doneGroups.value, doneFilter.value === 'all' ? '已完成' : '')
-  }
-  return out
 }
 
 /**
- * 导出为 Markdown → 保存对话框选路径 → 落盘。
- * `all = true`：全量导出（未完成 + 已完成，忽略范围/标签/形态筛选）；
- * `all = false`：跟随当前「范围 + 标签 + 未完成/已完成」筛选，与列表同一份时间锚
- * （有截止按截止，没截止按创建），已完成数据同样按这个口径落范围档。
+ * 导出确认：弹窗收起 → 保存对话框选路径 → 按格式落盘（Markdown 文本 / Excel base64 过桥）。
+ * 数据来自 exportPlan（与弹窗里显示的条数同一份计算）。
  */
-async function doExport(all: boolean) {
+async function doExport() {
   exportAsk.value = false
   if (!isTauri() || exporting.value) return
-  if (!all && !visible.value.length) return
-  if (all && !exportAllCount.value) return
   // 守卫覆盖**整个流程**（含保存对话框打开期间）：原先只在落盘阶段置 exporting，
   // 对话框开着时再点一次导出会叠出第二个同级对话框，用户不知道该关哪个。
   // 用 try/finally 统一复位，任何 return / 抛错路径都不会把按钮永久锁死。
   exporting.value = true
+  let reopen = false
   try {
-    await runExport(all)
+    reopen = await runExport()
   } finally {
     exporting.value = false
   }
+  // 保存对话框被取消：回到选项窗（用户多半是想换个内容/年月/格式再来），选项原样保留
+  if (reopen) exportAsk.value = true
 }
 
-/** 导出的主体（不含守卫）：调用方已确保单次执行、且会复位 exporting */
-async function runExport(all: boolean) {
+/** 导出的主体（不含守卫）：调用方已确保单次执行、且会复位 exporting。
+ *  返回 true 表示保存对话框没拿到路径（取消/打不开），调用方据此重开选项窗 */
+async function runExport(): Promise<boolean> {
   const now = new Date()
   const p2 = (n: number) => String(n).padStart(2, '0')
   const stamp = `${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日 ${p2(now.getHours())}:${p2(now.getMinutes())}`
+  const date = `${now.getFullYear()}-${p2(now.getMonth() + 1)}-${p2(now.getDate())}`
+  const { groups, total, fileScope, meta } = exportPlan.value
+  const excel = exportOpts.value.format === 'excel'
+  const ext = excel ? 'xlsx' : 'md'
 
-  let scopeLabel: string
-  let filters: string[]
-  let exportGroups: Array<{ label: string; items: TodoExportItem[] }>
-  let total: number
-
-  if (all) {
-    scopeLabel = '全部待办'
-    filters = ['未完成 + 已完成', '不限时间']
-    const built = allExportGroups()
-    exportGroups = built.groups
-    total = built.count
-  } else {
-    scopeLabel = HORIZONS.find((h) => h.key === horizon.value)?.label ?? '全部'
-    filters = [DONE_FILTER_TEXT[doneFilter.value]]
-    if (tagFilter.value.length) {
-      const names = allTags.value
-        .filter((t) => tagFilter.value.includes(t.id))
-        .map((t) => t.name)
-      if (names.length) filters.push(`标签：${names.join('、')}`)
-    }
-    exportGroups = currentExportGroups()
-    total = visible.value.length
-  }
-
-  const md = buildTodosMarkdown({ scope: scopeLabel, time: stamp, filters }, exportGroups)
   let path: string | null = null
   try {
     // 保存对话框走 Rust 侧命令（plugin-dialog 的 JS save() 在 dev 的 localhost 页面
     // 会被能力 ACL 拒绝且无任何反馈，表现为「点了没反应」；Rust 侧无此问题）
     path = await tauriApi.pickSavePath(
-      sanitizeExportFilename(
-        `待办导出_${scopeLabel}_${now.getFullYear()}-${p2(now.getMonth() + 1)}-${p2(now.getDate())}`,
-        'md',
-      ),
+      sanitizeExportFilename(`待办导出_${fileScope}_${date}`, ext),
+      { name: excel ? 'Excel 工作簿' : 'Markdown', ext },
     )
   } catch (e) {
     // 对话框都打不开必须明说，静默吞掉在用户眼里就是「点了没反应」
     showToast(`无法打开保存对话框：${typeof e === 'string' ? e : String(e)}`)
-    return
+    return true
   }
-  if (typeof path !== 'string' || !path) return
+  if (typeof path !== 'string' || !path) return true
   try {
-    await tauriApi.exportTodos(path, md)
+    if (excel) {
+      // exceljs 动态 import：与表格笔记同一分包口径，不把重依赖带进待办视图主 chunk
+      const { buildTodosXlsxBase64 } = await import('../utils/todoExportSheet')
+      await tauriApi.exportTodosFile(path, await buildTodosXlsxBase64({ ...meta, time: stamp }, groups))
+    } else {
+      await tauriApi.exportTodos(path, buildTodosMarkdown({ ...meta, time: stamp }, groups))
+    }
     // toast 只回显文件名：完整路径是用户刚在对话框里选的，全路径在窄面板下占满整行
     const fileName = path.split(/[\\/]/).pop() ?? path
     showToast(`已导出 ${total} 条 → ${fileName}`)
   } catch (e) {
     showToast(`导出失败：${typeof e === 'string' ? e : String(e)}`)
   }
+  return false
 }
 
 // ---- 加日记（内联输入框，与工作台日记卡同一交互习惯） ----
@@ -1187,8 +1230,8 @@ function onVirtualDown(e: PointerEvent) {
             type="button"
             class="tv-ghost"
             :disabled="!canExport || exporting"
-            :title="horizon === 'all' ? '导出待办（Markdown）：可选导出全部待办或仅当前筛选' : '导出当前范围与标签筛选下的待办（Markdown）'"
-            @click="requestExport"
+            title="导出待办：可选内容（未完成 / 已完成 / 全部）、年月与格式（Markdown / Excel）"
+            @click="openExport"
           >
             <Download :size="13" :stroke-width="2" />导出
           </button>
@@ -1314,8 +1357,8 @@ function onVirtualDown(e: PointerEvent) {
             type="button"
             class="tv-ghost"
             :disabled="!canExport || exporting"
-            :title="horizon === 'all' ? '导出待办（Markdown）：可选导出全部待办或仅当前筛选' : '导出当前范围与标签筛选下的待办（Markdown）'"
-            @click="requestExport"
+            title="导出待办：可选内容（未完成 / 已完成 / 全部）、年月与格式（Markdown / Excel）"
+            @click="openExport"
           >
             <Download :size="13" :stroke-width="2" />导出
           </button>
@@ -1781,36 +1824,19 @@ function onVirtualDown(e: PointerEvent) {
       @cancel="overdueConfirm = false"
     />
 
-    <!-- 「全部」范围导出前的选择弹窗：默认口径提示全量（含已完成/未完成、不限时间），
-         想只导当前筛选也能一键走另一条；两条出口都写明条数，避免导完才发现范围不对 -->
-    <Teleport to="body">
-      <div v-if="exportAsk" class="modal-mask" data-floating-surface @click.self="closeExportAsk">
-        <div ref="exportDialogRef" class="modal-card export-ask" role="dialog" aria-modal="true">
-          <h2 class="export-ask-title">导出待办</h2>
-          <p class="export-ask-msg">
-            当前范围是「全部」。是否导出<strong>所有待办</strong>——不限时间、未完成与已完成一起（共
-            {{ exportAllCount }} 条）？
-          </p>
-          <p class="export-ask-hint">
-            选「仅当前筛选」则只导出列表此刻显示的内容（{{ visible.length }} 条，含当前标签筛选）。
-          </p>
-          <div class="export-ask-foot">
-            <button type="button" class="export-ask-btn" @click="closeExportAsk">取消</button>
-            <button
-              type="button"
-              class="export-ask-btn"
-              :disabled="!visible.length"
-              @click="doExport(false)"
-            >
-              仅当前筛选（{{ visible.length }}）
-            </button>
-            <button type="button" class="export-ask-btn primary" @click="doExport(true)">
-              导出全部待办（{{ exportAllCount }}）
-            </button>
-          </div>
-        </div>
-      </div>
-    </Teleport>
+    <!-- 导出选项弹窗（内容 × 年月 × 格式 + 仅当前列表范围）：选项对象由这里持有，
+         exportPlan 据此实时算命中条数回传，导出动作也在这里执行 -->
+    <TodoExportDialog
+      v-model:options="exportOpts"
+      :visible="exportAsk"
+      :busy="exporting"
+      :month-options="exportMonthOptions"
+      :count="exportPlan.total"
+      :has-view-scope="exportViewScope.active"
+      :view-scope-label="exportViewScope.label"
+      @confirm="doExport"
+      @cancel="closeExportAsk"
+    />
   </section>
 </template>
 
@@ -2934,68 +2960,6 @@ function onVirtualDown(e: PointerEvent) {
 }
 .tq-tip {
   margin-left: auto;
-}
-
-/* ---- 「全部」范围导出的选择弹窗（复用全局 .modal-mask / .modal-card） ---- */
-.export-ask {
-  width: 420px;
-  padding: 20px 22px;
-}
-.export-ask-title {
-  margin: 0 0 10px;
-  font-size: 0.92rem;
-  font-weight: 700;
-  color: var(--text-1);
-}
-.export-ask-msg {
-  margin: 0;
-  font-size: 0.8rem;
-  line-height: 1.65;
-  color: var(--text-2);
-}
-.export-ask-msg strong {
-  color: var(--brand-500);
-  font-weight: 700;
-}
-.export-ask-hint {
-  margin: 8px 0 0;
-  font-size: 0.72rem;
-  line-height: 1.6;
-  color: var(--text-4);
-}
-.export-ask-foot {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 18px;
-}
-.export-ask-btn {
-  padding: 6px 13px;
-  font-size: 0.76rem;
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-md);
-  background: var(--bg-card-soft);
-  color: var(--text-2);
-  cursor: pointer;
-  transition: background 0.18s, color 0.18s, border-color 0.18s;
-}
-.export-ask-btn:hover:not(:disabled) {
-  color: var(--text-1);
-  border-color: var(--border-strong);
-}
-.export-ask-btn.primary {
-  background: var(--brand-500);
-  border-color: var(--brand-500);
-  color: #fff;
-  font-weight: 600;
-}
-.export-ask-btn.primary:hover:not(:disabled) {
-  color: #fff;
-  filter: brightness(1.06);
-}
-.export-ask-btn:disabled {
-  opacity: 0.45;
-  cursor: default;
 }
 
 </style>

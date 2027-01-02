@@ -157,6 +157,22 @@ pub struct AppConfig {
     /// 键为扩展 id，false = 该扩展声明的 AI 工具整体退出聚合清单（运行时审批三档照常兜底）
     #[serde(default)]
     pub agent_ext_tool_grants: std::collections::HashMap<String, bool>,
+    /// 长会话自动压缩（2026-12-30）：发消息前估算模型上下文的字符数，超过阈值就把
+    /// 「最近 `agent_compact_keep_turns` 轮之外」的完整 turn 交给当前模型摘要化（Claude Code
+    /// auto-compact / Codex 同款）。默认 80,000 字符：中文约 1 字≈1 token，给 128k 窗口留足
+    /// system prompt、34 个工具定义与本轮工具结果膨胀的余量；小窗口模型按比例调低，0 = 关闭
+    #[serde(default = "default_agent_compact_threshold_chars")]
+    pub agent_compact_threshold_chars: u32,
+    /// 压缩时原样保留的最近完整 turn 数（默认 3，下限 1）：近期对话与工具过程对当前任务最关键，
+    /// 本轮 user 消息所在的 turn 永远不进摘要
+    #[serde(default = "default_agent_compact_keep_turns")]
+    pub agent_compact_keep_turns: u32,
+    /// 回合预算（ADR 0018）：回合总超时秒数（默认 600）与累计 token 预算（默认 200,000；0 = 不限），
+/// 任一触顶即进入「末轮不下发工具强制收尾」。轮数上限另见 `turn::MAX_ROUNDS`（50）
+    #[serde(default = "default_agent_turn_timeout_secs")]
+    pub agent_turn_timeout_secs: u64,
+    #[serde(default = "default_agent_turn_token_budget")]
+    pub agent_turn_token_budget: i64,
     /// 隐藏窗口降低内存占用（默认开启）：窗口隐藏时把 WebView2 内存目标级别设为
     /// Low（弃缓存换页、脚本照常运行），显示前恢复 Normal。见 webview_mem.rs
     #[serde(default = "default_true")]
@@ -309,10 +325,17 @@ pub struct AppConfig {
     /// 隐藏时整个面板区域只渲染网页，返回速达走左侧导航）
     #[serde(default)]
     pub suda_panel_toolbar: bool,
-    /// 速达卡片/图标全局缩放档位（issue #37）：0.8 小 / 1.0 标准 / 1.2 大 / 1.4 特大。
+    /// 速达卡片/图标全局缩放档位（issue #37）：0.6 特小 / 0.8 小 / 1.0 标准 / 1.2 大 / 1.4 特大。
     /// 分区级可经 resource_zones.scale 覆盖（null = 跟随此全局值）
     #[serde(default = "one")]
     pub suda_icon_scale: f64,
+    /// 速达分区统一尺寸（卡片格数，issue #62）：顶部「分区尺寸」选择器写入并批量应用，
+    /// 新建分区也采用它；非法值经 normalize 钳到 1–12。分区仍可单独 resize 覆盖
+    #[serde(default = "default_suda_zone_cols")]
+    pub suda_zone_cols: i64,
+    /// 速达分区统一尺寸的行数（与 suda_zone_cols 配套）
+    #[serde(default = "default_suda_zone_rows")]
+    pub suda_zone_rows: i64,
     /// 工作台「最近使用」卡片的手动排序（资源 id 序，2026-12-16）：空 = 从未拖过，按启动
     /// 时间自动排；非空 = 列表里的条目固定为此顺序。纯前端读写经 save_config 整体落盘
     #[serde(default)]
@@ -519,6 +542,15 @@ fn default_notice_duration_ms() -> i64 {
     5000
 }
 
+/// 速达分区统一尺寸默认 3×2（卡片格数）
+fn default_suda_zone_cols() -> i64 {
+    3
+}
+
+fn default_suda_zone_rows() -> i64 {
+    2
+}
+
 fn default_chat_panel_opacity() -> f64 {
     1.0
 }
@@ -545,6 +577,22 @@ fn default_true() -> bool {
 
 fn default_agent_permission_mode() -> String {
     "ask".to_string()
+}
+
+fn default_agent_compact_threshold_chars() -> u32 {
+    80_000
+}
+
+fn default_agent_compact_keep_turns() -> u32 {
+    3
+}
+
+fn default_agent_turn_timeout_secs() -> u64 {
+    600
+}
+
+fn default_agent_turn_token_budget() -> i64 {
+    200_000
 }
 
 fn default_wallpaper_veil() -> f64 {
@@ -658,6 +706,10 @@ impl Default for AppConfig {
             agent_prompt_on_dangerous: false,
             agent_ext_tools_enabled: true,
             agent_ext_tool_grants: std::collections::HashMap::new(),
+            agent_compact_threshold_chars: default_agent_compact_threshold_chars(),
+            agent_compact_keep_turns: default_agent_compact_keep_turns(),
+            agent_turn_timeout_secs: default_agent_turn_timeout_secs(),
+            agent_turn_token_budget: default_agent_turn_token_budget(),
             webview_mem_low_on_hide: true,
             weather_city: String::new(),
             weather_lat: 0.0,
@@ -710,6 +762,8 @@ impl Default for AppConfig {
             sys_monitor_metrics: Vec::new(),
             suda_panel_toolbar: false,
             suda_icon_scale: 1.0,
+            suda_zone_cols: 3,
+            suda_zone_rows: 2,
             recent_manual_order: Vec::new(),
             recent_manual_at: 0,
             clipboard_image_enabled: true,
@@ -768,6 +822,7 @@ pub fn default_chat_models() -> Vec<ChatModelConfig> {
         api_key: String::new(),
         is_default: true,
         has_api_key: false,
+        supports_vision: false,
     }]
 }
 
@@ -828,6 +883,15 @@ fn normalize(config: &mut AppConfig) -> bool {
         changed = true;
     }
     if migrate_legacy_endpoints(config) {
+        changed = true;
+    }
+    // 速达分区统一尺寸：越界值钳到 1–12（手改 app.json / 旧版本迁移兜底）
+    if !(1..=12).contains(&config.suda_zone_cols) {
+        config.suda_zone_cols = config.suda_zone_cols.clamp(1, 12);
+        changed = true;
+    }
+    if !(1..=12).contains(&config.suda_zone_rows) {
+        config.suda_zone_rows = config.suda_zone_rows.clamp(1, 12);
         changed = true;
     }
     changed
@@ -1176,6 +1240,7 @@ mod tests {
                 api_key: String::new(),
                 is_default: true,
                 has_api_key: false,
+                supports_vision: false,
                 provider_name: "Disk".to_string(),
             }],
             chat_window_mode: true,

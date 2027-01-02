@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { BookOpen, Pencil, Plus, Trash2 } from '@lucide/vue'
 import type ChatPanel from './ChatPanel.vue'
 import type { ChatSession } from '../api/tauri'
+import WorkspaceSwitcher from './WorkspaceSwitcher.vue'
 
 /**
  * 「AI 助手」视图的左侧会话列表（自 ChatView 拆出，见约定 33）：
  * 宿主常驻的 chat-layer 容器里与唯一 ChatPanel 并排（view 形态才显示）。
  * 会话状态由 ChatPanel 自持（同一 SQLite），实例经 props 传入，这里只做列表交互；
+ * 顶部是工作区切换器（ADR 0018）：列表只显示当前工作区的会话，跨工作区找会话走全局搜索；
  * defineExpose 暴露的 ref 属性（sessions / activeSessionId）访问时自动解包。
  */
 
@@ -16,8 +18,40 @@ const props = defineProps<{
   panel: InstanceType<typeof ChatPanel> | null
 }>()
 
-const sessions = computed<ChatSession[]>(() => props.panel?.sessions ?? [])
+const sessions = computed<ChatSession[]>(() => props.panel?.visibleSessions ?? [])
 const activeSessionId = computed<number | null>(() => props.panel?.activeSessionId ?? null)
+const workspaces = computed(() => props.panel?.workspaces ?? [])
+const activeWorkspaceId = computed<number | null>(() => props.panel?.activeWorkspaceId ?? null)
+
+function onSwitchWorkspace(id: number) {
+  props.panel?.switchWorkspace(id)
+}
+function onCreateWorkspace() {
+  void props.panel?.createWorkspace()
+}
+function onOpenDir(id: number) {
+  void props.panel?.openWorkspaceDir(id)
+}
+function onRenameWorkspace(id: number, name: string) {
+  void props.panel?.renameWorkspace(id, name)
+}
+function onRelocateWorkspace(id: number) {
+  void props.panel?.relocateWorkspace(id)
+}
+function onDeleteWorkspace(id: number) {
+  void props.panel?.deleteWorkspace(id)
+}
+function onRebuildDefault() {
+  void props.panel?.rebuildDefaultWorkspaceDir()
+}
+
+// 重命名态跨工作区 / 会话消失时收起（避免 input 悬空指向不存在的会话）
+watch(sessions, (list) => {
+  if (renamingId.value !== null && !list.some((s) => s.id === renamingId.value)) {
+    renamingId.value = null
+    renameDraft.value = ''
+  }
+})
 
 function onNew() {
   void props.panel?.createSession()
@@ -49,6 +83,18 @@ function commitRename() {
 
 <template>
   <aside class="cv-side">
+    <WorkspaceSwitcher
+      class="cv-ws"
+      :workspaces="workspaces"
+      :model-value="activeWorkspaceId"
+      @update:model-value="onSwitchWorkspace"
+      @create="onCreateWorkspace"
+      @open-dir="onOpenDir"
+      @rename="onRenameWorkspace"
+      @relocate="onRelocateWorkspace"
+      @delete="onDeleteWorkspace"
+      @rebuild-default="onRebuildDefault"
+    />
     <button class="cv-new" type="button" @click="onNew">
       <Plus :size="14" :stroke-width="2" aria-hidden="true" />
       新建会话
@@ -90,7 +136,7 @@ function commitRename() {
           </span>
         </template>
       </div>
-      <p v-if="sessions.length === 0" class="cv-empty">还没有会话，点上方「新建会话」开始</p>
+      <p v-if="sessions.length === 0" class="cv-empty">当前工作区还没有会话，点上方「新建会话」开始</p>
     </div>
   </aside>
 </template>
@@ -108,6 +154,18 @@ function commitRename() {
   min-height: 0;
   /* 左/顶贴边（与速记等视图同口径），仅留右侧 10px 隔开面板、底部 12px */
   padding: 0 10px 12px 0;
+}
+/* 侧栏里的工作区切换器占满一行（头部形态是自适应宽）：类落在子组件单根上，按钮再撑满并加底色 */
+.cv-ws {
+  flex: none;
+  width: 100%;
+  max-width: none;
+}
+.cv-ws :deep(.ws-btn) {
+  justify-content: flex-start;
+  padding: 6px 8px;
+  border-color: var(--border-soft);
+  background: var(--bg-card-soft);
 }
 .cv-new {
   flex: none;

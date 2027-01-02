@@ -1,5 +1,5 @@
 use crate::models::NoteFolder;
-use rusqlite::{params, Connection, Result};
+use rusqlite::{params, Connection, OptionalExtension, Result};
 
 /// 笔记文件夹树（ADR 0015：单归属、可嵌套不限深度、删除不级联——子文件夹与笔记
 /// 在同一事务内上移一级，绝不满门抄斩；builtin=1 的「剪藏」不可改名/删除）。
@@ -43,6 +43,16 @@ pub fn exists(conn: &Connection, id: i64) -> Result<bool> {
         |r| r.get(0),
     )?;
     Ok(n > 0)
+}
+
+/// 内置文件夹按名字取 id（「AI 记忆」由 db.rs 种子保证存在；取不到 = 库未迁移，返回 None 让调用方降级）
+pub fn builtin_id_by_name(conn: &Connection, name: &str) -> Result<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM note_folders WHERE name = ?1 AND builtin = 1 LIMIT 1",
+        params![name],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 pub fn create(conn: &Connection, name: &str, parent_id: Option<i64>) -> Result<NoteFolder> {

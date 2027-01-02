@@ -2,6 +2,7 @@
 import { computed, inject, ref } from 'vue'
 import { Boxes, File as FileIcon, Globe, Settings2 } from '@lucide/vue'
 import { useStore } from '../stores/workbench'
+import { useSudaContextMenu } from '../composables/useSudaContextMenu'
 import {
   accentFor,
   CATEGORY_ICONS,
@@ -13,8 +14,9 @@ import {
   sudaCustomConfigured,
   sudaCustomItems,
 } from '../utils/sudaCustom'
-import { isTargetMissingError } from '../utils/launchError'
 import type { Resource } from '../api/tauri'
+import ContextMenu from './ContextMenu.vue'
+import SudaFormDialog, { type ResourceFormPayload } from './SudaFormDialog.vue'
 
 /**
  * 工作台「自定义速达」卡片（槽位 suda1..suda4，模块库各自独立条目）：
@@ -25,6 +27,9 @@ import type { Resource } from '../api/tauri'
  * 卡片支持长按 / 按住拖拽排序（2026-12-16，复用速达页的 useSudaDrag 指针实现）：
  * 落盘按来源分流——手动挑选 = 改配置里的 resource_ids；大类 / 小类 / 分区 = 全局 sort_order
  * 的子序列（与速达页同口径：这里拖一下，速达页对应筛选里的顺序同步变化，子集外的资源不动）。
+ *
+ * 条目右键菜单与速达页资源卡片同一份实现（useSudaContextMenu，2026-12-30）：打开 / 提权 / 所在位置 /
+ * 网页多开 / 移动到分区 / 编辑 / 删除逐项一致；「编辑」打开本卡片自己挂的资源表单弹窗。
  */
 const props = defineProps<{
   slotId: string
@@ -82,11 +87,11 @@ function dragStyleOf(r: Resource) {
 function onCardClick(r: Resource) {
   // 拎起过的那次 click 要吞掉，否则「想拖动排序，结果打开了程序」
   if (swallowClick()) return
-  void onOpen(r)
+  void openResource(r)
 }
 
 function onKeyActivate(r: Resource) {
-  void onOpen(r)
+  void openResource(r)
 }
 
 function itemStyle(r: Resource) {
@@ -98,39 +103,35 @@ function itemStyle(r: Resource) {
   }
 }
 
-async function onOpen(r: Resource) {
-  try {
-    await store.launchResource(r.id)
-  } catch (e) {
-    if (isTargetMissingError(e)) {
-      showToast(`找不到「${r.name}」对应的应用（可能已卸载或移动），可以删除这个条目`, {
-        label: '删除',
-        onClick: () => void onDelete(r),
-      })
-      return
-    }
-    showToast(`无法打开「${r.name}」：${String(e)}`)
-  }
+// ---- 右键菜单 + 「编辑」表单：菜单来自 useSudaContextMenu（与速达页同一份实现），
+//      点击启动 / 删除撤销也走它返回的 openResource / deleteResource，口径与速达页一致 ----
+const formVisible = ref(false)
+const editing = ref<Resource | null>(null)
+const { menu, openResourceMenu, openResource } = useSudaContextMenu({
+  onEdit: (r) => {
+    editing.value = r
+    formVisible.value = true
+  },
+})
+
+function onItemContext(e: MouseEvent, r: Resource) {
+  // 条目自带资源菜单，截断冒泡：否则工作台容器的「自定义布局」右键菜单会一起弹出、两层叠着
+  // （宿主只对 button/input/textarea 等让路，本条目是 div[role=button]）
+  e.stopPropagation()
+  void openResourceMenu(e, r)
 }
 
-async function onDelete(r: Resource) {
-  await store.removeResource(r.id)
-  showToast(`已删除「${r.name}」`, {
-    label: '撤销',
-    onClick: async () => {
-      await store.addResource({
-        kind: r.kind,
-        name: r.name,
-        target: r.target,
-        category: r.category,
-        icon: r.icon,
-        args: r.args,
-        zoneId: store.state.zones.some((z) => z.id === r.zone_id) ? r.zone_id : null,
-        isCommand: r.is_command,
-      })
-      showToast('已恢复')
-    },
-  })
+/** 表单提交：这里只有右键「编辑」一个入口，弹窗 editing 非空、载荷必带 id；保存成功才关窗 */
+async function onFormSubmit(payload: ResourceFormPayload) {
+  try {
+    if (payload.id != null) {
+      await store.editResource({ ...payload, id: payload.id })
+      showToast(`已更新「${payload.name}」`)
+    }
+    formVisible.value = false
+  } catch (e) {
+    showToast(`保存「${payload.name}」失败：${e instanceof Error ? e.message : String(e)}`)
+  }
 }
 </script>
 
@@ -167,6 +168,7 @@ async function onDelete(r: Resource) {
           :style="[itemStyle(r), dragStyleOf(r)]"
           @click="onCardClick(r)"
           @pointerdown="onCardPointerDown(r, $event)"
+          @contextmenu="onItemContext($event, r)"
           @dragstart.prevent
           @keydown.enter="onKeyActivate(r)"
           @keydown.space.prevent="onKeyActivate(r)"
@@ -214,6 +216,23 @@ async function onDelete(r: Resource) {
       <p class="sc-empty-title">还没配置内容</p>
       <p class="sc-empty-sub">点右上角设置，挑选应用 / 网页 / 文件放进来</p>
     </div>
+
+    <!-- 右键菜单：与速达页资源卡片同一份（ContextMenu 自带视口钳制与点击外部/Esc 关闭） -->
+    <ContextMenu
+      :visible="menu.visible"
+      :x="menu.x"
+      :y="menu.y"
+      :items="menu.items"
+      @close="menu.visible = false"
+    />
+    <!-- 右键「编辑」的资源表单弹窗（仅编辑态） -->
+    <SudaFormDialog
+      :visible="formVisible"
+      :editing="editing"
+      :prefill="null"
+      @close="formVisible = false"
+      @submit="onFormSubmit"
+    />
   </section>
 </template>
 

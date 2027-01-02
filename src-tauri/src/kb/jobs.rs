@@ -245,6 +245,10 @@ fn context_messages(title: &str, heading: &str, text: &str, prev: &str, next: &s
         tool_call_id: None,
         tool_name: None,
         tool_status: None,
+        hidden: false,
+        attachments: String::new(),
+        meta: None,
+        reasoning: None,
         created_at: String::new(),
     };
     let system = "你是知识库检索助手。请为给定资料片段写一段 50–100 字的上下文说明，供检索使用。\
@@ -499,7 +503,7 @@ mod tests {
         c.chat_models = vec![crate::models::ChatModelConfig {
             id: "a".into(), name: "A".into(), base_url: "https://a.invalid/v1".into(),
             model: "a-model".into(), api_key: String::new(), is_default: true, has_api_key: false,
-            provider_name: "A".into(),
+            provider_name: "A".into(), supports_vision: false,
         }];
         assert_eq!(pick_context_model(&c).unwrap().id, "a");
         c.knowledge_context_model = "nope".into();

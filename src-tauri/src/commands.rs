@@ -5676,6 +5676,25 @@ pub fn set_chat_session_kb_scope(
     chat::set_session_kb_scope(&conn, session_id, json.as_deref()).map_err(err_str)
 }
 
+/// 会话级推理等级：'' = 跟随模型配置；off / low / medium / high = 覆盖模型思考模式。
+/// 非法值回落 ''（跟随模型；不报错，避免前端残余值把会话卡死）。
+#[tauri::command]
+pub fn set_chat_session_thinking_mode(
+    state: State<'_, DbState>,
+    session_id: i64,
+    thinking_mode: Option<String>,
+) -> Result<ChatSession, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let mode = match thinking_mode.as_deref().map(str::trim) {
+        Some("off") => "off",
+        Some("low") => "low",
+        Some("medium") => "medium",
+        Some("high") => "high",
+        _ => "",
+    };
+    chat::set_session_thinking_mode(&conn, session_id, mode).map_err(err_str)
+}
+
 /// 会话消息列表（按时间正序）
 #[tauri::command]
 pub fn list_chat_messages(
@@ -6151,7 +6170,11 @@ pub async fn send_chat_message(
 
     // 4) 解析模型配置：平台额度走「一个入口 + 多模型负载切换」，自备供应商精确命中（见 pick_chat_model）
     let models = config::load().chat_models;
-    let model = pick_chat_model(&models, &session.model_name)?;
+    let mut model = pick_chat_model(&models, &session.model_name)?;
+    // 会话级推理等级覆盖模型配置（'' = 跟随模型配置）
+    if !session.thinking_mode.trim().is_empty() {
+        model.thinking_mode = session.thinking_mode.clone();
+    }
     if crate::chat::is_platform_model(&model) {
         // 平台请求的实际模型是负载切换选出来的，落日志便于排查「这次用的是哪个模型」
         log::info!("平台额度请求使用模型: {}", model.model);
@@ -6683,7 +6706,11 @@ pub async fn send_agent_message(
     // 2) 模型配置 + 权限档：对话框快捷切换优先；未传时读持久默认档（非法值回落安全默认 ask）
     // 知识库问答固定只读档：只读工具可用、不触发审批弹窗（提示词不能替代这道权限闸）。
     let cfg = config::load();
-    let model = pick_chat_model(&cfg.chat_models, &session.model_name)?;
+    let mut model = pick_chat_model(&cfg.chat_models, &session.model_name)?;
+    // 会话级推理等级覆盖模型配置（'' = 跟随模型配置）
+    if !session.thinking_mode.trim().is_empty() {
+        model.thinking_mode = session.thinking_mode.clone();
+    }
     let mut mode = permission_mode
         .as_deref()
         .and_then(crate::agent::approval::PermissionMode::from_param)

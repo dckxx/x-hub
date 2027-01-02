@@ -1565,6 +1565,7 @@ pub fn run() {
             commands::rename_chat_session,
             commands::set_chat_session_model,
             commands::set_chat_session_kb_scope,
+            commands::set_chat_session_thinking_mode,
             commands::list_chat_messages,
             commands::send_chat_message,
     commands::send_agent_message,

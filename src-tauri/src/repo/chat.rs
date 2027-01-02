@@ -3,7 +3,7 @@ use crate::repo::now;
 use rusqlite::{params, Connection, OptionalExtension, Result};
 
 const SESSION_COLS: &str =
-    "id, title, model_name, created_at, updated_at, tokens_input, tokens_output, tokens_cache_read, tokens_reasoning, elapsed_ms, kb_scope, compacted_summary, compacted_before_msg_id, workspace_id, memory_note_id, kind";
+    "id, title, model_name, created_at, updated_at, tokens_input, tokens_output, tokens_cache_read, tokens_reasoning, elapsed_ms, kb_scope, compacted_summary, compacted_before_msg_id, workspace_id, memory_note_id, kind, thinking_mode";
 
 const MESSAGE_COLS: &str =
     "id, session_id, turn_id, role, content, tool_calls, tool_call_id, tool_name, tool_status, hidden, attachments, meta, reasoning, created_at";
@@ -82,6 +82,15 @@ pub fn set_session_kb_scope(conn: &Connection, id: i64, scope: Option<&str>) -> 
     conn.execute(
         "UPDATE chat_sessions SET kb_scope = ?1 WHERE id = ?2",
         params![scope, id],
+    )?;
+    get_session(conn, id)
+}
+
+/// 会话级推理等级（'' = 跟随模型配置）。不改 updated_at：切等级不应把会话顶到列表最前。
+pub fn set_session_thinking_mode(conn: &Connection, id: i64, mode: &str) -> Result<ChatSession> {
+    conn.execute(
+        "UPDATE chat_sessions SET thinking_mode = ?1 WHERE id = ?2",
+        params![mode, id],
     )?;
     get_session(conn, id)
 }
@@ -413,6 +422,7 @@ fn row_to_session(row: &rusqlite::Row) -> Result<ChatSession> {
         workspace_id: row.get(13)?,
         memory_note_id: row.get(14)?,
         kind: row.get(15)?,
+        thinking_mode: row.get(16)?,
     })
 }
 
@@ -472,6 +482,19 @@ mod tests {
         assert_eq!(s.kind, "kb");
         assert_eq!(get_session(&conn, s.id).unwrap().kind, "kb");
         assert_eq!(list_sessions(&conn).unwrap()[0].kind, "kb");
+    }
+
+    #[test]
+    fn session_thinking_mode_roundtrip() {
+        // 会话级推理等级：'' = 跟随模型配置；off / low / medium / high = 覆盖模型思考模式
+        let conn = setup();
+        let s = create_session(&conn, "测试", "DeepSeek").unwrap();
+        assert_eq!(s.thinking_mode, "");
+        let upd = set_session_thinking_mode(&conn, s.id, "high").unwrap();
+        assert_eq!(upd.thinking_mode, "high");
+        assert_eq!(get_session(&conn, s.id).unwrap().thinking_mode, "high");
+        let upd = set_session_thinking_mode(&conn, s.id, "").unwrap();
+        assert_eq!(upd.thinking_mode, "");
     }
 
     #[test]

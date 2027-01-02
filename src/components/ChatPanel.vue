@@ -12,6 +12,7 @@ import { artifactsTitle, artifactsTotals, groupTurns, restoreCards, turnStatusTe
 import { parseTimestamp } from '../utils/time'
 import AppSelect from './AppSelect.vue'
 import KbScopeSwitcher from './KbScopeSwitcher.vue'
+import ModelSelector from './ModelSelector.vue'
 import WorkspaceSwitcher from './WorkspaceSwitcher.vue'
 
 const props = defineProps<{
@@ -193,6 +194,8 @@ const models = ref<ChatModelConfig[]>([])
 // 平台模型清单后台对账（chat-models-changed）的监听注销句柄
 let unlistenModelsChanged: UnlistenFn | null = null
 const selectedModel = ref('')
+// 会话级推理等级：'' = 默认（跟随模型配置）；'off' | 'low' | 'medium' | 'high' = 覆盖模型思考模式
+const thinkingMode = ref('')
 const bodyEl = ref<HTMLElement | null>(null)
 const inputEl = ref<HTMLTextAreaElement | null>(null)
 // 内容区不在底部时显示「跳到底部」按钮
@@ -895,6 +898,7 @@ async function openSession(id: number) {
   if (activeSessionId.value !== id) return
   messages.value = msgs
   kbScope.value = parseKbScope(s?.kb_scope ?? null)
+  thinkingMode.value = (s?.thinking_mode ?? '').trim()
   void hydrateKbSources()
   // 新会话的时间线只挂挂起审批（历史回合的工具过程由分组 computed 从落库消息还原）。
   // activeTurnId 不清：切走的会话若回合仍在跑，回来后停止键要接得上
@@ -956,6 +960,7 @@ async function deleteSession(id: number) {
     turnTasks.value = []
     streamingContent.value = ''
     kbScope.value = null
+    thinkingMode.value = ''
     streamingReasoning.value = ''
     reasoningView.value = ''
     const first = visibleSessions.value[0]
@@ -1099,6 +1104,20 @@ async function switchModel(name: string) {
 
 function openModelSettings() {
   emit('open-model-settings')
+}
+
+/** 会话级推理等级：'' = 默认（跟随模型配置）；off / low / medium / high = 覆盖模型思考模式 */
+async function setThinkingMode(v: string) {
+  const sid = activeSessionId.value
+  if (!sid) return
+  try {
+    const s = await tauriApi.setChatSessionThinkingMode(sid, v || null)
+    const i = sessions.value.findIndex((x) => x.id === s.id)
+    if (i >= 0) sessions.value = sessions.value.map((x) => (x.id === s.id ? s : x))
+    thinkingMode.value = (s.thinking_mode ?? '').trim()
+  } catch (e) {
+    showToast(`设置推理等级失败：${String(e)}`)
+  }
 }
 
 // ---- 发送 ----
@@ -2469,18 +2488,17 @@ defineExpose({
             @update:model-value="onKbScopeSelect"
           />
         </div>
-        <!-- 右组：模型选择（纯文字 + 下拉箭头，靠右） -->
+        <!-- 右组：模型 + 推理等级（点击弹出菜单：模型 / 推理等级） -->
         <div class="model-sel">
           <span class="dotg" :class="{ off: !selectedReady }" :title="readyHint"></span>
-          <AppSelect
+          <ModelSelector
             v-if="hasModels"
-            class="model-app-select"
             :model-value="selectedModel"
             :options="modelOptions"
-            :menu-min-width="260"
+            :thinking-mode="thinkingMode"
             :disabled="sending"
-            aria-label="选择模型"
             @update:model-value="switchModel"
+            @update:thinking-mode="setThinkingMode"
           />
           <span v-else class="model-empty" @click="openModelSettings">未配置，去设置</span>
         </div>
@@ -2743,21 +2761,6 @@ defineExpose({
   padding: 0;
   max-width: 260px;
   min-width: 0;
-}
-/* AppSelect 根是 fragment，父级 scoped class 落不到触发器上，用 :deep() 穿透（DESIGN.md §5）。
-   穿透后特异性已高于组件自身的 .app-select-trigger，不需要 !important。 */
-.model-sel :deep(.model-app-select) {
-  height: 24px;
-  min-height: 24px;
-  padding: 0 4px;
-  border: none;
-  background: transparent;
-  font-size: 0.78rem;
-  width: auto;
-  max-width: 200px;
-}
-.model-sel :deep(.model-app-select:hover) {
-  background: var(--bg-card-soft);
 }
 /* 权限档（左组）：盾牌图标 + 纯文字下拉，参考图样式 */
 .perm-sel {

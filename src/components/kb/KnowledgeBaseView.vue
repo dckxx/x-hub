@@ -258,7 +258,8 @@ async function refreshCollections() {
     console.warn('读取知识库集合失败', e)
   }
 }
-const docsTruncated = ref(false)
+const DOC_PAGE_SIZE = 200
+const hasMoreDocs = ref(false)
 let disposed = false
 let detailSeq = 0
 
@@ -274,15 +275,41 @@ async function refreshDocs() {
       kind: kind.value === 'all' ? null : kind.value,
       status: statusFilter.value,
       query: query.value.trim() || null,
-      limit: 1000,
+      limit: DOC_PAGE_SIZE,
+      offset: 0,
     })
     if (seq === docsSeq) {
       documents.value = list
-      docsTruncated.value = list.length >= 1000
+      hasMoreDocs.value = list.length >= DOC_PAGE_SIZE
       // 列表变化（筛选 / 搜索 / 删除）后，清掉已不在列表里的选择
       selectedDocIds.value = selectedDocIds.value.filter((id) => list.some((d) => d.id === id))
       moveMenuOpen.value = false
     }
+  } catch (e) {
+    if (seq === docsSeq) showToast(`读取资料列表失败：${String(e)}`)
+  } finally {
+    if (seq === docsSeq) loadingDocs.value = false
+  }
+}
+/** 加载下一批资料（分页累积；当前筛选不变） */
+async function loadMoreDocs() {
+  if (!isTauri() || loadingDocs.value || !hasMoreDocs.value) return
+  const seq = ++docsSeq
+  loadingDocs.value = true
+  try {
+    const filter = activeFilter.value === 'recent' || activeFilter.value === 'favorite' || activeFilter.value === 'uncategorized' ? activeFilter.value : null
+    const list = await tauriApi.kbDocumentsList({
+      collectionId: activeFilter.value === 'collection' ? activeCollectionId.value : null,
+      filter,
+      kind: kind.value === 'all' ? null : kind.value,
+      status: statusFilter.value,
+      query: query.value.trim() || null,
+      limit: DOC_PAGE_SIZE,
+      offset: documents.value.length,
+    })
+    if (seq !== docsSeq) return
+    documents.value = [...documents.value, ...list]
+    hasMoreDocs.value = list.length >= DOC_PAGE_SIZE
   } catch (e) {
     if (seq === docsSeq) showToast(`读取资料列表失败：${String(e)}`)
   } finally {
@@ -334,6 +361,21 @@ function onKind(v: 'all' | 'file' | 'url' | 'note') {
 function onQueryInput() {
   if (searchTimer) window.clearTimeout(searchTimer)
   searchTimer = window.setTimeout(() => void refreshDocs(), 260)
+}
+/** 搜索框回车：清掉防抖定时器再立即刷新（避免 input 防抖与回车各发一次请求） */
+function onSearchEnter() {
+  if (searchTimer) {
+    window.clearTimeout(searchTimer)
+    searchTimer = undefined
+  }
+  void refreshDocs()
+}
+/** 批量移动菜单：点击菜单外关闭 */
+function onDocMouseDown(e: MouseEvent) {
+  if (!moveMenuOpen.value) return
+  const t = e.target as HTMLElement | null
+  if (t?.closest('.kb-batch-move')) return
+  moveMenuOpen.value = false
 }
 function onStatusFilter(s: string | null) {
   statusFilter.value = statusFilter.value === s ? null : s
@@ -847,6 +889,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
 onMounted(async () => {
   disposed = false
   window.addEventListener('keydown', onGlobalKeydown, true)
+  document.addEventListener('mousedown', onDocMouseDown)
   if (!isTauri()) {
     loadingInitial.value = false
     return
@@ -888,6 +931,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   disposed = true
   window.removeEventListener('keydown', onGlobalKeydown, true)
+  document.removeEventListener('mousedown', onDocMouseDown)
   if (refreshTimer) window.clearTimeout(refreshTimer)
   if (searchTimer) window.clearTimeout(searchTimer)
   unlistenKb?.()
@@ -922,7 +966,7 @@ defineExpose({
         <div class="kb-head-actions">
           <label class="kb-search">
             <Search :size="14" :stroke-width="2" aria-hidden="true" />
-            <input v-model="query" type="search" placeholder="搜索资料标题…" aria-label="搜索资料" @input="onQueryInput" @keydown.enter="refreshDocs" />
+            <input v-model="query" type="search" placeholder="搜索资料标题…" aria-label="搜索资料" @input="onQueryInput" @keydown.enter="onSearchEnter" />
           </label>
           <button type="button" class="kb-btn ghost" title="检索测试（不调用生成模型、不花 AI 额度）" @click="openTest">
             <Search :size="13" />
@@ -1021,7 +1065,6 @@ defineExpose({
           </div>
 
           <div class="kb-doc-list" :aria-busy="loadingDocs">
-            <div v-if="docsTruncated" class="kb-truncate-tip">资料较多，仅显示前 1000 份（可用搜索或筛选缩小范围）</div>
             <div v-if="loadingInitial" class="kb-empty">
               <Loader2 :size="22" class="kb-spin" />
               <p>正在加载知识库…</p>
@@ -1079,6 +1122,11 @@ defineExpose({
                 </span>
               </div>
             </template>
+            <div v-if="hasMoreDocs && !loadingInitial" class="kb-more">
+              <button type="button" class="kb-btn ghost" :disabled="loadingDocs" @click="loadMoreDocs">
+                {{ loadingDocs ? '加载中…' : `加载更多（已显示 ${documents.length} 份）` }}
+              </button>
+            </div>
           </div>
           <div class="kb-drop-hint">
             <Upload :size="13" aria-hidden="true" />
@@ -1435,7 +1483,7 @@ defineExpose({
 .kb-clear-btn { border: none; background: transparent; color: var(--brand-500); font-size: 11.5px; cursor: pointer; padding: 2px 4px; }
 .kb-clear-btn:hover { text-decoration: underline; }
 .kb-doc-list { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 10px 8px; }
-.kb-truncate-tip { padding: 6px 10px; font-size: 11.5px; color: var(--text-3); }
+.kb-more { display: flex; justify-content: center; padding: 8px 0 4px; }
 .kb-doc-row { display: flex; align-items: center; gap: 11px; min-height: 62px; padding: 9px 8px; border-radius: 10px; cursor: pointer; outline: none; }
 .kb-doc-row + .kb-doc-row { border-top: 1px solid color-mix(in srgb, var(--border-soft) 72%, transparent); }
 .kb-doc-row:hover, .kb-doc-row:focus-visible { background: var(--bg-card-soft); border-color: transparent; }

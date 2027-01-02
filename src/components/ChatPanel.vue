@@ -642,9 +642,14 @@ async function loadKbMeta() {
   }
 }
 function scheduleKbMeta() {
+  // 没用知识库就不拉集合 / 文档 / 向量状态（首次开启知识库时由 watch(kbOn) 触发加载）
+  if (!kbOn.value) return
   if (kbReloadTimer) window.clearTimeout(kbReloadTimer)
   kbReloadTimer = window.setTimeout(() => void loadKbMeta(), 400)
 }
+watch(kbOn, (v) => {
+  if (v) void loadKbMeta()
+})
 
 async function setKbScope(scope: KbScope | null) {
   if (sending.value) return
@@ -1940,7 +1945,9 @@ onMounted(async () => {
   }
   // 工作区先于会话：visibleSessions 依赖当前工作区，首开默认会话才不会挑到别的工作区
   await loadWorkspaces()
-  await Promise.all([loadSessions(), loadModels(), loadKbMeta()])
+  await Promise.all([loadSessions(), loadModels()])
+  // 知识库元信息延迟到首次开启知识库时再拉（watch(kbOn)）；当前会话已是知识库会话时立刻补拉
+  if (kbOn.value) void loadKbMeta()
   // 模型配置落盘后刷新，两个触发源（约定 33）：① 平台模型清单后台对账（服务端加减模型）；
   // ② 设置页保存供应商 / 切换平台额度开关（`save_chat_models`，2026-12-15 修「增删改供应商后
   // 下拉仍是历史数据」——此前只有 ① 广播，本组件的 models 是私有快照、不读 store）。

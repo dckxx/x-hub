@@ -82,6 +82,7 @@ async function run() {
   if (loading.value) return
   loading.value = true
   error.value = ''
+  outcome.value = null
   try {
     const kws = parseKeywords(keywords.value)
     outcome.value = await tauriApi.kbDebugSearch({

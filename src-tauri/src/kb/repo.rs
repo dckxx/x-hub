@@ -305,16 +305,19 @@ pub fn delete_document(conn: &Connection, id: i64) -> Result<Option<String>> {
 /// 批量移出知识库：返回 (删除的文档数, 被删文档的 file_path 列表)。
 /// 与单删同一口径：外键级联删 kb_chunks / kb_vectors，触发器清 FTS。
 pub fn delete_documents(conn: &Connection, ids: &[i64]) -> Result<(usize, Vec<String>)> {
+    // 整批一个事务：中途失败全部回滚（不会留下删了一半的资料）
+    let tx = conn.unchecked_transaction()?;
     let mut files = Vec::new();
     let mut deleted = 0usize;
     for &id in ids {
-        if let Some(rel) = delete_document(conn, id)? {
+        if let Some(rel) = delete_document(&tx, id)? {
             deleted += 1;
             if !rel.trim().is_empty() {
                 files.push(rel);
             }
         }
     }
+    tx.commit()?;
     Ok((deleted, files))
 }
 
@@ -576,7 +579,8 @@ pub fn next_vector_job(conn: &Connection) -> Result<Option<i64>> {
 
 pub fn next_context_job(conn: &Connection) -> Result<Option<i64>> {
     conn.query_row(
-        "SELECT id FROM kb_documents WHERE status = 'ready' AND context_state = 'pending' ORDER BY id ASC LIMIT 1",
+        // 按 updated_at 轮转：大文档分批让出后重新排队，不会一直霸占 worker 饿死其它文档
+        "SELECT id FROM kb_documents WHERE status = 'ready' AND context_state = 'pending' ORDER BY updated_at ASC, id ASC LIMIT 1",
         [],
         |r| r.get(0),
     )
@@ -835,9 +839,12 @@ pub fn reset_all_ready_for_reindex(conn: &Connection) -> Result<usize> {
         let rows = stmt.query_map([], |r| r.get(0))?;
         rows.collect::<Result<Vec<_>>>()?
     };
+    // 整批一个事务：失败可回滚，不会留下索引清了一半的文档
+    let tx = conn.unchecked_transaction()?;
     for id in &ids {
-        reset_for_reindex(conn, *id)?;
+        reset_for_reindex(&tx, *id)?;
     }
+    tx.commit()?;
     Ok(ids.len())
 }
 

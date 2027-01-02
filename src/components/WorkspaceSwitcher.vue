@@ -68,6 +68,7 @@ function observeBtn() {
 function toggle() {
   if (open.value) {
     open.value = false
+    stopObserveBtn()
     return
   }
   void openMenu()
@@ -108,11 +109,13 @@ function onDocMouseDown(e: MouseEvent) {
   const t = e.target as Node
   if (popRef.value?.contains(t) || btnRef.value?.contains(t)) return
   open.value = false
+  stopObserveBtn()
 }
 
 function pick(id: number) {
   if (id !== props.modelValue) emit('update:modelValue', id)
   open.value = false
+  stopObserveBtn()
 }
 
 function startRename(w: Workspace) {

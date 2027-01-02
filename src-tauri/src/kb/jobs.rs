@@ -348,6 +348,9 @@ async fn process_context(app: &tauri::AppHandle, doc_id: i64) -> Result<(), Stri
     };
 
     let mut first_error: Option<String> = None;
+    // 每批最多生成 4 块就让出 worker：大文档的上下文任务不再一次性占住唯一 worker，
+    // 剩余块仍为 pending，按 updated_at 轮转继续（见 repo::next_context_job）
+    let mut done = 0usize;
     let total = chunks.len();
     for (i, c) in chunks.iter().enumerate() {
         // 每块处理前以库里的当前状态为准：块被删除 / 重索引（id 已换）就放弃本轮；
@@ -401,6 +404,10 @@ async fn process_context(app: &tauri::AppHandle, doc_id: i64) -> Result<(), Stri
                     return Ok(());
                 }
                 repo::update_context_prefix(&conn, c.id, &prefix).map_err(|e| e.to_string())?;
+                done += 1;
+                if done >= 4 {
+                    break;
+                }
             }
             Err(e) => {
                 first_error = Some(e);

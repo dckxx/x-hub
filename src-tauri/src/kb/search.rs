@@ -553,16 +553,19 @@ fn prepare(conn: &Connection, req: SearchRequest, cfg: &AppConfig) -> Result<Pre
     let embed_cfg_id = crate::embedding::current_model_key(cfg);
     let mut embed_cfg: Option<EmbedCfg> = None;
     let mut vector_rows: Vec<VectorRow> = Vec::new();
-    if let (Some(key), true) = (embed_cfg_id.as_deref(), crate::embedding::is_ready(cfg)) {
-        if let Some(dim) = cfg.embedding_dim.filter(|d| *d > 0) {
-            embed_cfg = Some(EmbedCfg {
-                base_url: cfg.embedding_base_url.trim().to_string(),
-                model: cfg.embedding_model.trim().to_string(),
-                dim,
-                api_key: crate::chat::api_key_for_provider(&cfg.embedding_provider_name, &cfg.embedding_base_url)
-                    .or_else(crate::embedding::get_api_key),
-            });
-            vector_rows = load_vectors(conn, &scope_info, key)?;
+    // 纯关键词检索（没有语义查询）不加载全部向量：省掉大库的 BLOB 读取与反序列化
+    if semantic_query.is_some() {
+        if let (Some(key), true) = (embed_cfg_id.as_deref(), crate::embedding::is_ready(cfg)) {
+            if let Some(dim) = cfg.embedding_dim.filter(|d| *d > 0) {
+                embed_cfg = Some(EmbedCfg {
+                    base_url: cfg.embedding_base_url.trim().to_string(),
+                    model: cfg.embedding_model.trim().to_string(),
+                    dim,
+                    api_key: crate::chat::api_key_for_provider(&cfg.embedding_provider_name, &cfg.embedding_base_url)
+                        .or_else(crate::embedding::get_api_key),
+                });
+                vector_rows = load_vectors(conn, &scope_info, key)?;
+            }
         }
     }
     // 向量池的元数据先放进 metas，后面统一按 chunk id 取

@@ -277,7 +277,7 @@ fn write_kb_file(rel_name: &str, bytes: &[u8]) -> Result<String, String> {
 }
 
 fn add_one_file(
-    conn: &rusqlite::Connection,
+    state: &DbState,
     path: &str,
     collection_id: Option<i64>,
     result: &mut KbAddResult,
@@ -320,13 +320,22 @@ fn add_one_file(
             return;
         }
     };
-    if let Ok(Some(dup)) = repo::find_by_hash(conn, &hash) {
-        result.duplicates.push(KbAddDuplicate {
-            source,
-            document_id: dup.id,
-            title: dup.title,
-        });
-        return;
+    {
+        let conn = match state.0.lock() {
+            Ok(c) => c,
+            Err(e) => {
+                result.errors.push(KbAddError { source, error: format!("数据库不可用：{e}") });
+                return;
+            }
+        };
+        if let Ok(Some(dup)) = repo::find_by_hash(&conn, &hash) {
+            result.duplicates.push(KbAddDuplicate {
+                source,
+                document_id: dup.id,
+                title: dup.title,
+            });
+            return;
+        }
     }
     let rel_name = format!("{hash}.{ext}");
     if let Err(e) = std::fs::copy(p, super::files_dir().join(&rel_name)) {
@@ -350,9 +359,21 @@ fn add_one_file(
         size_bytes: meta.len() as i64,
         content_hash: hash,
     };
-    match repo::insert_document(conn, &new_doc) {
+    let conn = match state.0.lock() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(super::files_dir().join(&rel_name));
+            result.errors.push(KbAddError { source, error: format!("数据库不可用：{e}") });
+            return;
+        }
+    };
+    match repo::insert_document(&conn, &new_doc) {
         Ok(id) => result.doc_ids.push(id),
-        Err(e) => result.errors.push(KbAddError { source, error: format!("写入数据库失败：{e}") }),
+        Err(e) => {
+            // 入库失败：清掉刚复制的副本，避免留下无人引用的孤儿文件
+            let _ = std::fs::remove_file(super::files_dir().join(&rel_name));
+            result.errors.push(KbAddError { source, error: format!("写入数据库失败：{e}") });
+        }
     }
 }
 
@@ -367,9 +388,10 @@ pub async fn kb_add_files(
     {
         let conn = state.0.lock().map_err(err_str)?;
         valid_collection(&conn, collection_id)?;
-        for path in &paths {
-            add_one_file(&conn, path, collection_id, &mut result);
-        }
+    }
+    for path in &paths {
+        // 重活（SHA-256、复制大文件）在 DB 锁外做，只在查重 / 入库时短暂加锁
+        add_one_file(&state, path, collection_id, &mut result);
     }
     if !result.doc_ids.is_empty() {
         super::jobs::kick(app.clone());
@@ -442,49 +464,53 @@ pub async fn kb_add_url(
     {
         let conn = state.0.lock().map_err(err_str)?;
         valid_collection(&conn, collection_id)?;
-        let bytes = html.as_bytes();
-        let hash = sha256_bytes(bytes);
+    }
+    let bytes = html.as_bytes();
+    let hash = sha256_bytes(bytes);
+    {
+        let conn = state.0.lock().map_err(err_str)?;
         if let Some(dup) = repo::find_by_hash(&conn, &hash).map_err(err_str)? {
             result.duplicates.push(KbAddDuplicate { source: url.clone(), document_id: dup.id, title: dup.title });
             return Ok(result);
         }
-        // 先验证确实能抽到正文：JS 页面 / 需登录页面明确报错，不假装成功
-        let parsed = match super::parse::parse_html(&html, &final_url) {
-            Ok(p) => p,
-            Err(e) => {
-                result.errors.push(KbAddError { source: url.clone(), error: e });
-                return Ok(result);
-            }
-        };
-        let title = if parsed.title.trim().is_empty() || parsed.title == "未命名资料" {
-            reqwest::Url::parse(&final_url)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_string()))
-                .unwrap_or_else(|| "网页资料".into())
-        } else {
-            parsed.title.chars().take(300).collect()
-        };
-        let rel_name = format!("{hash}.html");
-        let rel_path = write_kb_file(&rel_name, bytes)?;
-        let new_doc = repo::NewDocument {
-            collection_id,
-            title,
-            source_kind: "url".into(),
-            source_url: final_url,
-            source_note_id: None,
-            file_path: rel_path,
-            // 网页原文统一存成 html 副本；来源 Content-Type 仅用于抓取时解码，不再信任
-            mime: "text/html".into(),
-            ext: "html".into(),
-            size_bytes: bytes.len() as i64,
-            content_hash: hash,
-        };
-        match repo::insert_document(&conn, &new_doc).map_err(err_str) {
-            Ok(id) => result.doc_ids.push(id),
-            Err(e) => {
-                let _ = std::fs::remove_file(super::files_dir().join(&rel_name));
-                result.errors.push(KbAddError { source: url, error: e });
-            }
+    }
+    // 先验证确实能抽到正文：JS 页面 / 需登录页面明确报错，不假装成功（解析放 DB 锁外）
+    let parsed = match super::parse::parse_html(&html, &final_url) {
+        Ok(p) => p,
+        Err(e) => {
+            result.errors.push(KbAddError { source: url.clone(), error: e });
+            return Ok(result);
+        }
+    };
+    let title = if parsed.title.trim().is_empty() || parsed.title == "未命名资料" {
+        reqwest::Url::parse(&final_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_string()))
+            .unwrap_or_else(|| "网页资料".into())
+    } else {
+        parsed.title.chars().take(300).collect()
+    };
+    let rel_name = format!("{hash}.html");
+    let rel_path = write_kb_file(&rel_name, bytes)?;
+    let new_doc = repo::NewDocument {
+        collection_id,
+        title,
+        source_kind: "url".into(),
+        source_url: final_url,
+        source_note_id: None,
+        file_path: rel_path,
+        // 网页原文统一存成 html 副本；来源 Content-Type 仅用于抓取时解码，不再信任
+        mime: "text/html".into(),
+        ext: "html".into(),
+        size_bytes: bytes.len() as i64,
+        content_hash: hash,
+    };
+    let conn = state.0.lock().map_err(err_str)?;
+    match repo::insert_document(&conn, &new_doc) {
+        Ok(id) => result.doc_ids.push(id),
+        Err(e) => {
+            let _ = std::fs::remove_file(super::files_dir().join(&rel_name));
+            result.errors.push(KbAddError { source: url, error: format!("写入数据库失败：{e}") });
         }
     }
     if !result.doc_ids.is_empty() {

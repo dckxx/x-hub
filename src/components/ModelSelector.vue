@@ -232,20 +232,19 @@ onBeforeUnmount(() => {
   min-width: 0;
   max-width: 100%;
   height: 28px;
-  padding: 0 8px;
-  border: 1px solid transparent;
+  padding: 0 4px;
+  border: none;
   border-radius: 8px;
-  background: var(--bg-card-soft);
+  background: transparent;
   color: var(--text-1);
   font-size: 0.78rem;
   font-family: inherit;
   cursor: pointer;
-  transition: background 0.12s, border-color 0.12s;
+  transition: background 0.12s;
 }
 .ms-btn:hover,
 .ms-btn[aria-expanded='true'] {
-  background: var(--bg-card);
-  border-color: var(--border-soft);
+  background: var(--bg-card-soft);
 }
 .ms-btn:disabled {
   opacity: 0.5;

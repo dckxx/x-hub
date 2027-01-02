@@ -550,11 +550,16 @@ function formatCount(n: number): string {
 
     <!-- ============ Embedding ============ -->
     <h4 class="kbr-title">Embedding 模型（可选）</h4>
-    <p class="kbr-desc">
-      用于检索召回，不负责生成回答。模型来自供应商设置（OpenAI 兼容的 <code>/embeddings</code> 服务）；Key 复用供应商条目的钥匙串。
-    </p>
-    <div class="kbr-inline-form kbr-inline-form-right">
-      <span class="kbr-inline-label">向量模型</span>
+    <div class="kbr-model-row">
+      <div class="kbr-model-desc">
+        <p class="kbr-desc">
+          用于检索召回，不负责生成回答。模型来自供应商设置（OpenAI 兼容的 <code>/embeddings</code> 服务）；Key 复用供应商条目的钥匙串。
+        </p>
+        <p class="kbr-desc kbr-desc-sub">
+          来自供应商设置，复用其 Base URL 与 API Key。
+          当前：{{ embeddingView?.configured ? `${embeddingView.providerName || '供应商'} · ${embeddingView.model}` : '未配置' }}；向量维度：{{ eDim ?? '未测试' }}
+        </p>
+      </div>
       <AppSelect
         class="kbr-model-select"
         :model-value="eModelId"
@@ -564,10 +569,6 @@ function formatCount(n: number): string {
         aria-label="向量模型"
         @update:model-value="selectEmbeddingModel"
       />
-      <span class="kbr-inline-tip">
-        来自供应商设置，复用其 Base URL 与 API Key。
-        当前：{{ embeddingView?.configured ? `${embeddingView.providerName || '供应商'} · ${embeddingView.model}` : '未配置' }}；向量维度：{{ eDim ?? '未测试' }}
-      </span>
     </div>
     <div class="kbr-actions">
       <button type="button" class="kbr-btn" :disabled="eBusy" @click="testEmbedding">测试连通</button>
@@ -611,12 +612,17 @@ function formatCount(n: number): string {
 
     <!-- ============ Rerank ============ -->
     <h4 class="kbr-title">Rerank 模型（可选）</h4>
-    <p class="kbr-desc">
-      先做关键词 / 向量融合召回，再让 Rerank 模型对候选重新打分（catch 候选最多 30 条 → top-k）。
-      未配置时只按融合排序；失败会自动回退融合排序，不阻塞回答。
-    </p>
-    <div class="kbr-inline-form kbr-inline-form-right">
-      <span class="kbr-inline-label">重排模型</span>
+    <div class="kbr-model-row">
+      <div class="kbr-model-desc">
+        <p class="kbr-desc">
+          先做关键词 / 向量融合召回，再让 Rerank 模型对候选重新打分（catch 候选最多 30 条 → top-k）。
+          未配置时只按融合排序；失败会自动回退融合排序，不阻塞回答。
+        </p>
+        <p class="kbr-desc kbr-desc-sub">
+          来自供应商设置，复用其 Base URL 与 API Key。
+          当前：{{ rerankView?.configured ? `${rerankView.providerName || '供应商'} · ${rerankView.model}` : '未配置' }}
+        </p>
+      </div>
       <AppSelect
         class="kbr-model-select"
         :model-value="rModelId"
@@ -626,10 +632,6 @@ function formatCount(n: number): string {
         aria-label="重排模型"
         @update:model-value="selectRerankModel"
       />
-      <span class="kbr-inline-tip">
-        来自供应商设置，复用其 Base URL 与 API Key。
-        当前：{{ rerankView?.configured ? `${rerankView.providerName || '供应商'} · ${rerankView.model}` : '未配置' }}
-      </span>
     </div>
     <div class="kbr-actions">
       <button type="button" class="kbr-btn" :disabled="rBusy" @click="testRerank">测试连通</button>
@@ -792,6 +794,12 @@ function formatCount(n: number): string {
 .kbr-inline-tip { font-size: 11.5px; color: var(--text-3); }
 .kbr-inline-form-right :deep(.kbr-model-select) { margin-left: auto; }
 .kbr-inline-form-right .kbr-inline-tip { flex-basis: 100%; }
+/* 向量 / 重排模型行：左侧说明（两段文字），右侧模型选择下拉，与说明同一行 */
+.kbr-model-row { display: flex; align-items: flex-start; gap: 12px; margin: 4px 0 8px; }
+.kbr-model-desc { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.kbr-model-desc .kbr-desc { margin: 0; }
+.kbr-desc-sub { font-size: 11.5px; color: var(--text-3); }
+.kbr-model-row :deep(.kbr-model-select) { width: 240px; flex: none; }
 .kbr-foot { margin: 10px 0 0; font-size: 11.5px; color: var(--text-3); line-height: 1.6; }
 @media (max-width: 760px) {
   .kbr-form { grid-template-columns: 1fr; }

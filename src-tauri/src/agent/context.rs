@@ -148,7 +148,9 @@ pub fn build_context_from(all: Vec<ChatMessage>) -> Vec<ChatMessage> {
         .flatten()
         .map(|mut m| {
             if m.role == "tool" {
-                m.content = super::tools::cap_for_model(&m.content);
+                // 与当轮发送给模型的截断口径一致（kb_search 用更大的专属上限）：历史重放若口径不同，
+                // 该工具结果之后的前缀缓存会全部失效（提示词缓存优化）
+                m.content = super::tools::cap_for_tool(m.tool_name.as_deref().unwrap_or(""), &m.content);
             }
             m
         })
@@ -360,5 +362,26 @@ mod tests {
         assert!(ctx2[0].content.contains("摘要"));
         assert!(ctx2[1].content.contains("工作区记忆内容"));
         assert_eq!(ctx2[2].content, "当前问题");
+    }
+
+    /// 缓存一致性：历史重放与当轮发送的 tool 结果截断必须逐字节一致（含 kb_search 的更大上限）
+    #[test]
+    fn tool_result_history_cap_matches_turn_cap() {
+        let max = super::super::tools::MODEL_RESULT_MAX_CHARS;
+        let kb_max = crate::kb::search::KB_MODEL_RESULT_MAX_CHARS;
+        let long = "字".repeat(max + 5_000);
+        let mut m = msg(3, Some("t1"), "tool", &long, None);
+        m.tool_name = Some("kb_search".into());
+        let ctx = build_context_from(vec![msg(1, Some("t1"), "user", "问", None), m]);
+        let tool = ctx.iter().find(|x| x.role == "tool").unwrap();
+        assert_eq!(tool.content, super::super::tools::cap_for_tool("kb_search", &long));
+        assert!(tool.content.chars().count() < kb_max + 100);
+        // 普通工具：与 cap_for_model 一致
+        let plain = build_context_from(vec![
+            msg(1, Some("t1"), "user", "问", None),
+            msg(3, Some("t1"), "tool", &long, None),
+        ]);
+        let tool2 = plain.iter().find(|x| x.role == "tool").unwrap();
+        assert_eq!(tool2.content, super::super::tools::cap_for_model(&long));
     }
 }

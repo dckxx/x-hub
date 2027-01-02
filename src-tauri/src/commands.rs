@@ -6534,7 +6534,9 @@ async fn build_agent_history(
             &conn,
             session_id,
             context::CONTEXT_ROW_LIMIT,
-            crate::agent::tools::MODEL_RESULT_MAX_CHARS,
+            // +100 字符余量：SQL 只截到「上限 + 余量」，重放时 cap_for_model / cap_for_tool 仍能
+            // 按同一固定提示截出与当轮发送逐字节一致的文本（保前缀缓存；提示文案固定且 < 100 字）
+            crate::agent::tools::MODEL_RESULT_MAX_CHARS + 100,
         )
         .map_err(err_str)?;
         (s, m)

@@ -391,7 +391,9 @@ pub fn cap_for_model(s: &str) -> String {
         s.to_string()
     } else {
         let head: String = s.chars().take(MODEL_RESULT_MAX_CHARS).collect();
-        format!("{head}…（已截断，全文见界面，共 {count} 字）")
+        // 提示固定不含总字数：历史重放时 SQL 层只保留「上限 + 余量」字符，固定文案才能与当轮发送
+        // 逐字节一致（否则提示里的总字数不同 → 该工具结果之后的前缀缓存全部 miss）
+        format!("{head}…（已截断，全文见界面）")
     }
 }
 
@@ -407,7 +409,8 @@ pub fn cap_for_tool(tool_name: &str, s: &str) -> String {
         s.to_string()
     } else {
         let head: String = s.chars().take(max).collect();
-        format!("{head}…（知识库结果已截断，共 {count} 字；可缩小 limit 或换更精确的关键词）")
+        // 提示固定不含总字数（理由同 cap_for_model：历史重放与当轮发送逐字节一致，保前缀缓存）
+        format!("{head}…（知识库结果已截断；可缩小 limit 或换更精确的关键词）")
     }
 }
 

@@ -176,6 +176,9 @@ const agentExtTools = ref(true)
 const agentSaving = ref(false)
 const agentCompactThreshold = ref(80000)
 const agentCompactKeep = ref(3)
+const agentTurnBudgetEnabled = ref(false)
+const agentTurnTimeout = ref(600)
+const agentTurnTokenBudget = ref(500000)
 
 function normalizePermMode(v: string | undefined): AgentPermMode {
   return v === 'readonly' || v === 'full' ? v : 'ask'
@@ -208,6 +211,21 @@ function saveCompact() {
   void saveAgentSettings({ agent_compact_threshold_chars: t, agent_compact_keep_turns: k })
 }
 
+/** 单回合限制开关（默认关闭，对齐 DSH：loop 无内置回合预算，长任务跑完或用户点停止为止） */
+function toggleTurnBudget() {
+  agentTurnBudgetEnabled.value = !agentTurnBudgetEnabled.value
+  void saveAgentSettings({ agent_turn_budget_enabled: agentTurnBudgetEnabled.value })
+}
+
+/** 单回合超时 / token 预算（开启后才生效）：失焦才落盘；非法值就地钳回合法区间再存 */
+function saveTurnBudget() {
+  const t = Math.min(86400, Math.max(0, Math.floor(Number(agentTurnTimeout.value) || 0)))
+  const b = Math.min(100_000_000, Math.max(0, Math.floor(Number(agentTurnTokenBudget.value) || 0)))
+  agentTurnTimeout.value = t
+  agentTurnTokenBudget.value = b
+  void saveAgentSettings({ agent_turn_timeout_secs: t, agent_turn_token_budget: b })
+}
+
 // ---- 积分余额（自「账号」大类并入）：只读展示；兑换邀请码的入口仍在「账号」大类 ----
 const account = ref<AccountStatus | null>(null)
 const accountFailed = ref(false)
@@ -224,6 +242,9 @@ onMounted(async () => {
   agentExtTools.value = store.state.config.agent_ext_tools_enabled !== false
   agentCompactThreshold.value = store.state.config.agent_compact_threshold_chars ?? 80000
   agentCompactKeep.value = store.state.config.agent_compact_keep_turns ?? 3
+  agentTurnBudgetEnabled.value = !!store.state.config.agent_turn_budget_enabled
+  agentTurnTimeout.value = store.state.config.agent_turn_timeout_secs ?? 600
+  agentTurnTokenBudget.value = store.state.config.agent_turn_token_budget ?? 500000
   try {
     // 平台开关的初始状态与积分余额同源（getChatModels / accountStatus），挂载时一并拉取
     platformModels.value = (await tauriApi.getChatModels()).filter(isPlatformModel)
@@ -307,7 +328,7 @@ onBeforeUnmount(() => {
     <div class="setting-row">
       <div class="setting-info">
         <span class="setting-name">长对话自动压缩</span>
-        <span class="setting-desc">发消息前估算上下文体积，超过阈值就把更早的对话交给当前模型摘要化（最近几轮原样保留），对话流顶部以分隔卡片标出。模型设置里填写了「上下文窗口（tokens）」的模型，按 窗口 × 0.75 × 2 字符/token 自动换算阈值；此处的字符阈值只用于未填窗口的模型（填 0 = 关闭）</span>
+        <span class="setting-desc">发消息前估算上下文体积（含系统提示词、工具定义与历史），超过阈值就把更早的对话交给当前模型摘要化（最近几轮原样保留），对话流顶部以分隔卡片标出。模型设置里填写了「上下文窗口（tokens）」的模型，按 DSH 同款口径 min(窗口 × 0.9, 窗口 − 32768) tokens 换算阈值；此处的字符阈值只用于未填窗口的模型（填 0 = 关闭）。上下文溢出时会自动修剪超大工具结果 / 丢弃较早历史并重试一次</span>
       </div>
       <div class="ap-compact-inputs">
         <div class="num-edit with-unit">
@@ -336,6 +357,57 @@ onBeforeUnmount(() => {
             @change="saveCompact"
           />
           <span class="num-unit">轮保留</span>
+        </div>
+      </div>
+    </div>
+    <div class="setting-row">
+      <div class="setting-info">
+        <span class="setting-name">单回合限制（超时 / token / 轮数）</span>
+        <span class="setting-desc">默认关闭：任务会一直执行到模型给出最终回复或你点停止，只受上面的上下文自动压缩约束（与 DSH 的 agent loop 一致，loop 本身没有内置回合预算）。开启后到达任一限制会强制收尾、不再下发工具（轮数上限 50；超时或 token 填 0 = 该项不限）</span>
+      </div>
+      <button
+        class="toggle"
+        role="switch"
+        type="button"
+        :aria-checked="agentTurnBudgetEnabled"
+        :class="{ on: agentTurnBudgetEnabled }"
+        :disabled="agentSaving"
+        @click="toggleTurnBudget"
+      >
+        <span class="toggle-knob"></span>
+      </button>
+    </div>
+    <div v-if="agentTurnBudgetEnabled" class="setting-row">
+      <div class="setting-info">
+        <span class="setting-name">超时与 token 预算</span>
+        <span class="setting-desc">超时按回合开始计时（秒）；token 只计未缓存输入 + 输出（缓存命中不计入）</span>
+      </div>
+      <div class="ap-compact-inputs">
+        <div class="num-edit with-unit">
+          <input
+            v-model.number="agentTurnTimeout"
+            class="num-input"
+            type="number"
+            min="0"
+            step="60"
+            aria-label="单回合超时（秒）"
+            :disabled="agentSaving"
+            @change="saveTurnBudget"
+          />
+          <span class="num-unit">秒</span>
+        </div>
+        <div class="num-edit with-unit">
+          <input
+            v-model.number="agentTurnTokenBudget"
+            class="num-input"
+            type="number"
+            min="0"
+            step="50000"
+            aria-label="单回合 token 预算"
+            :disabled="agentSaving"
+            @change="saveTurnBudget"
+          />
+          <span class="num-unit">tokens</span>
         </div>
       </div>
     </div>

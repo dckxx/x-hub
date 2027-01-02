@@ -268,6 +268,9 @@ const state = reactive<StoreState>({
     agent_ext_tool_grants: {},
     agent_compact_threshold_chars: 80000,
     agent_compact_keep_turns: 3,
+    agent_turn_budget_enabled: false,
+    agent_turn_timeout_secs: 600,
+    agent_turn_token_budget: 500000,
   },
   systemInfo: null,
   online: false,
@@ -1925,6 +1928,9 @@ export function useStore() {
     agent_ext_tools_enabled?: boolean
     agent_compact_threshold_chars?: number
     agent_compact_keep_turns?: number
+    agent_turn_budget_enabled?: boolean
+    agent_turn_timeout_secs?: number
+    agent_turn_token_budget?: number
   }) {
     if (patch.agent_permission_mode !== undefined) state.config.agent_permission_mode = patch.agent_permission_mode
     if (patch.agent_about_me !== undefined) state.config.agent_about_me = patch.agent_about_me
@@ -1936,6 +1942,12 @@ export function useStore() {
       state.config.agent_compact_threshold_chars = patch.agent_compact_threshold_chars
     if (patch.agent_compact_keep_turns !== undefined)
       state.config.agent_compact_keep_turns = patch.agent_compact_keep_turns
+    if (patch.agent_turn_budget_enabled !== undefined)
+      state.config.agent_turn_budget_enabled = patch.agent_turn_budget_enabled
+    if (patch.agent_turn_timeout_secs !== undefined)
+      state.config.agent_turn_timeout_secs = patch.agent_turn_timeout_secs
+    if (patch.agent_turn_token_budget !== undefined)
+      state.config.agent_turn_token_budget = patch.agent_turn_token_budget
     if (!isTauri()) return
     await tauriApi.saveConfig(state.config)
   }

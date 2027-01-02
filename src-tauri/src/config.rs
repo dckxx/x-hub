@@ -167,8 +167,13 @@ pub struct AppConfig {
     /// 本轮 user 消息所在的 turn 永远不进摘要
     #[serde(default = "default_agent_compact_keep_turns")]
     pub agent_compact_keep_turns: u32,
-    /// 回合预算（ADR 0018）：回合总超时秒数（默认 600）与累计 token 预算（默认 200,000；0 = 不限），
-/// 任一触顶即进入「末轮不下发工具强制收尾」。轮数上限另见 `turn::MAX_ROUNDS`（50）
+    /// 单回合限制总开关（默认关闭，对齐 DSH 的 agent loop：loop 本身没有内置回合预算，
+    /// 上下文交给自动压缩、长任务由用户随时点停止）。关闭时下面的超时 / token 预算与
+    /// 轮数上限（`turn::MAX_ROUNDS`）都不生效；开启后任一触顶进入「末轮不下发工具强制收尾」
+    #[serde(default)]
+    pub agent_turn_budget_enabled: bool,
+    /// 回合预算（ADR 0018）：回合总超时秒数（默认 600，0 = 不限）与累计 token 预算
+    /// （默认 500,000，0 = 不限）；仅在 `agent_turn_budget_enabled` 开启时生效
     #[serde(default = "default_agent_turn_timeout_secs")]
     pub agent_turn_timeout_secs: u64,
     #[serde(default = "default_agent_turn_token_budget")]
@@ -709,6 +714,7 @@ impl Default for AppConfig {
             agent_ext_tool_grants: std::collections::HashMap::new(),
             agent_compact_threshold_chars: default_agent_compact_threshold_chars(),
             agent_compact_keep_turns: default_agent_compact_keep_turns(),
+            agent_turn_budget_enabled: false,
             agent_turn_timeout_secs: default_agent_turn_timeout_secs(),
             agent_turn_token_budget: default_agent_turn_token_budget(),
             webview_mem_low_on_hide: true,

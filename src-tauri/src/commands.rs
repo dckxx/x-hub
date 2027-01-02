@@ -6528,14 +6528,19 @@ async fn prepare_turn_env(workspace: &Workspace, turn_id: &str) -> crate::agent:
     crate::agent::turn::TurnEnv { workspace_root: Some(root), snapshot_dir: Some(snap), ..Default::default() }
 }
 
-/// 自动压缩阈值（字符）：模型填了上下文窗口（tokens）时按窗口换算——0.75 × 窗口 × 2 字符/token
-/// （保守折算：中文约 1 字 ≈ 1 token、英文约 4 字符/token，取 2；留 25% 余量给输出与工具结果）。
+/// 自动压缩阈值（字符）：模型填了上下文窗口（tokens）时按 DSH 的 token 口径换算——
+/// `min(窗口 × 0.9, 窗口 − 32,768)` tokens（给输出与新工具结果留出 10% 或 32k 的余量），
+/// 再按 2 字符/token 折算（中文约 1 字 ≈ 1 token、英文约 4 字符/token，取 2 保守估算）。
 /// 未填窗口（0）时回退全局配置的字符阈值。
 fn effective_compact_threshold_chars(configured_chars: u32, window_tokens: u32) -> u32 {
     if window_tokens == 0 {
         return configured_chars;
     }
-    ((window_tokens as u64).saturating_mul(2).saturating_mul(3) / 4).min(u32::MAX as u64) as u32
+    let w = window_tokens as u64;
+    let by_ratio = w * 9 / 10;
+    let by_margin = w.saturating_sub(32_768);
+    let tokens = if by_margin == 0 { by_ratio } else { by_ratio.min(by_margin) };
+    tokens.saturating_mul(2).min(u32::MAX as u64) as u32
 }
 
 /// 组装 agent 上下文并按需执行长会话自动压缩（compact.rs，2026-12-30）。
@@ -6598,7 +6603,9 @@ async fn build_agent_history(
     let chars = compact::estimate_chars(&flat)
         + system_prompt.chars().count()
         + session.compacted_summary.chars().count()
-        + ws_memory.map_or(0, |s| s.chars().count());
+        + ws_memory.map_or(0, |s| s.chars().count())
+        // 工具定义 schema 每次请求都会发给模型，也占上下文（此前漏算，导致实际压力被低估）
+        + serde_json::to_string(&tools).map(|s| s.chars().count()).unwrap_or(0);
     // 压缩阈值跟随模型上下文窗口（模型设置里填了窗口时自动换算；没填用全局字符阈值）
     let compact_threshold = effective_compact_threshold_chars(
         cfg.agent_compact_threshold_chars,
@@ -6957,10 +6964,21 @@ pub async fn send_agent_message(
     };
     // 历史检索工具的作用域：当前会话
     env.session_id = session_id;
-    // 回合预算（ADR 0018）：超时 / token 任一触顶 → 末轮强制收尾
-    env.budget = crate::agent::turn::TurnBudget {
-        timeout: std::time::Duration::from_secs(cfg.agent_turn_timeout_secs),
-        max_tokens: cfg.agent_turn_token_budget,
+    // 单回合限制（默认关闭，对齐 DSH：loop 不内置回合预算，长任务跑完或用户点停止为止）。
+    // 关闭时超时 / token / 轮数都不生效；开启后任一触顶 → 末轮强制收尾
+    let turn_limit_enabled = cfg.agent_turn_budget_enabled;
+    env.budget = if turn_limit_enabled {
+        crate::agent::turn::TurnBudget {
+            timeout: std::time::Duration::from_secs(cfg.agent_turn_timeout_secs),
+            max_tokens: cfg.agent_turn_token_budget,
+        }
+    } else {
+        crate::agent::turn::TurnBudget::default()
+    };
+    let max_rounds = if turn_limit_enabled {
+        crate::agent::turn::MAX_ROUNDS
+    } else {
+        usize::MAX
     };
     let result = crate::agent::turn::run_agent_turn_with_env(
         session_id,
@@ -6971,7 +6989,7 @@ pub async fn send_agent_message(
         crate::agent::tools::global(),
         &system_prompt,
         history,
-        crate::agent::turn::MAX_ROUNDS,
+        max_rounds,
         &mut invoke,
         &mut approver,
         emit,
@@ -8550,10 +8568,13 @@ mod tests {
     fn effective_compact_threshold_follows_model_window() {
         // 未填窗口（0）：用全局字符阈值
         assert_eq!(effective_compact_threshold_chars(80_000, 0), 80_000);
-        // 128k 窗口：0.75 × 128000 × 2 = 192000 字符
-        assert_eq!(effective_compact_threshold_chars(80_000, 128_000), 192_000);
-        // 32k 窗口：48000 字符（比全局 80k 更早压缩）
-        assert_eq!(effective_compact_threshold_chars(80_000, 32_000), 48_000);
+        // DSH 口径 min(W × 0.9, W − 32768) tokens × 2 字符/token
+        // 128k 窗口：min(115200, 95232) = 95232 tokens → 190464 字符
+        assert_eq!(effective_compact_threshold_chars(80_000, 128_000), 190_464);
+        // 32k 窗口：W − 32768 = 0 → 取 W × 0.9 = 28800 tokens → 57600 字符
+        assert_eq!(effective_compact_threshold_chars(80_000, 32_000), 57_600);
+        // 1M 窗口：min(900000, 967232) = 900000 tokens → 1800000 字符
+        assert_eq!(effective_compact_threshold_chars(80_000, 1_000_000), 1_800_000);
         // 0 阈值 = 关闭（未填窗口时保持 0）
         assert_eq!(effective_compact_threshold_chars(0, 0), 0);
     }

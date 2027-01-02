@@ -431,6 +431,12 @@ export interface AppConfig {
   agent_compact_threshold_chars: number
   /** 压缩时原样保留的最近完整 turn 数（下限 1）：本轮 user 消息所在的 turn 永远不进摘要 */
   agent_compact_keep_turns: number
+  /** 单回合限制总开关（默认关闭，对齐 DSH：agent loop 无内置回合预算）；关闭时超时 / token / 轮数都不生效 */
+  agent_turn_budget_enabled?: boolean
+  /** 回合超时秒数（仅开关开启时生效，0 = 不限） */
+  agent_turn_timeout_secs?: number
+  /** 回合 token 预算（仅开关开启时生效，只计未缓存输入 + 输出，0 = 不限） */
+  agent_turn_token_budget?: number
   webview_mem_low_on_hide: boolean // 隐藏窗口降低内存占用（默认开）：隐藏时 WebView2 内存级别设 Low，显示前恢复 Normal
   weather_city: string // 天气城市展示名（空串 = 未配置）
   weather_lat: number // 天气纬度缓存

@@ -33,7 +33,8 @@ use crate::models::ChatMessage;
 /// 真正的闸门是 `TurnBudget`（超时 / token），轮数只是最后兜底。测试传小值验证收尾逻辑
 pub const MAX_ROUNDS: usize = 50;
 
-/// 回合预算（ADR 0018）：任一触顶即进入「末轮不下发工具 + 收尾提示」；0 = 不限
+/// 回合预算（ADR 0018）：任一触顶即进入「末轮不下发工具 + 收尾提示」；0 = 不限。
+/// 默认全不限（对齐 DSH：loop 本身不内置回合预算）；是否启用由配置 `agent_turn_budget_enabled` 决定
 #[derive(Debug, Clone, Copy)]
 pub struct TurnBudget {
     pub timeout: std::time::Duration,
@@ -42,8 +43,90 @@ pub struct TurnBudget {
 
 impl Default for TurnBudget {
     fn default() -> Self {
-        TurnBudget { timeout: std::time::Duration::from_secs(600), max_tokens: 500_000 }
+        TurnBudget { timeout: std::time::Duration::ZERO, max_tokens: 0 }
     }
+}
+
+/// 上下文溢出恢复：压缩后重试的次数上限（DSH `maxOverflowRetries` 默认 1；这里给 2：
+/// 第一次只修剪超大工具结果，仍溢出再丢弃较早历史）
+const OVERFLOW_RETRY_LIMIT: u32 = 2;
+/// 溢出恢复时修剪超大工具结果的门槛（字符）与保留的头尾（DSH tool-result-pruner 同款口径）
+const OVERFLOW_TOOL_RESULT_MAX_CHARS: usize = 8_192;
+const OVERFLOW_TOOL_HEAD_CHARS: usize = 4_096;
+const OVERFLOW_TOOL_TAIL_CHARS: usize = 1_024;
+
+/// 模型接口报错是否是「上下文溢出」（窗口装不下这次请求）。
+/// 只认各家常见的溢出措辞，避免把 401/403/429/网络错误误判成可恢复。
+pub(crate) fn is_context_overflow_error(err: &str) -> bool {
+    let s = err.to_ascii_lowercase();
+    const NEEDLES: &[&str] = &[
+        "maximum context length",
+        "context_length_exceeded",
+        "context length",
+        "context window",
+        "prompt is too long",
+        "input is too long",
+        "exceeds the maximum number of tokens",
+        "tokens in the prompt",
+        "too many tokens",
+        "range of input length",
+        "超过最大上下文",
+        "上下文过长",
+        "上下文长度",
+        "超出上下文",
+    ];
+    NEEDLES.iter().any(|n| s.contains(n))
+}
+
+/// 上下文溢出恢复（DSH 做法）：先修剪超大工具结果（头 4096 + 尾 1024 + 标记），
+/// 不改步骤边界与工具调用配对；若仍没有可修剪的，再丢弃较早历史只保留最后一个步骤。
+/// 返回是否做了改动（没有可改动的就不要再重试）。
+pub(crate) fn shrink_messages_for_overflow(convo: &mut Vec<ChatMessage>) -> bool {
+    let mut changed = false;
+    for m in convo.iter_mut() {
+        if m.role != "tool" {
+            continue;
+        }
+        let chars: Vec<char> = m.content.chars().collect();
+        if chars.len() <= OVERFLOW_TOOL_RESULT_MAX_CHARS {
+            continue;
+        }
+        let head: String = chars[..OVERFLOW_TOOL_HEAD_CHARS].iter().collect();
+        let tail: String = chars[chars.len() - OVERFLOW_TOOL_TAIL_CHARS..].iter().collect();
+        m.content = format!(
+            "{head}\n…[工具结果中间部分已省略（原 {} 字符），以节省上下文]…\n{tail}",
+            chars.len()
+        );
+        changed = true;
+    }
+    if changed {
+        return true;
+    }
+    // 第二层：没有可修剪的超长工具结果 → 丢弃较早历史，只保留最后一个完整步骤
+    //（从 assistant 开始，保证 tool_calls 与 tool 结果仍成对；没有 assistant 就保留最后一条 user）
+    let cut = convo
+        .iter()
+        .rposition(|m| m.role == "assistant")
+        .or_else(|| convo.iter().rposition(|m| m.role == "user"))
+        .unwrap_or(1);
+    if cut <= 1 {
+        return false;
+    }
+    convo.drain(1..cut);
+    convo.insert(
+        1,
+        wire_msg(
+            "user",
+            "[系统提示：早前对话已省略以节省上下文；需要细节时可用 search_history 工具按关键词检索历史原文。]"
+                .into(),
+            "",
+            None,
+            None,
+            None,
+            None,
+        ),
+    );
+    true
 }
 
 /// 回合预算已用 token：未缓存输入（input - cache_read）+ 输出（output 已含 reasoning）。
@@ -345,7 +428,7 @@ where
     convo.extend(history);
 
     let started = std::time::Instant::now();
-    for round in 1..=max_rounds {
+    'round: for round in 1..=max_rounds {
         if is_cancelled() {
             art.interrupted = true;
             break;
@@ -392,14 +475,33 @@ where
         // 流式中途点「停止」：invoke 以 Err("已中断") 收场，这里不能向上抛——
         // 已执行的工具过程（art.pending）照常落库，与轮间检查点的中断口径一致；
         // 真错误才冒泡（commands.rs 的 Err 分支不落库，前端只收到 Error 事件）
-        let output = match invoke.invoke(convo.clone(), pass_tools, &mut on_chunk).await {
-            Ok(o) => o,
-            Err(e) => {
-                if is_cancelled() {
-                    art.interrupted = true;
-                    break;
+        // 上下文溢出恢复（DSH 做法）：接口报上下文超限时，先修剪超大工具结果 / 丢弃较早历史
+        // 再重试本次请求，而不是让整条任务直接报错停住。只在本轮还没流出正文时重试，
+        // 避免把已经显示给用户的部分重复一遍。
+        let mut overflow_retries = 0u32;
+        let output = loop {
+            match invoke.invoke(convo.clone(), pass_tools.clone(), &mut on_chunk).await {
+                Ok(o) => break o,
+                Err(e) => {
+                    if is_cancelled() {
+                        art.interrupted = true;
+                        break 'round;
+                    }
+                    if overflow_retries < OVERFLOW_RETRY_LIMIT
+                        && buf.is_empty()
+                        && is_context_overflow_error(&e)
+                    {
+                        overflow_retries += 1;
+                        if !shrink_messages_for_overflow(&mut convo) {
+                            return Err(e);
+                        }
+                        log::warn!(
+                            "[agent:{turn_id}] 上下文溢出，已压缩历史并重试（第 {overflow_retries} 次）：{e}"
+                        );
+                        continue;
+                    }
+                    return Err(e);
                 }
-                return Err(e);
             }
         };
         art.usage.accumulate(output.usage);
@@ -1573,5 +1675,129 @@ mod tests {
         // 无缓存：全部输入都算
         let u2 = ChatUsage { input: 10_000, output: 500, cache_read: 0, reasoning: 0 };
         assert_eq!(super::budget_tokens_used(&u2), 10_500);
+    }
+
+    #[test]
+    fn context_overflow_error_is_detected_and_other_errors_are_not() {
+        assert!(super::is_context_overflow_error(
+            "模型接口返回 400: {\"error\":{\"message\":\"This model's maximum context length is 65536 tokens.\"}}"
+        ));
+        assert!(super::is_context_overflow_error("模型接口返回错误：prompt is too long: 200000 tokens"));
+        assert!(super::is_context_overflow_error("模型接口返回 400: context_length_exceeded"));
+        assert!(super::is_context_overflow_error("模型接口返回 400: Range of input length should be [1, 8192]"));
+        assert!(!super::is_context_overflow_error("模型接口返回 401: Incorrect API key"));
+        assert!(!super::is_context_overflow_error("模型接口返回 429: rate limit exceeded"));
+        assert!(!super::is_context_overflow_error("模型接口返回 500: internal error"));
+        assert!(!super::is_context_overflow_error("模型接口返回 403: 未实名认证"));
+    }
+
+    #[test]
+    fn overflow_shrink_prunes_long_tool_results_then_drops_old_history() {
+        let long = "x".repeat(20_000);
+        let mut convo = vec![
+            wire_msg("system", "sys".into(), TURN, None, None, None, None),
+            wire_msg("user", "old task".into(), TURN, None, None, None, None),
+            wire_msg("assistant", "".into(), TURN, Some("[{\"id\":\"c1\"}]".into()), None, None, None),
+            wire_msg("tool", long, TURN, None, Some("c1".into()), Some("read".into()), Some("ok".into())),
+            wire_msg("assistant", "done".into(), TURN, None, None, None, None),
+            wire_msg("user", "new task".into(), TURN, None, None, None, None),
+        ];
+        // 第一层：只修剪超长工具结果，保留步骤边界与工具调用配对
+        assert!(super::shrink_messages_for_overflow(&mut convo));
+        let tool = convo.iter().find(|m| m.role == "tool").unwrap();
+        assert!(tool.content.chars().count() < 6_000, "超长工具结果应被修剪为头尾");
+        assert!(tool.content.contains("中间部分已省略"));
+        assert_eq!(tool.tool_call_id.as_deref(), Some("c1"), "工具配对信息必须保留");
+        assert_eq!(convo.len(), 6, "修剪不改变消息条数与步骤边界");
+
+        // 第二层：没有超长工具结果 → 丢弃较早历史，只保留最后一个步骤并插入占位说明
+        let mut convo2 = vec![
+            wire_msg("system", "sys".into(), TURN, None, None, None, None),
+            wire_msg("user", "old task".into(), TURN, None, None, None, None),
+            wire_msg("assistant", "".into(), TURN, Some("[{\"id\":\"c1\"}]".into()), None, None, None),
+            wire_msg("tool", "ok".into(), TURN, None, Some("c1".into()), Some("read".into()), Some("ok".into())),
+            wire_msg("assistant", "done".into(), TURN, None, None, None, None),
+            wire_msg("user", "new task".into(), TURN, None, None, None, None),
+        ];
+        assert!(super::shrink_messages_for_overflow(&mut convo2));
+        assert_eq!(convo2[0].role, "system");
+        assert!(convo2.iter().any(|m| m.content.contains("早前对话已省略")));
+        assert_eq!(convo2.last().unwrap().content, "new task");
+        assert!(!convo2.iter().any(|m| m.role == "tool"), "被丢弃步骤的工具结果不能孤立残留");
+
+        // 没有可丢弃的历史 → 返回 false（不再重试，直接报错）
+        let mut tiny = vec![
+            wire_msg("system", "sys".into(), TURN, None, None, None, None),
+            wire_msg("user", "hi".into(), TURN, None, None, None, None),
+        ];
+        assert!(!super::shrink_messages_for_overflow(&mut tiny));
+    }
+
+    /// 上下文溢出：压缩后重试本次请求，而不是让整条任务报错停下
+    #[tokio::test]
+    async fn overflow_error_compresses_and_retries() {
+        struct OverflowOnce {
+            calls: usize,
+        }
+        impl ModelInvoke for OverflowOnce {
+            fn invoke<'a>(
+                &mut self,
+                _msgs: Vec<ChatMessage>,
+                _tools: Option<Vec<Value>>,
+                _cb: ChunkCb<'a>,
+            ) -> InvokeFuture<'a> {
+                self.calls += 1;
+                let first = self.calls == 1;
+                Box::pin(async move {
+                    if first {
+                        Err(
+                            "模型接口返回 400: {\"error\":{\"message\":\"This model's maximum context length is 8192 tokens.\"}}"
+                                .into(),
+                        )
+                    } else {
+                        Ok(reply("恢复了"))
+                    }
+                })
+            }
+        }
+        let mut inv = OverflowOnce { calls: 0 };
+        let (emit, _) = collector();
+        let mut grants = SessionGrants::default();
+        let history = vec![
+            wire_msg("user", "旧问题".into(), TURN, None, None, None, None),
+            wire_msg("assistant", "旧回答".into(), TURN, None, None, None, None),
+            wire_msg("user", "当前问题".into(), TURN, None, None, None, None),
+        ];
+        let art = run_agent_turn(
+            SID, TURN, PermissionMode::Ask, &mut grants, false, &ToolRegistry::empty(), "sys", history,
+            MAX_ROUNDS, &mut inv, &mut Nop, emit, || false, mem_conn,
+        )
+        .await
+        .unwrap();
+        assert_eq!(art.final_reply.as_deref(), Some("恢复了"));
+        assert_eq!(inv.calls, 2, "溢出后应压缩并重试一次");
+        // 非溢出错误不重试，照常冒泡
+        struct Boom(usize);
+        impl ModelInvoke for Boom {
+            fn invoke<'a>(
+                &mut self,
+                _msgs: Vec<ChatMessage>,
+                _tools: Option<Vec<Value>>,
+                _cb: ChunkCb<'a>,
+            ) -> InvokeFuture<'a> {
+                self.0 += 1;
+                Box::pin(async { Err("模型接口返回 500: internal error".into()) })
+            }
+        }
+        let mut boom = Boom(0);
+        let (emit2, _) = collector();
+        let mut grants2 = SessionGrants::default();
+        let r = run_agent_turn(
+            SID, TURN, PermissionMode::Ask, &mut grants2, false, &ToolRegistry::empty(), "sys", vec![],
+            MAX_ROUNDS, &mut boom, &mut Nop, emit2, || false, mem_conn,
+        )
+        .await;
+        assert!(r.is_err());
+        assert_eq!(boom.0, 1, "非上下文溢出错误不得重试");
     }
 }

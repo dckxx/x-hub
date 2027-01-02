@@ -6316,6 +6316,8 @@ pub async fn send_chat_message(
                         usage.reasoning,
                         elapsed_ms,
                     );
+                    // 最近一次模型调用的输入 token（含缓存）——上下文比例 = 它 / 模型窗口
+                    let _ = chat::set_session_last_input_tokens(&conn, session_id, usage.input);
                     let _ = chat::touch_session(&conn, session_id);
                     let updated = chat::get_session(&conn, session_id).map_err(err_str)?;
                     saved = Some(msg);
@@ -7000,6 +7002,8 @@ pub async fn send_agent_message(
                     usage.reasoning,
                     started.elapsed().as_millis() as i64,
                 );
+                // 最近一次模型调用的输入 token（含缓存）——上下文比例 = 它 / 模型窗口
+                let _ = chat::set_session_last_input_tokens(&conn, session_id, art.last_input_tokens);
                 let _ = chat::touch_session(&conn, session_id);
             }
             let conn = state.0.lock().map_err(|e| e.to_string())?;

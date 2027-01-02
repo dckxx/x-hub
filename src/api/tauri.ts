@@ -1573,6 +1573,8 @@ export interface ChatSession {
   kind?: string
   /** 会话级推理等级：'' = 跟随模型配置；'off' | 'low' | 'medium' | 'high' = 覆盖模型思考模式 */
   thinking_mode?: string
+  /** 最近一次模型调用的输入 token 数（含缓存；0 = 尚无）——上下文比例 = 它 / 模型窗口 */
+  last_input_tokens?: number
   /** 长会话压缩：更早 turn 的结构化摘要（空 = 未压缩过）；对话流顶部渲染为可展开的分隔卡片。
    *  2027-01-01 起实际是速记「AI 记忆」里会话记忆笔记的**当前内容**（用户可编辑；后端 get_session 读出时覆盖），
    *  笔记被删时退回列里的摘要副本——前端零改动，卡片里看到的就是笔记 */

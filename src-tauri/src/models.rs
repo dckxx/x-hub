@@ -679,6 +679,9 @@ pub struct ChatSession {
     /// 会话级推理等级：'' = 跟随模型配置；'off' / 'low' / 'medium' / 'high' = 覆盖模型思考模式
     #[serde(default)]
     pub thinking_mode: String,
+    /// 最近一次模型调用的输入 token 数（含缓存；0 = 尚无）——上下文比例 = 它 / 模型窗口
+    #[serde(default)]
+    pub last_input_tokens: i64,
     /// 长会话压缩（2026-12-30）：更早 turn 的结构化摘要（空 = 未压缩过）。注入模型上下文头部
     /// 供其「回忆」，界面渲染为可展开的分隔卡片；历史消息完整保留在 chat_messages
     #[serde(default)]

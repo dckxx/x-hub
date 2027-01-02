@@ -127,6 +127,8 @@ fn reasoning_opt(s: &str) -> Option<String> {
 pub struct TurnArtifacts {
     /// 全部模型调用 usage 之和
     pub usage: ChatUsage,
+    /// 最近一次模型调用的输入 token 数（含缓存）——前端「上下文比例」= 它 / 模型窗口
+    pub last_input_tokens: i64,
     /// 实际执行成功的工具调用数（被拒/失败不计）
     pub tool_count: usize,
     /// 完成的模型调用轮数
@@ -392,6 +394,7 @@ where
             }
         };
         art.usage.accumulate(output.usage);
+        art.last_input_tokens = output.usage.input;
         buf.push_str(&output.content);
 
         if output.tool_calls.is_empty() {

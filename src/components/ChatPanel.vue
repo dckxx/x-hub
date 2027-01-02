@@ -839,6 +839,26 @@ const cacheRate = computed(() => {
   return Math.round((cache / input) * 100)
 })
 
+// ---- 当前上下文比例（最近一次模型调用的输入 tokens / 模型上下文窗口）----
+const ctxPop = ref(false)
+/** 当前选中模型的上下文窗口（tokens；0 = 未在模型设置里填写 → 不显示比例） */
+const ctxWindow = computed(() => {
+  const key = selectedModel.value
+  const m = models.value.find((x) => x.id === key) ?? models.value.find((x) => x.name === key)
+  return m?.context_window_tokens ?? 0
+})
+/** 最近一次模型调用的输入 token 数（含缓存） */
+const ctxUsed = computed(() => activeSession.value?.last_input_tokens ?? 0)
+const ctxPct = computed(() => {
+  if (ctxWindow.value <= 0 || ctxUsed.value <= 0) return 0
+  return Math.min(100, Math.round((ctxUsed.value / ctxWindow.value) * 100))
+})
+const ctxRingDash = computed(() => {
+  const r = 4.5
+  const c = 2 * Math.PI * r
+  return `${((ctxPct.value / 100) * c).toFixed(2)} ${c.toFixed(2)}`
+})
+
 // TPS = 累计输出 token / 累计生成秒数
 const tps = computed(() => {
   const s = activeSession.value
@@ -902,6 +922,7 @@ async function openSession(id: number) {
   messages.value = msgs
   kbScope.value = parseKbScope(s?.kb_scope ?? null)
   thinkingMode.value = (s?.thinking_mode ?? '').trim()
+  ctxPop.value = false
   void hydrateKbSources()
   // 新会话的时间线只挂挂起审批（历史回合的工具过程由分组 computed 从落库消息还原）。
   // activeTurnId 不清：切走的会话若回合仍在跑，回来后停止键要接得上
@@ -1017,6 +1038,7 @@ async function onNewSession() {
 }
 
 function onWindowClick(e: MouseEvent) {
+  if (ctxPop.value) ctxPop.value = false
   if (!menuOpen.value) return
   const t = e.target as HTMLElement
   if (addBtnRef.value?.contains(t) || menuRef.value?.contains(t)) return
@@ -2425,13 +2447,37 @@ defineExpose({
         </span>
         <span v-if="attaching" class="attach-chip busy">上传中…</span>
       </div>
-      <!-- 当前会话 token 统计：输入 / 输出 / 缓存 / 缓存率 / TPS -->
+      <!-- 当前会话 token 统计：输入 / 输出 / 缓存 / 缓存率 / 速度 / 上下文比例 -->
       <div v-if="activeSessionId" class="cp-stats">
         <span class="stat"><span class="stat-label">输入</span><b>{{ fmtTokens(activeSession?.tokens_input ?? 0) }}</b></span>
         <span class="stat"><span class="stat-label">输出</span><b>{{ fmtTokens(activeSession?.tokens_output ?? 0) }}</b></span>
         <span class="stat"><span class="stat-label">缓存</span><b>{{ fmtTokens(activeSession?.tokens_cache_read ?? 0) }}</b></span>
         <span class="stat"><span class="stat-label">缓存率</span><b>{{ cacheRate }}%</b></span>
         <span class="stat"><span class="stat-label">速度</span><b>{{ trimZero(tps.toFixed(1)) }} tok/s</b></span>
+        <button
+          v-if="ctxWindow > 0 && ctxUsed > 0"
+          class="stat stat-ctx"
+          type="button"
+          :title="`上下文已用 ${ctxPct}%（~${fmtTokens(ctxUsed)} / ${fmtTokens(ctxWindow)}）`"
+          :aria-expanded="ctxPop"
+          @click.stop="ctxPop = !ctxPop"
+        >
+          <svg class="ctx-ring" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+            <circle cx="6" cy="6" r="4.5" class="ctx-ring-bg" />
+            <circle cx="6" cy="6" r="4.5" class="ctx-ring-fg" :stroke-dasharray="ctxRingDash" />
+          </svg>
+          <b>{{ ctxPct }}%</b>
+        </button>
+      </div>
+      <!-- 上下文详情浮层（点开统计行的上下文比例）：已用百分比 + 已用 / 窗口 + 进度条 -->
+      <div v-if="ctxPop && ctxWindow > 0 && ctxUsed > 0" class="ctx-pop" role="dialog" aria-label="上下文使用情况" @click.stop>
+        <div class="ctx-pop-head">
+          <span class="ctx-pop-title">上下文已用 <b>{{ ctxPct }}%</b></span>
+          <span class="ctx-pop-num">~{{ fmtTokens(ctxUsed) }} / {{ fmtTokens(ctxWindow) }}</span>
+        </div>
+        <div class="ctx-bar">
+          <div class="ctx-bar-fill" :style="{ width: ctxPct + '%' }"></div>
+        </div>
       </div>
       <!-- 知识库开启时的明确状态行：检索范围 + 当前降级/增强模式（不反复弹窗警告） -->
       <div v-if="kbOn && activeSessionId" class="cp-kb-status">
@@ -3416,6 +3462,7 @@ defineExpose({
 }
 
 .cp-input {
+  position: relative;
   flex: 0 0 auto;
   border-top: 1px solid var(--border-soft);
   padding: 10px 12px;
@@ -3423,6 +3470,77 @@ defineExpose({
   flex-direction: column;
   gap: 8px;
   background: var(--bg-card);
+}
+/* ---- 当前上下文比例（统计行圆环 + 点开详情浮层） ---- */
+.stat-ctx {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  font-family: inherit;
+}
+.stat-ctx:hover {
+  background: var(--bg-card);
+}
+.ctx-ring {
+  flex: none;
+  transform: rotate(-90deg);
+}
+.ctx-ring-bg {
+  fill: none;
+  stroke: var(--border-soft);
+  stroke-width: 2;
+}
+.ctx-ring-fg {
+  fill: none;
+  stroke: var(--brand-500);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.ctx-pop {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 100%;
+  margin-bottom: 6px;
+  z-index: 20;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-dock);
+}
+.ctx-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.ctx-pop-title {
+  font-size: 0.78rem;
+  color: var(--text-2);
+}
+.ctx-pop-title b {
+  color: var(--text-1);
+  font-weight: 700;
+}
+.ctx-pop-num {
+  font-size: 0.78rem;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.ctx-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-card-soft);
+  overflow: hidden;
+}
+.ctx-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--brand-500), color-mix(in srgb, var(--brand-500) 70%, var(--c-blue, #3b82f6)));
+  transition: width 0.2s ease;
 }
 /* 输入框整体（textarea + 底部工具条都在这个圆角框内） */
 .cp-input-box {

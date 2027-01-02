@@ -3,7 +3,7 @@ use crate::repo::now;
 use rusqlite::{params, Connection, OptionalExtension, Result};
 
 const SESSION_COLS: &str =
-    "id, title, model_name, created_at, updated_at, tokens_input, tokens_output, tokens_cache_read, tokens_reasoning, elapsed_ms, kb_scope, compacted_summary, compacted_before_msg_id, workspace_id, memory_note_id, kind, thinking_mode";
+    "id, title, model_name, created_at, updated_at, tokens_input, tokens_output, tokens_cache_read, tokens_reasoning, elapsed_ms, kb_scope, compacted_summary, compacted_before_msg_id, workspace_id, memory_note_id, kind, thinking_mode, last_input_tokens";
 
 const MESSAGE_COLS: &str =
     "id, session_id, turn_id, role, content, tool_calls, tool_call_id, tool_name, tool_status, hidden, attachments, meta, reasoning, created_at";
@@ -93,6 +93,15 @@ pub fn set_session_thinking_mode(conn: &Connection, id: i64, mode: &str) -> Resu
         params![mode, id],
     )?;
     get_session(conn, id)
+}
+
+/// 记录最近一次模型调用的输入 token 数（含缓存；上下文比例用）。不改 updated_at（仅展示统计）。
+pub fn set_session_last_input_tokens(conn: &Connection, id: i64, tokens: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE chat_sessions SET last_input_tokens = ?1 WHERE id = ?2",
+        params![tokens, id],
+    )?;
+    Ok(())
 }
 
 pub fn delete_session(conn: &Connection, id: i64) -> Result<()> {
@@ -423,6 +432,7 @@ fn row_to_session(row: &rusqlite::Row) -> Result<ChatSession> {
         memory_note_id: row.get(14)?,
         kind: row.get(15)?,
         thinking_mode: row.get(16)?,
+        last_input_tokens: row.get(17)?,
     })
 }
 
@@ -495,6 +505,16 @@ mod tests {
         assert_eq!(get_session(&conn, s.id).unwrap().thinking_mode, "high");
         let upd = set_session_thinking_mode(&conn, s.id, "").unwrap();
         assert_eq!(upd.thinking_mode, "");
+    }
+
+    #[test]
+    fn session_last_input_tokens_roundtrip() {
+        // 最近一次模型调用的输入 token 数（含缓存）：上下文比例 = 它 / 模型窗口
+        let conn = setup();
+        let s = create_session(&conn, "测试", "DeepSeek").unwrap();
+        assert_eq!(s.last_input_tokens, 0);
+        set_session_last_input_tokens(&conn, s.id, 12345).unwrap();
+        assert_eq!(get_session(&conn, s.id).unwrap().last_input_tokens, 12345);
     }
 
     #[test]

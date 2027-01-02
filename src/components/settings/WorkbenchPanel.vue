@@ -118,6 +118,7 @@ function onQuoteSourceChange(value: string) {
               <span class="setting-desc">时钟卡片语录：在线随机名言，或仅用本地内置金句（点击语录可随机换一条）</span>
             </div>
             <AppSelect
+              fit-options
               :model-value="quoteSource"
               :options="QUOTE_SOURCE_OPTIONS"
               aria-label="名言来源"

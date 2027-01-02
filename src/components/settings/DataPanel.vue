@@ -283,9 +283,9 @@ onMounted(() => {
               <span class="setting-desc">速记删除先进回收站；到期自动清理（0 = 永久保留），启动与更改设置时生效</span>
             </div>
             <AppSelect
+              fit-options
               v-model="noteRetention"
               :options="RETENTION_OPTIONS"
-              style="width: 140px"
             />
           </div>
 

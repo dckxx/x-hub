@@ -19,6 +19,9 @@ const props = defineProps<{
   /** 紧凑档：行内小尺寸（工具条 / 时分下拉 / 行内选择）。尺寸由组件自身承担，
    *  使用方只需覆盖宽度这类布局属性，不必再 :deep 抄一遍 min-height/padding/字号 */
   compact?: boolean
+  /** 固定文字选项：按最宽选项把触发框撑到刚好显示全（弹层宽度随之保持一致）。
+   *  动态选项（模型列表等）不要开，默认弹层宽度 = 触发框宽度 */
+  fitOptions?: boolean
   disabled?: boolean
 }>()
 
@@ -36,6 +39,43 @@ const selectedLabel = computed(
   () => props.options.find((o) => o.value === props.modelValue)?.label ?? props.modelValue,
 )
 
+const fitWidth = ref<number | null>(null)
+const fitStyle = computed(() =>
+  props.fitOptions && fitWidth.value ? { width: fitWidth.value + 'px' } : undefined,
+)
+
+/** 固定文字选项：量出最宽选项，把触发框宽度设成刚好容纳它（弹层宽度 = 触发框宽度） */
+function measureFit() {
+  if (!props.fitOptions) {
+    fitWidth.value = null
+    return
+  }
+  const trigger = triggerRef.value
+  if (!trigger) return
+  const cs = getComputedStyle(trigger)
+  const probe = document.createElement('span')
+  probe.style.cssText =
+    'position:fixed;left:-99999px;top:-99999px;visibility:hidden;white-space:nowrap;pointer-events:none;'
+  probe.style.fontFamily = cs.fontFamily
+  probe.style.fontSize = '0.8125rem'
+  probe.style.fontWeight = cs.fontWeight
+  probe.style.letterSpacing = cs.letterSpacing
+  document.body.appendChild(probe)
+  let maxLabel = 0
+  for (const o of props.options) {
+    probe.textContent = o.label
+    maxLabel = Math.max(maxLabel, probe.getBoundingClientRect().width)
+  }
+  probe.remove()
+  if (maxLabel <= 0) {
+    fitWidth.value = null
+    return
+  }
+  // 选项左右 padding 24 + 选中勾 14 + gap 8 + 菜单 padding 12 + 菜单边框 2 = 60
+  const width = Math.ceil(maxLabel) + 60
+  fitWidth.value = Math.min(width, window.innerWidth - 16)
+}
+
 watch(open, async (v) => {
   if (!v) return
   activeIndex.value = Math.max(0, props.options.findIndex((o) => o.value === props.modelValue))
@@ -43,6 +83,15 @@ watch(open, async (v) => {
   await nextTick()
   positionMenu()
 })
+
+watch(
+  () => props.options,
+  async () => {
+    await nextTick()
+    measureFit()
+  },
+  { deep: true },
+)
 
 /** 弹出层定位：宽度与触发框（下拉框）保持一致；下方空间不足时向上展开，并做视口钳制 */
 function positionMenu() {
@@ -175,6 +224,7 @@ function onWindowScroll(e: Event) {
 }
 
 onMounted(() => {
+  measureFit()
   window.addEventListener('click', onWindowClick)
   window.addEventListener('keydown', onWindowKeydown)
   window.addEventListener('resize', onWindowResize)
@@ -194,6 +244,7 @@ onBeforeUnmount(() => {
   <button
     ref="triggerRef"
     v-bind="$attrs"
+    :style="fitStyle"
     type="button"
     class="app-select-trigger"
     :class="{ open, 'is-compact': compact }"

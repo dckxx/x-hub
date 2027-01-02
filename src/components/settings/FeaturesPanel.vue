@@ -322,6 +322,7 @@ onMounted(() => {
               <span v-else class="setting-desc">点击网页条目时的打开位置：内嵌面板在主窗口右侧视图打开（轻量、单页），独立浏览器窗口支持多标签与同地址复用，系统默认浏览器交由 Windows 按系统设置打开；右键菜单可临时换其它方式</span>
             </div>
             <AppSelect
+              fit-options
               :model-value="sudaWebOpenMode"
               :options="SUDA_OPEN_MODE_OPTIONS"
               aria-label="网页默认打开方式"
@@ -460,6 +461,7 @@ onMounted(() => {
             </div>
             <AppSelect
               v-if="!IS_MAC"
+              fit-options
               :model-value="pasteMethod"
               :options="PASTE_METHOD_OPTIONS"
               aria-label="粘贴方式"
@@ -506,6 +508,7 @@ onMounted(() => {
               <span class="setting-desc">每秒采集的画面数：数字越大越流畅、文件越大；选区面板不再逐次选择，统一用此默认值</span>
             </div>
             <AppSelect
+              fit-options
               :model-value="recorderFps"
               :options="RECORDER_FPS_OPTIONS"
               aria-label="默认帧率"

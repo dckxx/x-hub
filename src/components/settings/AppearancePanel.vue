@@ -277,7 +277,7 @@ function onAccentInput(e: Event) {
               <span class="setting-desc">这个小部件在标题栏上的显示位置（左 / 中 / 右各显示一个；同一位置被后推的小部件占用时会暂时让位，挪开即恢复）</span>
             </div>
             <AppSelect
-              style="width: 108px"
+              fit-options
               :model-value="row.pos"
               :options="WIDGET_POS_OPTIONS"
               :aria-label="`调整 ${row.name} 小部件的显示位置`"

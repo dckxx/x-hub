@@ -2563,6 +2563,7 @@ defineExpose({
         <div class="perm-sel">
           <Shield :size="13" :stroke-width="2" aria-hidden="true" />
           <AppSelect
+            fit-options
             class="perm-app-select"
             :model-value="kbOn ? 'readonly' : permMode"
             :options="permOptions.map((o) => ({ value: o.value, label: o.label, group: '' }))"

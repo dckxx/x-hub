@@ -144,6 +144,7 @@ onMounted(() => {
               <span class="setting-desc">service 扩展后端的 Node 运行时来源：自动检测 / 始终内置 / 始终系统</span>
             </div>
             <AppSelect
+              fit-options
               :model-value="store.state.config.runtime_strategy || 'auto'"
               :options="RUNTIME_STRATEGY_OPTIONS"
               aria-label="service 运行时策略"
@@ -158,6 +159,7 @@ onMounted(() => {
               <span class="setting-desc">扩展中心「已安装 / 我的扩展」里单击某一行的行为：打开详情，或直接打开扩展（改为「直接打开」后，列表右侧会出现 ⋯ 按钮用于查看详情）</span>
             </div>
             <AppSelect
+              fit-options
               :model-value="store.state.config.extension_row_click || 'detail'"
               :options="ROW_CLICK_OPTIONS"
               aria-label="点击扩展行时"

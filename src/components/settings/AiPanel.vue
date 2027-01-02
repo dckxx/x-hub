@@ -282,6 +282,7 @@ onBeforeUnmount(() => {
         <span class="setting-desc">对话框里随时可切；这里决定每次打开时的初始档位</span>
       </div>
       <AppSelect
+        fit-options
         class="ap-perm-select"
         :model-value="agentPermMode"
         :options="AGENT_PERM_OPTIONS.map((o) => ({ value: o.value, label: o.label, group: '' }))"
@@ -474,6 +475,7 @@ onBeforeUnmount(() => {
         <span class="setting-desc">{{ chatWindowMode ? '仅内嵌面板生效（独立窗口可自由拖动摆放）' : '对话抽屉从上下左右哪个方位滑出（左右方位可拖拽调宽，上下方位可拖拽调高）' }}</span>
       </div>
       <AppSelect
+        fit-options
         :model-value="store.state.config.chat_panel_side ?? 'right'"
         :options="CHAT_PANEL_SIDE_OPTIONS"
         aria-label="AI 对话面板位置"

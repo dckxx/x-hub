@@ -2732,20 +2732,22 @@ defineExpose({
   display: flex;
   align-items: center;
   gap: 6px;
+  height: 28px;
   font-size: 0.75rem;
   color: var(--text-2);
   background: var(--input-bg);
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);
-  padding: 2px 6px;
+  padding: 0 6px;
   max-width: 320px;
   min-width: 0;
 }
 /* AppSelect 根是 fragment，父级 scoped class 落不到触发器上，用 :deep() 穿透（DESIGN.md §5）。
    穿透后特异性已高于组件自身的 .app-select-trigger，不需要 !important。 */
 .model-sel :deep(.model-app-select) {
+  height: 24px;
   min-height: 24px;
-  padding: 2px 6px;
+  padding: 0 6px;
   border: none;
   background: transparent;
   font-size: 0.75rem;
@@ -2753,6 +2755,15 @@ defineExpose({
 }
 .model-sel :deep(.model-app-select:hover) {
   background: var(--bg-card-soft);
+}
+/* 权限档下拉与模型下拉同高（都在 .model-sel 内，统一 24px 行内控件） */
+.model-sel :deep(.perm-app-select) {
+  height: 24px;
+  min-height: 24px;
+  padding: 0 6px;
+  border: none;
+  background: transparent;
+  font-size: 0.72rem;
 }
 .model-empty {
   font-size: 0.75rem;
@@ -3443,13 +3454,14 @@ defineExpose({
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  height: 28px;
   font-size: 0.78125rem;
   font-weight: 600;
   color: var(--text-on-accent);
   background: var(--brand-500);
   border: none;
   border-radius: var(--radius-sm);
-  padding: 6px 14px;
+  padding: 0 14px;
   cursor: pointer;
   transition: opacity 150ms, transform 150ms;
 }
@@ -3934,9 +3946,11 @@ defineExpose({
 .tc-more:hover {
   text-decoration: underline;
 }
-/* 附件（ADR 0018） */
+/* 附件（ADR 0018）：与模型 / 知识库 / 发送按钮同高（28px） */
 .cp-attach {
   flex: none;
+  width: 28px;
+  height: 28px;
 }
 .attach-chips {
   display: flex;
@@ -4127,10 +4141,11 @@ defineExpose({
   flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
+  height: 28px;
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 2px 4px;
+  padding: 0 4px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-sm);
   background: var(--input-bg);
@@ -4143,11 +4158,12 @@ defineExpose({
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  height: 24px;
   border: none;
   background: transparent;
   color: var(--text-2);
   font-size: 0.72rem;
-  padding: 4px 6px;
+  padding: 0 6px;
   border-radius: 5px;
   cursor: pointer;
   white-space: nowrap;
@@ -4166,8 +4182,9 @@ defineExpose({
 }
 .cp-kb-ctl :deep(.cp-kb-scope) {
   width: 118px;
+  height: 24px;
   min-height: 24px;
-  padding: 2px 6px;
+  padding: 0 6px;
   border: none;
   background: transparent;
   font-size: 0.72rem;

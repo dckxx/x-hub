@@ -787,8 +787,10 @@ function formatCount(n: number): string {
 .kbr-inline-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
 .kbr-inline-label { font-size: 12px; color: var(--text-2); }
 .kbr-model-select { width: 240px; flex: none; }
+/* AppSelect 根是 fragment（按钮经 $attrs 拿 class，但父级 scoped 的 data-v 落不到按钮上）→ 用 :deep 才能生效 */
+.kbr-inline-form :deep(.kbr-model-select) { width: 240px; flex: none; }
 .kbr-inline-tip { font-size: 11.5px; color: var(--text-3); }
-.kbr-inline-form-right .kbr-model-select { margin-left: auto; }
+.kbr-inline-form-right :deep(.kbr-model-select) { margin-left: auto; }
 .kbr-inline-form-right .kbr-inline-tip { flex-basis: 100%; }
 .kbr-foot { margin: 10px 0 0; font-size: 11.5px; color: var(--text-3); line-height: 1.6; }
 @media (max-width: 760px) {

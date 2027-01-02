@@ -6543,6 +6543,54 @@ fn effective_compact_threshold_chars(configured_chars: u32, window_tokens: u32) 
     tokens.saturating_mul(2).min(u32::MAX as u64) as u32
 }
 
+/// 自动压缩连续失败熔断上限（对齐 DSH `maxPressureFailures = 3`）：连续失败达到 3 次后
+/// 跳过自动压缩（不再每步都重复发起注定失败的摘要请求），直到一次压缩成功或切换模型；
+/// 溢出恢复（force）不受此限制。摘要请求本身超上下文窗口时一次即熔断。
+const MAX_COMPACTION_PRESSURE_FAILURES: u32 = 3;
+
+fn compaction_failure_map() -> &'static Mutex<std::collections::HashMap<i64, (String, u32)>> {
+    static MAP: std::sync::OnceLock<Mutex<std::collections::HashMap<i64, (String, u32)>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 压缩失败计数的目标键：按模型区分——切换模型后目标不同，计数天然从 0 开始
+/// （DSH 按 provider/model 记录 pressureFailures 的同口径）
+fn compaction_target(model: &ChatModelConfig) -> String {
+    format!("{}|{}", model.id, model.model)
+}
+
+/// 该会话在当前模型目标下已连续自动压缩失败几次（目标不同 / 无记录 = 0）
+fn compaction_failures(session_id: i64, target: &str) -> u32 {
+    compaction_failure_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&session_id).filter(|(t, _)| t == target).map(|(_, c)| *c))
+        .unwrap_or(0)
+}
+
+fn can_auto_compact(session_id: i64, model: &ChatModelConfig) -> bool {
+    compaction_failures(session_id, &compaction_target(model)) < MAX_COMPACTION_PRESSURE_FAILURES
+}
+
+/// 记录一次自动压缩的结果：成功 = 清零；失败 = 计数 +1（`hard_failure` 摘要请求本身超窗口 → 直接熔断）
+fn record_compaction_result(session_id: i64, target: &str, ok: bool, hard_failure: bool) {
+    let Ok(mut m) = compaction_failure_map().lock() else { return };
+    if ok {
+        m.remove(&session_id);
+        return;
+    }
+    let entry = m.entry(session_id).or_insert_with(|| (target.to_string(), 0));
+    if entry.0 != target {
+        *entry = (target.to_string(), 0);
+    }
+    entry.1 = if hard_failure {
+        MAX_COMPACTION_PRESSURE_FAILURES
+    } else {
+        entry.1.saturating_add(1)
+    };
+}
+
 /// 组装 agent 上下文并按需执行长会话自动压缩（compact.rs，2026-12-30）。
 /// 体积 = system prompt + 已有摘要 + 窗口内全部消息的字符数；超阈值时把「最近 keep 轮之外」的
 /// 完整 turn 摘要化：模型摘要失败退化为纯文本要点；用户取消按中断口径发 Error 事件并返回
@@ -6613,7 +6661,14 @@ async fn build_agent_history(
     );
     let keep = compact::keep_turns(cfg.agent_compact_keep_turns);
     let compressible = groups.len().saturating_sub(keep);
-    if !compact::should_compact(chars, compact_threshold, compressible) {
+    // 连续自动压缩失败 3 次后熔断：跳过自动摘要，避免每回合都重复一次注定失败的请求
+    let auto_compact_paused = !can_auto_compact(session_id, model);
+    if auto_compact_paused && compact::should_compact(chars, compact_threshold, compressible) {
+        log::warn!(
+            "[agent:{turn_id}] 自动压缩连续失败 {MAX_COMPACTION_PRESSURE_FAILURES} 次，暂停自动摘要（切换模型或一次成功后恢复）"
+        );
+    }
+    if auto_compact_paused || !compact::should_compact(chars, compact_threshold, compressible) {
         let ctx = context::build_context_with_memories(flat, 0, &session.compacted_summary, ws_memory);
         let tokens = tool_context_tokens(&ctx, &tools);
         return Ok(Some((ctx, tokens)));
@@ -6645,6 +6700,7 @@ async fn build_agent_history(
     {
         Ok((text, usage)) => {
             extra_usage.accumulate(usage);
+            record_compaction_result(session_id, &compaction_target(model), true, false);
             text
         }
         Err(e) if cancel.load(std::sync::atomic::Ordering::Relaxed) || e == "已中断" => {
@@ -6658,6 +6714,12 @@ async fn build_agent_history(
         }
         Err(e) => {
             log::warn!("[agent:{turn_id}] 摘要模型调用失败，退化为纯文本要点：{e}");
+            record_compaction_result(
+                session_id,
+                &compaction_target(model),
+                false,
+                crate::agent::turn::is_context_overflow_error(&e),
+            );
             compact::fallback_summary(&to_summarize, Some(previous))
         }
     };
@@ -6751,6 +6813,10 @@ impl AgentCompactor<'_> {
             self.cfg.agent_compact_threshold_chars,
             self.model.context_window_tokens,
         );
+        // 自动压缩熔断：连续失败 3 次后跳过（溢出恢复 force 仍尝试一次，成功后计数清零）
+        if !force && !can_auto_compact(self.session_id, self.model) {
+            return Ok(noop(false));
+        }
         if !force && (threshold == 0 || before_chars <= threshold as usize) {
             return Ok(noop(false));
         }
@@ -6788,12 +6854,21 @@ impl AgentCompactor<'_> {
         )
         .await
         {
-            Ok((text, usage)) => (text, usage),
+            Ok((text, usage)) => {
+                record_compaction_result(self.session_id, &compaction_target(self.model), true, false);
+                (text, usage)
+            }
             Err(e) if e == "已中断" || self.cancel.load(std::sync::atomic::Ordering::Relaxed) => {
                 return Err("已中断".into());
             }
             Err(e) => {
                 log::warn!("[agent:{}] 摘要模型调用失败，退化为纯文本要点：{e}", self.turn_id);
+                record_compaction_result(
+                    self.session_id,
+                    &compaction_target(self.model),
+                    false,
+                    crate::agent::turn::is_context_overflow_error(&e),
+                );
                 (
                     compact::fallback_summary(&to_summarize, Some(previous.as_str())),
                     crate::chat::ChatUsage::default(),
@@ -8734,6 +8809,28 @@ mod tests {
         assert_eq!(effective_compact_threshold_chars(80_000, 1_000_000), 1_800_000);
         // 0 阈值 = 关闭（未填窗口时保持 0）
         assert_eq!(effective_compact_threshold_chars(0, 0), 0);
+    }
+
+    #[test]
+    fn compaction_failure_circuit_breaker_pauses_and_resets() {
+        let sid = -999_123;
+        // 连续失败 3 次 → 达到熔断上限（自动压缩暂停）
+        for _ in 0..MAX_COMPACTION_PRESSURE_FAILURES {
+            record_compaction_result(sid, "t1", false, false);
+        }
+        assert_eq!(compaction_failures(sid, "t1"), MAX_COMPACTION_PRESSURE_FAILURES);
+        // 切换模型（目标不同）→ 计数从 0 开始，可继续自动压缩
+        assert_eq!(compaction_failures(sid, "t2"), 0);
+        record_compaction_result(sid, "t2", false, false);
+        assert_eq!(compaction_failures(sid, "t2"), 1);
+        // 成功一次 → 清零
+        record_compaction_result(sid, "t2", true, false);
+        assert_eq!(compaction_failures(sid, "t2"), 0);
+        // 摘要请求本身超窗口 → 一次失败直接熔断
+        record_compaction_result(sid, "t3", false, true);
+        assert_eq!(compaction_failures(sid, "t3"), MAX_COMPACTION_PRESSURE_FAILURES);
+        // 清理测试状态（全局表，避免污染其它用例）
+        compaction_failure_map().lock().unwrap().remove(&sid);
     }
 
     #[test]

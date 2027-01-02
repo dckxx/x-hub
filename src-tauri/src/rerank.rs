@@ -78,7 +78,8 @@ pub fn view(cfg: &AppConfig) -> RerankSettingsView {
         provider_name: cfg.rerank_provider_name.clone(),
         base_url: cfg.rerank_base_url.clone(),
         model: cfg.rerank_model.clone(),
-        has_api_key: get_api_key().is_some(),
+        has_api_key: get_api_key().is_some()
+            || crate::chat::api_key_for_base_url(&cfg.rerank_base_url).is_some(),
         configured: is_configured(cfg),
     }
 }
@@ -173,7 +174,12 @@ pub async fn test_rerank(input: &RerankInput) -> RerankTestResult {
     if base.is_empty() || model.is_empty() {
         return RerankTestResult { ok: false, count: None, error: Some("请先填写 Base URL 与模型名".into()) };
     }
-    let key = if input.api_key.trim().is_empty() { get_api_key() } else { Some(input.api_key.trim().to_string()) };
+    let key = if input.api_key.trim().is_empty() {
+        // 先按 base_url 找供应商条目的 Key，找不到再回退 rerank 独立钥匙串
+        crate::chat::api_key_for_base_url(&base).or_else(get_api_key)
+    } else {
+        Some(input.api_key.trim().to_string())
+    };
     let docs = vec!["知识库检索测试文档：年付方案打八折。".to_string(), "完全无关的示例文本。".to_string()];
     match rerank(&base, &model, key.as_deref(), "年付有什么折扣", &docs, 2).await {
         Ok(hits) => {

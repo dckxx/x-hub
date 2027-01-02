@@ -547,8 +547,13 @@ where
         }
 
         let mut buf = String::new();
-        let mut on_chunk =
-            |delta: String| emit(ChatStreamEvent::Chunk { content: delta });
+        // 本轮是否已经把正文流式发给前端：buf 只在 invoke 成功后才有内容，流式中途失败时
+        // 靠它判断能否安全重试（已经显示出去的内容重试会重复，不能再重试）
+        let streamed = std::sync::atomic::AtomicBool::new(false);
+        let mut on_chunk = |delta: String| {
+            streamed.store(true, std::sync::atomic::Ordering::Relaxed);
+            emit(ChatStreamEvent::Chunk { content: delta })
+        };
         // 流式中途点「停止」：invoke 以 Err("已中断") 收场，这里不能向上抛——
         // 已执行的工具过程（art.pending）照常落库，与轮间检查点的中断口径一致；
         // 真错误才冒泡（commands.rs 的 Err 分支不落库，前端只收到 Error 事件）
@@ -565,7 +570,7 @@ where
                         break 'round;
                     }
                     if overflow_retries < OVERFLOW_RETRY_LIMIT
-                        && buf.is_empty()
+                        && !streamed.load(std::sync::atomic::Ordering::Relaxed)
                         && is_context_overflow_error(&e)
                     {
                         overflow_retries += 1;

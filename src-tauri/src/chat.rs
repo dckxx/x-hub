@@ -196,6 +196,34 @@ pub fn get_api_key(model_id: &str) -> Option<String> {
     }
 }
 
+/// 按模型名猜测模型类型（与前端 `AiProviders.classifyModelType` 同口径）：只用于旧数据自动分类。
+pub fn classify_model_type(name: &str) -> &'static str {
+    let s = name.to_lowercase();
+    if s.contains("rerank") {
+        return "rerank";
+    }
+    if ["embed", "bge", "gte", "m3e", "jina", "e5", "text-embedding"].iter().any(|k| s.contains(k)) {
+        return "embedding";
+    }
+    "chat"
+}
+
+/// 按 base_url 从已保存的供应商模型条目里找 API Key（同一供应商的多个模型条目共享 Key）。
+/// embedding / rerank / 连通性探测这类只按 base_url 工作的功能用它兜底：供应商条目是 Key 的
+/// 真相源，用户在供应商里换了 Key 不必重新选择向量/重排模型。平台占位符不返回。
+pub fn api_key_for_base_url(base_url: &str) -> Option<String> {
+    let want = base_url.trim().trim_end_matches('/');
+    if want.is_empty() {
+        return None;
+    }
+    let cfg = config::load();
+    cfg.chat_models
+        .iter()
+        .filter(|m| m.base_url.trim().trim_end_matches('/') == want)
+        .find_map(|m| get_api_key(&m.id))
+        .filter(|k| k != PLATFORM_KEY_SENTINEL)
+}
+
 fn key_file_path() -> std::path::PathBuf {
     config::config_dir().join("chat_keys.json")
 }

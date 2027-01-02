@@ -5833,6 +5833,35 @@ fn default_session_model_name(models: &[ChatModelConfig]) -> String {
 #[tauri::command]
 pub fn get_chat_models() -> Result<Vec<ChatModelConfig>, String> {
     let mut models = config::load().chat_models;
+    // 旧数据自动分类：model_type 缺失/仍是默认 chat、但模型名明显是向量 / 重排模型的条目
+    // 纠正为对应类型并落盘——否则它们既不出现在向量/重排模型下拉里，又会被当成聊天模型。
+    let mut migrated = false;
+    for m in &mut models {
+        let t = m.model_type.trim();
+        if t.is_empty() || t == "chat" {
+            let guess = crate::chat::classify_model_type(if m.model.trim().is_empty() { &m.name } else { &m.model });
+            if guess != "chat" {
+                m.model_type = guess.to_string();
+                migrated = true;
+            }
+        }
+    }
+    if migrated {
+        let _guard = crate::config::lock();
+        let mut cfg = config::load();
+        for m in cfg.chat_models.iter_mut() {
+            let t = m.model_type.trim();
+            if t.is_empty() || t == "chat" {
+                let guess = crate::chat::classify_model_type(if m.model.trim().is_empty() { &m.name } else { &m.model });
+                if guess != "chat" {
+                    m.model_type = guess.to_string();
+                }
+            }
+        }
+        if let Err(e) = config::save(&cfg) {
+            log::warn!("旧模型类型自动分类落盘失败（仅影响显示，下次保存会重试）：{e}");
+        }
+    }
     // 平台模型的 base_url 以内置服务端地址为准（见 chat::platform_base_url 注释）：
     // 旧条目里可能存着开发期的临时地址，这里顺手纠正显示值，用户下次保存即落盘迁移
     let platform_base = crate::chat::platform_base_url();
@@ -7499,6 +7528,11 @@ fn resolve_note_ai_model_inner(
     preferred: &str,
     logged_in: bool,
 ) -> Result<ChatModelConfig, String> {
+    // 只把聊天模型当作 AI 整理/摘要等文本生成用途的候选（向量 / 重排模型不能当聊天用）
+    let is_chat = |m: &ChatModelConfig| {
+        let t = m.model_type.trim();
+        t.is_empty() || t == "chat"
+    };
     let preferred = preferred.trim();
     if !preferred.is_empty() && preferred != crate::chat::PLATFORM_ENTRY_NAME {
         if let Some(name) = preferred.strip_prefix("platform:") {
@@ -7510,12 +7544,12 @@ fn resolve_note_ai_model_inner(
             }
         } else if let Some(m) = models
             .iter()
-            .filter(|m| !crate::chat::is_platform_model(m))
+            .filter(|m| !crate::chat::is_platform_model(m) && is_chat(m))
             .find(|m| m.id == preferred)
             .or_else(|| {
                 models
                     .iter()
-                    .find(|m| !crate::chat::is_platform_model(m) && m.name == preferred)
+                    .find(|m| !crate::chat::is_platform_model(m) && is_chat(m) && m.name == preferred)
             })
         {
             return Ok(m.clone());
@@ -8831,6 +8865,15 @@ mod tests {
         assert_eq!(compaction_failures(sid, "t3"), MAX_COMPACTION_PRESSURE_FAILURES);
         // 清理测试状态（全局表，避免污染其它用例）
         compaction_failure_map().lock().unwrap().remove(&sid);
+    }
+
+    #[test]
+    fn model_type_classification_matches_frontend() {
+        assert_eq!(crate::chat::classify_model_type("bge-m3"), "embedding");
+        assert_eq!(crate::chat::classify_model_type("text-embedding-3-large"), "embedding");
+        assert_eq!(crate::chat::classify_model_type("BAAI/bge-reranker-v2-m3"), "rerank");
+        assert_eq!(crate::chat::classify_model_type("deepseek-v4.1-flash"), "chat");
+        assert_eq!(crate::chat::classify_model_type("kimi-k2.5"), "chat");
     }
 
     #[test]

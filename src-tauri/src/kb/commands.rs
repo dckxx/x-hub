@@ -841,6 +841,9 @@ pub fn kb_set_embedding_model(
             .find(|m| m.id == model_id)
             .cloned()
             .ok_or_else(|| "所选模型条目不存在（可能已被删除）".to_string())?;
+        if entry.model_type.trim() != "embedding" {
+            return Err("所选模型不是向量模型（请先在供应商设置里把它添加为向量模型）".into());
+        }
         let base = entry.base_url.trim().trim_end_matches('/').to_string();
         let model = entry.model.trim().to_string();
         let same_target =
@@ -977,6 +980,9 @@ pub fn kb_set_rerank_model(app: tauri::AppHandle, model_id: String) -> Result<Re
             .find(|m| m.id == model_id)
             .cloned()
             .ok_or_else(|| "所选模型条目不存在（可能已被删除）".to_string())?;
+        if entry.model_type.trim() != "rerank" {
+            return Err("所选模型不是重排模型（请先在供应商设置里把它添加为重排模型）".into());
+        }
         cfg.rerank_provider_name = entry.provider_name.clone();
         cfg.rerank_base_url = entry.base_url.trim().trim_end_matches('/').to_string();
         cfg.rerank_model = entry.model.trim().to_string();

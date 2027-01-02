@@ -417,6 +417,7 @@ const contextModelOptions = computed(() => {
   const opts = [{ value: '', label: '默认聊天模型（跟随当前对话模型）', group: '' }]
   for (const m of chatModels.value) {
     if (m.id.startsWith('platform:')) continue
+    if ((m.model_type ?? 'chat') !== 'chat') continue
     opts.push({ value: m.id, label: `${m.provider_name || m.name} · ${m.model || m.name}`, group: '聊天模型' })
   }
   return opts
@@ -442,7 +443,14 @@ const vectorMissing = computed(() => vectorStatus.value?.missingDocs ?? 0)
 const vectorStale = computed(() => vectorStatus.value?.staleDocs ?? 0)
 const vectorPending = computed(() => vectorStatus.value?.pendingDocs ?? 0)
 const vectorFailed = computed(() => vectorStatus.value?.failedDocs ?? 0)
-const vectorLastError = computed(() => vectorStatus.value?.lastError || eTestMsg.value || '调用失败')
+// 当前这次自动测试失败时优先显示它的具体原因（旧的后端 lastError 可能是过期的向量化错误）
+const vectorLastError = computed(
+  () =>
+    (eTestState.value === 'error' ? eTestMsg.value : '') ||
+    vectorStatus.value?.lastError ||
+    eTestMsg.value ||
+    '调用失败',
+)
 
 const layoutMismatch = computed(() => enhancement.value?.layoutMismatchDocs ?? 0)
 const contextMissing = computed(() => enhancement.value?.contextMissingDocs ?? 0)

@@ -215,9 +215,19 @@ fn finish_failed(app: &tauri::AppHandle, doc_id: i64, error: &str) {
 
 /// 用 `knowledge_context_model`（空 = 默认聊天模型）选一个可用聊天模型。
 fn pick_context_model(cfg: &AppConfig) -> Result<crate::models::ChatModelConfig, String> {
+    // 只从聊天模型里选（向量 / 重排模型不能用来生成上下文前缀）
+    let is_chat = |m: &crate::models::ChatModelConfig| {
+        let t = m.model_type.trim();
+        t.is_empty() || t == "chat"
+    };
     let pick = |key: &str| {
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
         cfg.chat_models
             .iter()
+            .filter(|m| is_chat(m))
             .find(|m| m.id == key || m.name == key)
             .cloned()
     };
@@ -226,13 +236,13 @@ fn pick_context_model(cfg: &AppConfig) -> Result<crate::models::ChatModelConfig,
         // 跟随当前对话选中的模型（chat_selected_model）——与设置页文案一致；
         // 不再优先 is_default：默认模型可能不可用（如未实名 / 额度不足），会让所有上下文前缀生成失败。
         pick(cfg.chat_selected_model.trim())
-            .or_else(|| cfg.chat_models.iter().find(|m| m.is_default).cloned())
-            .or_else(|| cfg.chat_models.first().cloned())
+            .or_else(|| cfg.chat_models.iter().filter(|m| is_chat(m)).find(|m| m.is_default).cloned())
+            .or_else(|| cfg.chat_models.iter().filter(|m| is_chat(m)).next().cloned())
             .ok_or_else(|| "还没有配置对话模型（设置 → AI 助手 → 供应商），无法生成上下文前缀".to_string())
     } else {
         pick(name)
-            .or_else(|| cfg.chat_models.iter().find(|m| m.is_default).cloned())
-            .or_else(|| cfg.chat_models.first().cloned())
+            .or_else(|| cfg.chat_models.iter().filter(|m| is_chat(m)).find(|m| m.is_default).cloned())
+            .or_else(|| cfg.chat_models.iter().filter(|m| is_chat(m)).next().cloned())
             .ok_or_else(|| "还没有配置对话模型，无法生成上下文前缀".to_string())
     }
 }

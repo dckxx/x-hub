@@ -559,7 +559,8 @@ fn prepare(conn: &Connection, req: SearchRequest, cfg: &AppConfig) -> Result<Pre
                 base_url: cfg.embedding_base_url.trim().to_string(),
                 model: cfg.embedding_model.trim().to_string(),
                 dim,
-                api_key: crate::embedding::get_api_key(),
+                api_key: crate::chat::api_key_for_base_url(&cfg.embedding_base_url)
+                    .or_else(crate::embedding::get_api_key),
             });
             vector_rows = load_vectors(conn, &scope_info, key)?;
         }
@@ -585,7 +586,8 @@ fn prepare(conn: &Connection, req: SearchRequest, cfg: &AppConfig) -> Result<Pre
         Some(RerankCfg {
             base_url: cfg.rerank_base_url.trim().to_string(),
             model: cfg.rerank_model.trim().to_string(),
-            api_key: crate::rerank::get_api_key(),
+            api_key: crate::chat::api_key_for_base_url(&cfg.rerank_base_url)
+                .or_else(crate::rerank::get_api_key),
         })
     } else {
         None

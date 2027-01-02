@@ -158,16 +158,42 @@ function onWindowResize() {
   if (open.value) positionMenu()
 }
 
+let scrollRaf = 0
+
+/** 页面/滚动容器滚动时重算弹层位置（scroll 不冒泡，用捕获阶段监听所有滚动容器）；
+ *  触发器滚出视口就关闭，避免弹层悬浮在已经没有归属的位置上 */
+function onWindowScroll(e: Event) {
+  if (!open.value) return
+  // 忽略下拉菜单自身滚动（选项多时菜单内部滚动），否则会反复重算位置
+  const t = e.target
+  if (menuRef.value && t instanceof Node && menuRef.value.contains(t)) return
+  if (scrollRaf) return
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0
+    if (!open.value) return
+    const tr = triggerRef.value?.getBoundingClientRect()
+    if (!tr) return
+    if (tr.bottom <= 0 || tr.top >= window.innerHeight) {
+      open.value = false
+      return
+    }
+    positionMenu()
+  })
+}
+
 onMounted(() => {
   window.addEventListener('click', onWindowClick)
   window.addEventListener('keydown', onWindowKeydown)
   window.addEventListener('resize', onWindowResize)
+  window.addEventListener('scroll', onWindowScroll, true)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('click', onWindowClick)
   window.removeEventListener('keydown', onWindowKeydown)
   window.removeEventListener('resize', onWindowResize)
+  window.removeEventListener('scroll', onWindowScroll, true)
+  if (scrollRaf) cancelAnimationFrame(scrollRaf)
 })
 </script>
 

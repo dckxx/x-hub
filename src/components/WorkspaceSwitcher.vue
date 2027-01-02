@@ -29,7 +29,7 @@ const current = computed(() => props.workspaces.find((w) => w.id === props.model
 const open = ref(false)
 const btnRef = ref<HTMLButtonElement | null>(null)
 const popRef = ref<HTMLElement | null>(null)
-const pos = ref({ x: 0, y: 0 })
+const pos = ref({ x: 0, y: 0, width: 280 })
 
 // 行内重命名（速记文件夹树手感）：Enter / 失焦保存，Esc 取消
 const renamingId = ref<number | null>(null)
@@ -52,7 +52,11 @@ async function openMenu() {
   await nextTick()
   const b = btnRef.value?.getBoundingClientRect()
   if (!b) return
-  const width = popRef.value?.offsetWidth ?? 280
+  // 弹层宽度跟触发按钮（显示工作区的按钮）保持一致
+  const width = b.width
+  // 先按按钮宽度设好弹层，再测高度——窄宽度下按钮文字可能换行、高度会变
+  pos.value = { x: b.left, y: b.bottom + 6, width }
+  await nextTick()
   const height = popRef.value?.offsetHeight ?? 320
   let x = b.left
   let y = b.bottom + 6
@@ -60,7 +64,7 @@ async function openMenu() {
   const vh = window.innerHeight
   if (x + width > vw - 8) x = Math.max(8, vw - 8 - width)
   if (y + height > vh - 8) y = Math.max(8, b.top - 6 - height)
-  pos.value = { x, y }
+  pos.value = { x, y, width }
 }
 
 function resetTransient() {
@@ -139,7 +143,7 @@ onBeforeUnmount(() => {
           v-if="open"
           ref="popRef"
           class="ws-pop"
-          :style="{ left: pos.x + 'px', top: pos.y + 'px' }"
+          :style="{ left: pos.x + 'px', top: pos.y + 'px', width: pos.width + 'px' }"
           role="menu"
           aria-label="工作区"
         >
@@ -265,7 +269,8 @@ onBeforeUnmount(() => {
 .ws-pop {
   position: fixed;
   z-index: 330;
-  width: 280px;
+  min-width: 0;
+  max-width: 100vw;
   padding: 6px;
   background: var(--bg-card);
   border: 1px solid var(--border-soft);
@@ -362,6 +367,10 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+  line-height: 1.35;
   padding: 6px 8px;
   border: none;
   border-radius: var(--radius-sm);

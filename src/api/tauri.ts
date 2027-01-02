@@ -2330,6 +2330,9 @@ export const tauriApi = {
   openWorkspaceDir: (id: number) => invoke<void>('open_workspace_dir', { id }),
   /** 打开工作区内的某个文件（AI 助手产物卡片点击；后端限定路径必须在该工作区根内） */
   openWorkspaceFile: (workspaceId: number, path: string) => invoke<void>('open_workspace_file', { workspaceId, path }),
+  /** 在文件资源管理器中显示工作区内的某个产物（不直接执行；给被查看白名单拦下的类型的安全出口） */
+  revealWorkspaceFile: (workspaceId: number, path: string) =>
+    invoke<void>('reveal_workspace_file', { workspaceId, path }),
   /** 默认工作区目录被删后的「重建目录」出口 */
   rebuildDefaultWorkspaceDir: () => invoke<Workspace>('rebuild_default_workspace_dir'),
   createChatSession: (payload?: { title?: string; modelName?: string; workspaceId?: number; kind?: string }) =>

@@ -5424,6 +5424,29 @@ pub fn open_workspace_dir(state: State<'_, DbState>, id: i64) -> Result<(), Stri
     crate::process::open_path(&ws.path)
 }
 
+/// open_workspace_file 可「用系统默认程序查看」的扩展名白名单（不含可执行 / 脚本 / 含宏文档）。
+/// 白名单而非黑名单：黑名单永远补不全；只放查看类与常见产物类型，其余不直接打开
+/// （前端收到拒绝提示后走 reveal_workspace_file 打开所在文件夹，由用户自行决定）。
+const WORKSPACE_VIEWABLE_EXTS: &[&str] = &[
+    // 图片
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "tif", "tiff", "svg",
+    // 文档（无宏格式；docm / xlsm / pptm 等含宏格式不入白名单）
+    "pdf", "txt", "md", "markdown", "log", "csv", "tsv", "rtf", "epub",
+    "docx", "xlsx", "pptx", "odt", "ods", "odp",
+    // 网页（默认浏览器查看；脚本在浏览器沙箱里运行，不直接执行）
+    "html", "htm",
+    // 结构化文本 / 代码
+    "json", "jsonc", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
+    "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rs", "go", "java", "kt", "c", "h", "cpp", "hpp",
+    "cs", "rb", "php", "sql", "css", "scss", "less", "vue",
+    // 校验和 / 签名类文本
+    "sha256", "sha512", "sha1", "md5", "sig", "asc",
+    // 归档与磁盘映像（打开后由系统归档工具 / 资源管理器处理，不直接执行）
+    "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "dmg", "iso",
+    // 音视频
+    "mp3", "wav", "flac", "ogg", "m4a", "mp4", "webm", "mov", "mkv", "avi",
+];
+
 /// AI 助手产物卡片点击：用系统默认程序打开工作区内的某个文件（ADR 0018 回合产物）。
 /// 路径限定在该工作区根内——前端只应传后端 FileChange 给出的 abs，这里再守一道
 /// （两侧 canonicalize 后比对，与 fs_tools::resolve_under_root 同形态）
@@ -5439,31 +5462,35 @@ pub fn open_workspace_file(state: State<'_, DbState>, workspace_id: i64, path: S
         return Err("只能打开当前工作区内的文件".into());
     }
     // 默认会被 ShellExecute 直接执行 / 安装的类型拒绝：AI（含被注入的指令）往工作区写的 .lnk/.bat
-    // 可能指向任意程序，用户点产物卡片预期是「查看」而不是「运行」。
-    // 黑名单永远补不全（.js/.py/.ps1/.jar/.application/带宏 Office 文档……），改为白名单：
-    // 只放「查看类」类型（图片 / PDF / 纯文本与代码 / 音视频），其余一律不直接打开。
-    const VIEWABLE_EXTS: &[&str] = &[
-        // 图片
-        "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "tif", "tiff",
-        // 文档
-        "pdf", "txt", "md", "markdown", "log", "csv", "tsv",
-        // 结构化文本 / 代码
-        "json", "jsonc", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
-        "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rs", "go", "java", "kt", "c", "h", "cpp", "hpp",
-        "cs", "rb", "php", "sql", "css", "scss", "less", "vue",
-        // 音视频
-        "mp3", "wav", "flac", "ogg", "m4a", "mp4", "webm", "mov", "mkv", "avi",
-    ];
+    // 可能指向任意程序，用户点产物卡片预期是「查看/打开」而不是「运行」。
+    // 白名单（WORKSPACE_VIEWABLE_EXTS）：查看类 + 常见产物类型；其余不直接打开。
     let ext = target_c
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    if !ext.is_empty() && !VIEWABLE_EXTS.contains(&ext.as_str()) {
+    if !ext.is_empty() && !WORKSPACE_VIEWABLE_EXTS.contains(&ext.as_str()) {
         return Err(format!("为安全起见不直接打开 .{ext} 文件（可能被执行而不是查看）；请在工作区目录里手动处理"));
     }
     // 打开校验过的真实路径（而不是前端传来的原始字串）：校验与打开之间不留间隙
     crate::process::open_path(&crate::paths::simplify_path(&target_c).display().to_string())
+}
+
+/// AI 助手产物卡片：在文件资源管理器中显示该文件（不直接执行）。
+/// 与 open_workspace_file 同工作区校验：只允许定位当前工作区内的文件。
+/// 给被查看白名单拦下的类型（可执行 / 脚本 / 含宏文档等）一个安全出口。
+#[tauri::command]
+pub fn reveal_workspace_file(state: State<'_, DbState>, workspace_id: i64, path: String) -> Result<(), String> {
+    let root = {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        crate::repo::workspace::get(&conn, workspace_id).map_err(err_str)?.path
+    };
+    let root_c = std::fs::canonicalize(&root).map_err(|_| format!("工作区目录不存在：{}", root))?;
+    let target_c = std::fs::canonicalize(&path).map_err(|_| format!("路径不存在：{path}"))?;
+    if !target_c.starts_with(&root_c) {
+        return Err("只能定位当前工作区内的文件".into());
+    }
+    crate::process::reveal_in_explorer(&crate::paths::simplify_path(&target_c).display().to_string())
 }
 
 /// 默认工作区目录被删后的「重建目录」出口（普通工作区请走「重新定位」）
@@ -8405,5 +8432,15 @@ mod tests {
         assert!(got.contains("AGENTS.md 过长，已截断"));
         assert!(got.chars().count() < 20_100);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_viewable_exts_cover_common_artifacts_but_reject_executables() {
+        for ext in ["zip", "dmg", "sha256", "html", "docx", "png", "md"] {
+            assert!(WORKSPACE_VIEWABLE_EXTS.contains(&ext), "白名单缺 {ext}");
+        }
+        for ext in ["exe", "bat", "cmd", "ps1", "lnk", "msi", "docm", "xlsm"] {
+            assert!(!WORKSPACE_VIEWABLE_EXTS.contains(&ext), "危险类型不应在白名单：{ext}");
+        }
     }
 }

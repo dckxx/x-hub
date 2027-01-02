@@ -1696,14 +1696,20 @@ const FILE_ICONS: Record<FileChange['kind'], typeof FilePlus> = {
   deleted: FileX,
   moved: FileOutput,
 }
-/** 产物卡片点击：用系统默认程序打开（后端限定在工作区内）；已删除的文件不再存在，错误如实提示 */
+/** 产物卡片点击：用系统默认程序打开（后端限定在工作区内）；已删除的文件不再存在，错误如实提示。
+ *  被查看白名单拦下（可执行 / 脚本 / 含宏文档等）时给「打开所在文件夹」出口，由用户自行决定。 */
 async function openChangedFile(fc: FileChange) {
   const ws = activeSession.value?.workspace_id
   if (ws == null || !isTauri()) return
   try {
     await tauriApi.openWorkspaceFile(ws, fc.abs)
   } catch (err) {
-    showToast(String(err))
+    showToast(String(err), {
+      label: '打开所在文件夹',
+      onClick: () => {
+        void tauriApi.revealWorkspaceFile(ws, fc.abs).catch((e) => showToast(String(e)))
+      },
+    })
   }
 }
 

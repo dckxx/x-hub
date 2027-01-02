@@ -1558,6 +1558,7 @@ pub fn run() {
             commands::relocate_workspace,
             commands::open_workspace_dir,
             commands::open_workspace_file,
+            commands::reveal_workspace_file,
             commands::rebuild_default_workspace_dir,
             commands::list_chat_sessions,
             commands::create_chat_session,
